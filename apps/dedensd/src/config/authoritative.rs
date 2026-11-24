@@ -141,6 +141,7 @@ pub(super) fn authoritative(
         "stage `{name}`: `zones` lists {count} zones, over {MAX_ZONES}"
     );
     let mut zones = Vec::with_capacity(count);
+    let mut histories = Vec::with_capacity(count);
     let mut unavailable = Vec::new();
     for zone in &file.zones {
         let context = || format!("stage `{name}`, zone `{}`", zone.name.0);
@@ -148,7 +149,9 @@ pub(super) fn authoritative(
         let apex = &zone.name.0;
         match (&zone.file, &zone.secondary) {
             (Some(path), None) => {
-                zones.push((store.zones.zone(apex, path).with_context(context)?, access));
+                let loaded = store.zones.zone(apex, path).with_context(context)?;
+                histories.push((apex, store.zones.history(apex, path)));
+                zones.push((loaded, access));
             }
             (None, Some(secondary)) => {
                 ensure!(
@@ -172,6 +175,9 @@ pub(super) fn authoritative(
     let stage = (Authoritative::guarded(zones))
         .and_then(|stage| stage.with_unavailable(unavailable))
         .with_context(|| format!("stage `{name}`"))?;
+    let stage = (histories.into_iter()).fold(stage, |stage, (apex, history)| {
+        stage.with_history(apex, history)
+    });
     warn_undelegated(&stage);
     Ok(Stage::Authoritative(stage))
 }
