@@ -468,10 +468,10 @@ impl Pipeline {
             (Some(signed), Step::Transfer(transfer)) => {
                 Step::Transfer(Box::new(transfer.signed(signed.signer())))
             }
-            // Only replies come of a signed request: the stages past the zones are refused it.
-            (Some(_), step) if !matches!(step, Step::Update(_)) => Step::Drop,
             // An update's reply is sealed by `Pipeline::updated`, the request verified again.
-            (_, step) => step,
+            (_, step @ Step::Update(_)) | (None, step) => step,
+            // Only replies, transfers and updates come of a signed request: the stages past the zones are refused it.
+            (Some(_), _) => Step::Drop,
         }
     }
 
