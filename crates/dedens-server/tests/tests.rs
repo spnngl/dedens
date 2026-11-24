@@ -11,6 +11,7 @@ mod recurse;
 mod stages;
 mod transfer;
 mod tsig;
+mod update;
 mod util;
 mod wire;
 mod zone_access;

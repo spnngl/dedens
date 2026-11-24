@@ -13,4 +13,5 @@ mod reference;
 mod rfc_zones;
 mod signed;
 mod transfer;
+mod update;
 mod util;

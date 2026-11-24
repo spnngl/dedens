@@ -59,6 +59,8 @@ pub(crate) enum Wake {
     RootKeys(Vec<Record<'static>>),
     /// A secondary zone's new version, or `None` at its expire (D215).
     Zone(Name<'static>, Option<Arc<Zone>>),
+    /// An UPDATE a serving thread asks to make (D216).
+    Update(Box<crate::updates::Asked>),
 }
 
 /// When the root's keys are next asked, shared by the serving threads and set by the thread reloading, which the
