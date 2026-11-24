@@ -756,6 +756,7 @@ fn start<N: Io>(
         Step::Park(parked) => Ask::Parked(parked),
         Step::Resolve(resolving) => Ask::Resolve(resolving),
         Step::Transfer(transfer) => return Some(Started::Transfer(transfer)),
+        Step::Update(updating) => Ask::Update(updating),
     };
     let Some(slot) = thread.upstream.take() else {
         tracing::debug!("too many upstream queries: SERVFAIL");

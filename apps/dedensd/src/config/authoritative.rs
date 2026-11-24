@@ -13,9 +13,11 @@ use dedens_tsig::Key;
 use dedens_zone::End;
 use serde::Deserialize;
 
+use super::Downloads;
 use super::tsig::Keys;
 use crate::lists::Store;
 use crate::secondary::{Primary, Secondary};
+use crate::updates;
 
 /// The most zones an `authoritative` stage serves: 10 000 (D115). Each is a file read and stamped at every reload
 /// (D120), and a line of the configuration; past that, a catalog of zones (RFC 9432) is the tool, which the
@@ -119,8 +121,9 @@ impl TryFrom<String> for Domain {
 }
 
 /// The `authoritative` stage `name` of `file`, its zones from `store`, its secondary zones' versions too, their
-/// settings added to `secondaries`, the keys of its access lists and primaries from `keys`. A secondary zone
-/// without a version is answered SERVFAIL (D215).
+/// settings added to `secondaries`, the keys of its access lists and primaries from `keys`; a primary zone with an
+/// `update` list kept in `downloads.state_dir` (D216). A secondary zone without a version is answered SERVFAIL
+/// (D215).
 ///
 /// # Errors
 ///
@@ -132,7 +135,7 @@ pub(super) fn authoritative(
     name: &str,
     file: &AuthoritativeFile,
     keys: &Keys,
-    (store, secondaries): (&mut Store, &mut Vec<Secondary>),
+    (downloads, store, secondaries): (&mut Downloads, &mut Store, &mut Vec<Secondary>),
 ) -> anyhow::Result<Stage> {
     let count = file.zones.len();
     ensure!(count > 0, "stage `{name}`: `zones` is empty");
@@ -149,7 +152,10 @@ pub(super) fn authoritative(
         let apex = &zone.name.0;
         match (&zone.file, &zone.secondary) {
             (Some(path), None) => {
-                let loaded = store.zones.zone(apex, path).with_context(context)?;
+                let updated = !zone.update.is_empty();
+                downloads.updated |= updated;
+                let state = updated.then(|| updates::dir(&downloads.state_dir, apex));
+                let loaded = store.zones.zone(apex, path, state).with_context(context)?;
                 histories.push((apex, store.zones.history(apex, path)));
                 zones.push((loaded, access));
             }

@@ -603,7 +603,7 @@ fn stages(
                 recurse(name, file, (&built, previous), (root, allowance))?
             }
             StageFile::Authoritative(file) => {
-                authoritative(name, &file, keys, (store, secondaries))?
+                authoritative(name, &file, keys, (&mut *downloads, store, secondaries))?
             }
             StageFile::Tlds {} => Stage::Plugin(Box::new(TopLevel::new(
                 downloads.tlds(store)?,

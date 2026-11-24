@@ -1445,7 +1445,8 @@ mod upstream {
                 | Step::Refresh(..)
                 | Step::Park(_)
                 | Step::Resolve(_)
-                | Step::Transfer(_) => unreachable!("a reply comes"),
+                | Step::Transfer(_)
+                | Step::Update(_) => unreachable!("a reply comes"),
             }
         };
         assert_eq!(asked[..3], [servers()[0], servers()[0], servers()[1]]);

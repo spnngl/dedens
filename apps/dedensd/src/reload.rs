@@ -9,7 +9,7 @@ use std::{io, iter, thread};
 
 use dedens_dnssec::TrustAnchors;
 use dedens_net::tls::{Presented, Trust};
-use dedens_proto::Record;
+use dedens_proto::{Rcode, Record};
 use dedens_server::Pipeline;
 
 use crate::config::{Downloads, Listen, unix_seconds};
@@ -22,6 +22,7 @@ use crate::roots::{self, Refresh};
 use crate::secondary::{Secondaries, Secondary};
 use crate::serve::transfer::Transfers;
 use crate::sync::{self, AtomicU64, Mutex, Ordering, PoisonError};
+use crate::updates::{Asked, Updates};
 
 /// The pipeline in use. Serving threads ask [`Current::newer`] before each query: one atomic load, and the new
 /// pipeline under the lock only when the generation changed; a reload wakes them too, so that
@@ -38,6 +39,8 @@ pub(crate) struct Current {
     probe: Probe,
     /// The zone transfers running, for all threads and across reloads (D214).
     transfers: Transfers,
+    /// Where the threads hand updates (D216).
+    updates: Updates,
 }
 
 impl Current {
@@ -49,6 +52,7 @@ impl Current {
             flights: Flights::default(),
             probe: Probe::default(),
             transfers: Transfers::default(),
+            updates: Updates::default(),
         }
     }
 
@@ -62,6 +66,10 @@ impl Current {
 
     pub(crate) const fn transfers(&self) -> &Transfers {
         &self.transfers
+    }
+
+    pub(crate) const fn updates(&self) -> &Updates {
+        &self.updates
     }
 
     /// Bumped by each [`Current::replace`], after the pipeline is.
@@ -224,7 +232,8 @@ fn leftovers(downloads: &Downloads) {
 /// `downloads` changed, fetched at once, after each SIGHUP, then every refresh interval (D57), building `text`, the
 /// configuration last loaded, again without reading `file`; and once the root keys a serving thread asked changed
 /// the anchors they are followed to (RFC 5011, D200), or a secondary zone's version (D215), building `text` again
-/// too; `secondaries`, then those of each configuration built, go to their thread. One thread for all, so a refresh
+/// too; `secondaries`, then those of each configuration built, go to their thread; and once it made the updates a
+/// serving thread handed it (D216), answered once their zones serve. One thread for all, so a refresh
 /// never replaces the pipeline of a reload with an older one. A panic while fetching or reloading is logged and
 /// counts as a failure; the thread goes on, and a reload that failed after the lists or the anchors followed
 /// changed is tried again on the next tick (D104). The SIGHUP handler is installed before this returns: a SIGHUP once the server logged that it
@@ -247,6 +256,7 @@ pub(crate) fn control(
     current.probe().connect(hangup.clone());
     let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone());
     zones.configure(&downloads.state_dir, secondaries);
+    current.updates().connect(hangup.clone());
     #[cfg(unix)]
     {
         let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])?;
@@ -269,6 +279,7 @@ pub(crate) fn control(
             let mut ticks = Ticks::new();
             let mut refresh = Refresh::default();
             let mut following = false;
+            let mut made = Vec::new();
             loop {
                 let wait = if ticks.fetches(downloads.is_empty()) {
                     let fetched = guarded("list download", || {
@@ -319,8 +330,10 @@ pub(crate) fn control(
                     };
                     let followed = (current.probe(), downloads.followed.as_ref());
                     let (dir, now) = (&downloads.state_dir, unix_seconds());
-                    let Some(asked) = woken(wake, wakes.try_iter(), followed, dir, &mut store, now)
-                    else {
+                    let queued = (wake, wakes.try_iter());
+                    let asked = woken(queued, followed, dir, &mut store, now, &mut made);
+                    let Some(asked) = asked else {
+                        answer(&mut made);
                         continue;
                     };
                     let new = reload(
@@ -331,6 +344,8 @@ pub(crate) fn control(
                         &mut store,
                         &mut zones,
                     );
+                    // Saved, and served unless the reload failed.
+                    answer(&mut made);
                     let served = new.is_some();
                     if let Some(new) = new {
                         downloads = new;
@@ -361,15 +376,17 @@ fn follow(probe: &Probe, following: &mut bool, follows: bool) {
 
 /// The one reload `wake` and the wakes `queued` after it ask for, `None` for none: an answer of the root's keys
 /// reloads when the anchors trusted changed (D200), a secondary zone's version always (D215), a SIGHUP reads the
-/// file (D104), whichever came first. `followed` is the probe and the anchors seeding the rollover, kept in
-/// `state_dir`, `None` when no stage follows one; `now` the time in Unix seconds.
+/// file (D104), whichever came first. An UPDATE is made, in the order they came (RFC 2136 §3.7), and pushed on `made`
+/// with the RCODE of its reply: one that changed a zone reloads the text last loaded to serve it (D216). `followed`
+/// is the probe and the anchors seeding the rollover, kept in `state_dir`, `None` when no stage follows one; `now`
+/// the time in Unix seconds.
 fn woken(
-    wake: Wake,
-    queued: impl Iterator<Item = Wake>,
+    (wake, queued): (Wake, impl Iterator<Item = Wake>),
     followed: (&Probe, Option<&TrustAnchors>),
     state_dir: &Path,
     store: &mut Store,
     now: u64,
+    made: &mut Vec<(Box<Asked>, Rcode)>,
 ) -> Option<Reload> {
     let mut asked = None::<Reload>;
     for wake in iter::once(wake).chain(queued) {
@@ -382,6 +399,15 @@ fn woken(
             Wake::Zone(apex, zone) => {
                 store.zones.transferred(apex, zone);
                 (Some(Read::Last), true)
+            }
+            Wake::Update(asked) => {
+                let result = guarded("update", || store.zones.update(&asked.update));
+                let changed = result == Some(Ok(true));
+                let rcode = result.map_or(Rcode::SERVFAIL, |result| {
+                    result.err().unwrap_or(Rcode::NOERROR)
+                });
+                made.push((asked, rcode));
+                (changed.then_some(Read::Last), changed)
             }
         };
         let Some(read) = read else {
@@ -400,6 +426,13 @@ fn woken(
         });
     }
     asked
+}
+
+/// Hands each UPDATE of `made` the RCODE of its reply.
+fn answer(made: &mut Vec<(Box<Asked>, Rcode)>) {
+    for (asked, rcode) in made.drain(..) {
+        asked.answer(rcode);
+    }
 }
 
 /// Follows `answer`, the root's keys asked by a serving thread, when the configuration follows them from the seed
@@ -522,14 +555,77 @@ const RELOADS: &str = "dedensd_reloads_total";
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
+    use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{RETRY, Read, Reload, Ticks, follow, guarded, woken};
+    use dedens_proto::Rcode;
+
+    use super::{RETRY, Read, Reload, Ticks, TrustAnchors, Updates, answer, follow, guarded};
     use crate::config::unix_seconds;
     use crate::download::Fetched;
     use crate::lists::Store;
     use crate::rollover::tests::{AUGUST_2017, JULY_2017, seed, snapshot};
     use crate::rollover::{Probe, STATE, Wake};
+
+    /// [`super::woken`], no UPDATE among the wakes.
+    fn woken(
+        wake: Wake,
+        queued: impl Iterator<Item = Wake>,
+        followed: (&Probe, Option<&TrustAnchors>),
+        dir: &Path,
+        store: &mut Store,
+        now: u64,
+    ) -> Option<Reload> {
+        let mut made = Vec::new();
+        let reload = super::woken((wake, queued), followed, dir, store, now, &mut made);
+        assert!(made.is_empty());
+        reload
+    }
+
+    /// D216: an UPDATE is made and answered in the order the wakes came; one that changed no zone reloads nothing,
+    /// one queued after a SIGHUP is made too, before the file is read.
+    #[test]
+    fn an_update_is_made_with_the_wakes_queued() {
+        use dedens_proto::{Message, Opcode, Question, RecordType, Update};
+
+        let mut message = Message::query(
+            1,
+            Question::new("example.".parse().unwrap(), RecordType::SOA),
+        );
+        message.header.opcode = Opcode::UPDATE;
+        let update = Update::read(message).unwrap();
+        let updates = Updates::default();
+        let (reload, wakes) = mpsc::channel();
+        updates.connect(reload);
+        let (first, second) = (
+            updates.ask(update.clone()).unwrap(),
+            updates.ask(update).unwrap(),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let (probe, mut store, mut made) = (Probe::default(), Store::default(), Vec::new());
+        let mut woken = |wake, queued: Vec<Wake>| {
+            let followed = (&probe, None);
+            let woken = (wake, queued.into_iter());
+            super::woken(
+                woken,
+                followed,
+                state.path(),
+                &mut store,
+                JULY_2017,
+                &mut made,
+            )
+        };
+        let update = wakes.try_recv().unwrap();
+        assert_eq!(woken(update, Vec::new()), None, "no zone changed");
+        let update = wakes.try_recv().unwrap();
+        let reload = woken(Wake::Hangup, vec![update]);
+        assert_eq!(reload.map(|reload| reload.read), Some(Read::File));
+        answer(&mut made);
+        // No zone held takes it.
+        assert_eq!(first.try_recv(), Ok(Rcode::NOTAUTH));
+        assert_eq!(second.try_recv(), Ok(Rcode::NOTAUTH));
+    }
 
     /// D200: the root's keys are asked at once when a configuration starts following them, not again at a reload
     /// that still does, and no more once one does not.

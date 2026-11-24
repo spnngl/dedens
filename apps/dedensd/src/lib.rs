@@ -24,6 +24,7 @@ mod roots;
 mod secondary;
 mod serve;
 mod sync;
+mod updates;
 mod zones;
 
 use std::io::{self, Write};
