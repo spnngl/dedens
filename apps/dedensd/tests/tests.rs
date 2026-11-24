@@ -31,4 +31,6 @@ mod rfc9718;
 mod secondary;
 #[cfg(unix)]
 mod tlds;
+#[cfg(unix)]
+mod transfer;
 mod util;
