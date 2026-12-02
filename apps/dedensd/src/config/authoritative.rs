@@ -194,6 +194,12 @@ pub(super) fn authoritative(
     let mut unavailable = Vec::new();
     for zone in &file.zones {
         let context = || format!("stage `{name}`, zone `{}`", zone.name.0);
+        // Before the lists, whose own errors would hide it.
+        ensure!(
+            zone.secondary.is_none() || zone.update.is_empty(),
+            "{}: a secondary zone takes no `update`, UPDATE is refused (D215)",
+            context()
+        );
         let access = access(zone, keys).with_context(context)?;
         let apex = &zone.name.0;
         match (&zone.file, &zone.secondary) {
@@ -209,11 +215,6 @@ pub(super) fn authoritative(
                 zones.push((loaded, access));
             }
             (None, Some(secondary)) => {
-                ensure!(
-                    zone.update.is_empty(),
-                    "{}: a secondary zone takes no `update`, UPDATE is refused (D215)",
-                    context()
-                );
                 let primaries = primaries(secondary, keys).with_context(context)?;
                 secondaries.push(Secondary {
                     apex: apex.clone(),
