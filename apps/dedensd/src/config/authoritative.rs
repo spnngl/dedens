@@ -216,7 +216,7 @@ pub(super) fn authoritative(
                     updatable: !zone.update.is_empty(),
                 };
                 let loaded = (store.zones)
-                    .zone(apex, path, Some(state))
+                    .zone(apex, path, state)
                     .with_context(context)?;
                 histories.push((apex, store.zones.history(apex, path)));
                 zones.push((loaded, access));

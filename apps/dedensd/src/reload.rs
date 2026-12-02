@@ -652,7 +652,7 @@ mod tests {
         let mut store = Store::default();
         let zone = store
             .zones
-            .zone(&apex(), &path, Some(kept(&state)))
+            .zone(&apex(), &path, kept(&state))
             .unwrap();
         let updates = Updates::default();
         let (reload, wakes) = mpsc::channel();
