@@ -2999,11 +2999,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   of the `authoritative` stage is transferred from its primaries, kept up to date by the timers of its SOA (RFC 1034
   §4.3.5) and across restarts in `state_dir`, served as a zone file is (D208).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
-    (`file` becomes optional). `address` an IP address, port 53 unless given; `key` a name of `keys:` (D211), the
+    (`file` becomes optional). `address` an IP address, port 53 unless given, neither port 0 nor the unspecified
+    address; `key` a name of `keys:` (D211), the
     queries signed with it; at most `MAX_PRIMARIES`, 16 (D115: each costs up to the SOA query's 10 s when a refresh
     fails; Knot, NSD and BIND bound none). A secondary apex is in one stage. Primaries are asked in order, the first
     that answers decides; transfers are over TCP only (no XoT, the phase's choice). The zone's access lists apply as
-    to a zone file's.
+    to a zone file's. A secondary zone with a non-empty `update:` is a configuration error: UPDATE is refused for a
+    zone whose text its primary owns (RFC 2136 §3.1.1 has a slave forward it to the primary, §6, which no step does).
   - One thread, `dedensd-secondaries`, owns every secondary zone: files, timers and transfers, on a compio runtime,
     its task generic over `Io` so that the simulator drives its clock (D182). The thread reloading sends it the zones
     after each configuration built (`Secondaries::configure`; a zone kept keeps its version and timers, a new one is
