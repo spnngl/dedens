@@ -2995,7 +2995,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: verifying only where a rule asks (Knot, above); reading the keys at every reload (the user would
     have to read the secrets); deny lines (Knot's `deny`, NSD's `BLOCKED`), until a user needs one: the lists
     permit, nothing else does.
-- D214 (amends D41, D204, D205, D208, D211) Transfers out: the authoritative stage answers AXFR (RFC 5936) and
+- D214 (amends D41, D204, D205, D208, D211; amended by D216) Transfers out: the authoritative stage answers AXFR (RFC 5936) and
   IXFR (RFC 1995) to the clients a zone's `transfer` list permits (D211), as a stream `dedensd`'s TCP and TLS
   connections drain one message at a time (`dedens_server::transfer`, `serve/transfer.rs`, `serve/tcp.rs`).
   - Which zone (amends D208): the question's name must be a zone's apex and its class the zone's; AXFR and IXFR are
@@ -3187,7 +3187,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     add a load per query; a thread per zone (10 000 zones); per-zone timer and limit settings (Knot's
     `refresh-min-interval` and friends), until a user asks; a binary snapshot of the zone (the text is D204's
     load, readable by an operator); dropping a version when a primary goes behind (Knot keeps it).
-- D216 (amends D41, D122, D205, D208, D211, D215) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
+- D216 (amends D41, D122, D205, D208, D211, D214, D215) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
   `update` list (D211) permits the client takes its updates, made one at a time on the version held, saved in
   `state_dir` before the reply, then served.
   - Message (`dedens_proto::Update`): `Update::read` parses a decoded UPDATE into its zone, prerequisites (§2.4:
@@ -3289,9 +3289,18 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     1995 §4). At a load the saved zone serves, whether the zone's `update` list permits any now (a zone whose list
     was removed keeps its serial, which secondaries hold, RFC 1982; it takes no more: REFUSED), unless the zone
     file's serial is ahead of it: an operator's edit with a higher serial replaces the updates, warned of, and the
-    `zone` and `journal` saved are removed, as they end at a version no longer served. A file edited since the
+    `zone` and `journal` saved are removed, as they end at a version no longer served, and the history and
+    the journal held in memory are dropped with them (a journal handle left would append to a file removed). A file edited since the
     last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). A record
     count per UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
+  - IXFR history (amends D214): an update is a version of the zone like a reload's, and its changeset the
+    history's last (`Held::update`: `History::with`), so that an IXFR from the serial before it is answered with
+    the update's changes, as one from the serial before a reload is (D214), and not the zone whole: the reading
+    that follows an update finds the files unchanged and adds nothing. A load that restores a saved version
+    seeds the history from the changesets of its journal (`Journal::changesets`), when the journal ends at that
+    version, so that an IXFR from a version before a restart is answered with the changes too; the history in
+    memory, when the process holds one, is what goes on. A journal that does not end at the saved version (a
+    crash between the two writes) or cannot be read gives an empty history and is cleared by the next append.
   - Replay (amends D205): a signed request verifies within its fudge (300 s) of its Time Signed, so a copy
     captured on the path verifies for up to 600 s of the server's time, and a replayed UPDATE is made again,
     undoing what came after it (a delete replayed once the name was added back). The pipeline keeps, per key, the MAC of
@@ -3313,8 +3322,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     TTL, apex and signing rules; `dedens-server`'s `tests/update.rs` Knot's reply bytes, a signed reply verified,
     REFUSED with EDE 18, an update beyond its line's limits REFUSED, NOTAUTH, NOTIMP without zones, and the
     limits' matching (`zone_access.rs`); `dedensd`'s the limits read from the configuration, the bounds on waiting updates, the order with
-    the other wakes, a load restoring the saved version unless the file is ahead, a secondary's directory left alone, the leftovers swept, and `tests/authoritative.rs` a
-    signed UPDATE over TCP to the binary served and kept across a restart, the unsigned one REFUSED. `just
+    the other wakes, a load restoring the saved version unless the file is ahead, the history of an update and
+    of the journal, a secondary's directory left alone, the leftovers swept, and `tests/authoritative.rs` a
+    signed UPDATE over TCP to the binary served and kept across a restart, an IXFR from the serial before it
+    answered with the update's changes before and after the restart, the unsigned one REFUSED. `just
     update-interop` (outside the gate) runs Knot's `knsupdate` and `kdig` against `dedensd`.
   - Rejected: a swappable zone in `Authoritative` the serving threads read under a lock (the thread reloading owns
     the zones already, and a reload swaps the whole pipeline lock-free for them); making the update on the serving

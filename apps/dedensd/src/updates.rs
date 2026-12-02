@@ -5,7 +5,8 @@
 //!
 //! A zone updated is kept in its directory of `state_dir/zones` ([`secondary::zone_dir`](crate::secondary::zone_dir),
 //! shared with the secondaries'): `zone`, the version served, written whole after each update by the secondaries'
-//! writer, and `journal`, its changesets (D207), the history a transfer by IXFR reads. The `zone` is the commit point ([`save`]). At a load, the version saved serves, whatever the zone's `update` list is, unless the zone
+//! writer, and `journal`, its changesets (D207), the history a transfer by IXFR reads, which a load reads again
+//! ([`restore`]). The `zone` is the commit point ([`save`]). At a load, the version saved serves, whatever the zone's `update` list is, unless the zone
 //! file's serial is ahead of it ([`restore`]): an operator's edit with a higher serial replaces the updates, as
 //! BIND's and Knot's `zonefile-load: difference` do not.
 
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use anyhow::{Context as _, ensure};
 use dedens_proto::edns::InfoCode;
 use dedens_proto::{Name, Rcode, Serial, Update};
+use dedens_server::History;
 use dedens_zone::journal::{Journal, JournalError, JournalLimits};
 use dedens_zone::{Updated, Zone};
 
@@ -118,6 +120,32 @@ impl Drop for Asked {
     }
 }
 
+/// What [`restore`] made of a zone's directory: the zone to serve, and what goes with it.
+#[derive(Debug)]
+pub(crate) struct Restored {
+    pub(crate) zone: Zone,
+    /// The journal of the saved version, opened, when it serves: later appends go to it.
+    pub(crate) journal: Option<Journal>,
+    /// The changes the journal holds, which lead to `zone`: what an IXFR is answered from after a restart (RFC 1995
+    /// §4, D207, D216). Empty when the zone file serves.
+    pub(crate) history: History,
+    /// Whether the zone file replaced what was saved: the history and the journal of before are not those of `zone`
+    /// any more, and a holder of them drops them.
+    pub(crate) replaced: bool,
+}
+
+impl Restored {
+    /// `zone`, from the file, with nothing of the directory, and nothing replaced.
+    pub(crate) fn file(zone: Zone) -> Self {
+        Self {
+            zone,
+            journal: None,
+            history: History::default(),
+            replaced: false,
+        }
+    }
+}
+
 /// The zone the file loaded, `file`, from the files `read`, or the version of it saved in `dir` when there is one and
 /// the file's serial is not ahead of it (RFC 1982). It does not matter whether the zone takes updates now: what an
 /// update made stays served, as a zone file reverted would take the serial back below what secondaries hold.
@@ -126,6 +154,9 @@ impl Drop for Asked {
 /// not the zone file's version, so the file serves and the directory is left as it is. The `.part` files that a
 /// killed process left in the directory are removed first (D104).
 ///
+/// The history the journal holds comes with the saved version, so that a transfer by IXFR from a version before the
+/// restart is answered with the changes (D216); a journal that does not end at the version is not one.
+///
 /// A zone file that wins drops what was saved ([`discard`]): the version and the changesets that end at it are
 /// not those served any more. A zone file that does not win, though edited since the last update, is warned of:
 /// its edit is ignored until the serial is raised.
@@ -133,35 +164,67 @@ pub(crate) fn restore<'a>(
     file: Zone,
     read: impl IntoIterator<Item = &'a Path>,
     dir: &Path,
-) -> Zone {
+) -> Restored {
     let apex = file.apex().clone();
     if dir.join(TIMERS).exists() {
         tracing::warn!(zone = %apex, dir = %dir.display(), "directory holds a secondary's files: the zone file serves, they are left");
-        return file;
+        return Restored::file(file);
     }
     let (path, journal) = (dir.join(ZONE), dir.join(JOURNAL));
-    crate::download::sweep(&[path.clone(), journal], dir);
+    crate::download::sweep(&[path.clone(), journal.clone()], dir);
     if !path.exists() {
-        return file;
+        return Restored::file(file);
     }
     let saved = match crate::zones::stored(&apex, &path) {
         Ok(saved) => saved,
         Err(error) => {
             tracing::error!(zone = %apex, file = %path.display(), error = format!("{error:#}"), "updated zone not read, serving the zone file");
-            return file;
+            return Restored::file(file);
         }
     };
     let (ours, theirs) = (saved.soa().serial, file.soa().serial);
     if Serial::new(theirs) > Serial::new(ours) {
         tracing::warn!(zone = %apex, serial = theirs, updated = ours, "zone file ahead of the updates: they are dropped");
         discard(&apex, dir);
-        return file;
+        return Restored {
+            replaced: true,
+            ..Restored::file(file)
+        };
     }
     if edited_since(read, &path) {
         tracing::warn!(zone = %apex, serial = theirs, updated = ours, "zone file edited since the last update, its serial not ahead of it: the edit is ignored until the serial is raised");
     }
     tracing::info!(zone = %apex, serial = ours, "zone updated before: its last version serves");
-    saved
+    let (journal, history) = replayed(&apex, &journal, &saved);
+    Restored {
+        zone: saved,
+        journal,
+        history,
+        replaced: false,
+    }
+}
+
+/// The journal at `path` opened, and the history it makes, when it ends at the version `saved`: a journal that does
+/// not (a crash between the zone and the changeset, or a journal dropped after an error) cannot serve IXFR, and is
+/// cleared by the next append ([`append`]). One that cannot be opened is warned of, and left to [`save`].
+fn replayed(apex: &Name<'_>, path: &Path, saved: &Zone) -> (Option<Journal>, History) {
+    if !path.exists() {
+        return (None, History::default());
+    }
+    let journal = match Journal::open(path, JournalLimits::default()) {
+        Ok(journal) => journal,
+        Err(error) => {
+            tracing::warn!(zone = %apex, file = %path.display(), %error, "journal not read, IXFR falls back to AXFR");
+            return (None, History::default());
+        }
+    };
+    if journal.tip() != Some(Serial::new(saved.soa().serial)) {
+        return (Some(journal), History::default());
+    }
+    let records = saved.record_count();
+    let history = (journal.changesets().cloned())
+        .fold(History::default(), |history, changeset| history.with(changeset, records));
+    (Some(journal), history)
 }
 
 /// Removes the zone saved in `dir` and its journal, which the zone file replaces.
@@ -353,11 +416,38 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join(TIMERS), "refreshed 1\nexpires 2\n").unwrap();
         let zone = std::fs::read(dir.path().join(ZONE)).unwrap();
         let restored = restore(isi(), [], dir.path());
-        assert!(restored == isi(), "the zone file serves");
+        assert!(restored.zone == isi(), "the zone file serves");
+        assert!(restored.journal.is_none() && restored.history.is_empty() && !restored.replaced);
         let error = save(dir.path(), &updated[0], &mut None).unwrap_err();
         assert!(format!("{error:#}").contains("secondary's files"), "{error:#}");
         assert_eq!(std::fs::read(dir.path().join(ZONE)).unwrap(), zone);
         assert!(dir.path().join(JOURNAL).exists());
+    }
+
+    /// D216: the history a journal holds is that of the version saved, the changes that lead to it, so that an IXFR
+    /// from before a restart is answered with them; a journal that does not end at the version holds none.
+    #[test]
+    fn the_history_is_that_of_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let updated = made(&isi(), &["A.ISI.EDU.", "B.ISI.EDU."]);
+        let mut journal = None;
+        for each in &updated {
+            save(dir.path(), each, &mut journal).unwrap();
+        }
+        let restored = restore(isi(), [], dir.path());
+        assert!(restored.zone == updated[1].loaded.zone, "the last version");
+        assert_eq!(restored.history.len(), 2);
+        assert_eq!(restored.history.tip(), Some(Serial::new(22)));
+        assert_eq!(restored.journal.map(|journal| journal.len()), Some(2));
+        // A zone saved after a journal that never got the changeset: not the version the journal ends at.
+        crate::download::replace_with(&dir.path().join(ZONE), |out| {
+            disk::write_zone(&updated[0].loaded.zone, out)
+        })
+        .unwrap();
+        let restored = restore(isi(), [], dir.path());
+        assert!(restored.zone == updated[0].loaded.zone);
+        assert!(restored.history.is_empty(), "none that ends at it");
+        assert!(restored.journal.is_some(), "left for the next update to clear");
     }
 
     /// D104: the `.part` files a killed update left beside the zone and the journal are removed by a load, and the

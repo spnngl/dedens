@@ -137,6 +137,8 @@ fn what_was_appended_is_there_after_opening_again() {
     assert_eq!(again.discarded(), 0);
     let got: Vec<_> = again.changes_since(Serial::new(1)).expect("kept").collect();
     assert_eq!(got, changesets.iter().collect::<Vec<_>>());
+    assert_eq!(again.changesets().len(), 4);
+    assert!(again.changesets().eq(&changesets), "every one, oldest first");
 }
 
 #[test]
