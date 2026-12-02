@@ -98,6 +98,17 @@ impl Key {
     }
 }
 
+/// Equal when the name (without case), the algorithm and the secret are: the secrets compared in constant time.
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.algorithm == other.algorithm
+            && ring::constant_time::verify_slices_are_equal(&self.secret, &other.secret).is_ok()
+    }
+}
+
+impl Eq for Key {}
+
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Key")
