@@ -3024,7 +3024,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     from the SOA, each clamped (`secondary/timers.rs`, D115): refresh 2 s (Knot `refresh-min-interval`, `schema.c`)
     to 28 days (NSD `max-refresh-time`, `options.c`), retry 1 s (Knot) to 14 days (NSD), expire at least 3 s (Knot);
     jittered down to 90 %, when over 10 s, as NSD's `xfrd_set_timer` (`xfrd.c`), so that zones loaded together do not
-    query together, never later, and never the expire. A zone without a version is tried at 5 s × tries², at most
+    query together, never later, and never the expire. Neither is set past the version's expire (NSD's
+    `xfrd_set_timer_refresh` and `xfrd_set_timer_retry`, "whichever is earlier"; an expire under the refresh is
+    legal), where the zone expires and is due at once from its first try (Knot `zone_perform_expire`, `zone.c`:
+    next refresh and expire now). A zone without a version is tried at 5 s × tries², at most
     2 h, plus a draw under 30 s, Knot's `zone_bootstrap_next` (`src/knot/zone/zone.c`).
   - Expire: a version past its expire is dropped, logged at error and counted; a zone without a version (never
     transferred, expired, or its files not read) is held by the stage (`Authoritative::with_unavailable`) and its
