@@ -150,7 +150,10 @@ impl Pipeline {
             return Step::Drop;
         };
         match &signed {
-            Some(signed) => signed.seal(&client, len, out),
+            Some(signed) => {
+                signed.made(rcode);
+                signed.seal(&client, len, out)
+            }
             None => Step::Reply(len),
         }
     }
