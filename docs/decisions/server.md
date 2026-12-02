@@ -3011,7 +3011,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     cannot order with it, 2^31 apart, counts as behind, as Knot's and NSD's compare), or over UDP whatever the serial: the SOA alone, which tells the client to ask over TCP
     (§4; Knot's `ixfr_process_query`, BIND's `xfrout.c` always, not only when the changes would not fit as §4
     allows). Behind: the changes since its serial condensed into one difference sequence (§6, D207's
-    `Changeset::condense`) when the zone's `History` has them, else the zone whole in AXFR form (§4).
+    `Changeset::condense`) when the zone's `History` has them, else the zone whole in AXFR form (§4). The
+    transfer holds the changesets shared (`Arc`) and condenses them in its first message, after the connection
+    took its turn (below): a client past its quota, or a flood of IXFRs, copies none of the history.
   - History (amends D204): `dedensd` diffs each zone a reload changes against the version it replaces (D207's
     `Zone::diff`) and keeps the changesets in memory, `History::DEPTH` 20 deep (Knot's `journal-max-depth`) and
     never more records than the zone (BIND's `max-ixfr-ratio` 100%: past it the zone is the shorter answer). A
