@@ -83,7 +83,8 @@ struct PrimaryFile {
 /// bound none.
 const MAX_PRIMARIES: usize = 16;
 
-/// A primary's address: an IP address and port, or an IP address, on port 53.
+/// A primary's address: an IP address and port, or an IP address, on port 53; neither the port 0 nor the
+/// unspecified address, which no server answers on.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
 struct Address(SocketAddr);
@@ -92,10 +93,13 @@ impl TryFrom<String> for Address {
     type Error = String;
 
     fn try_from(text: String) -> Result<Self, String> {
-        (text.parse())
+        let address: SocketAddr = (text.parse())
             .or_else(|_| text.parse().map(|ip: IpAddr| SocketAddr::new(ip, 53)))
-            .map(Self)
-            .map_err(|_| format!("`{text}` is not an IP address, with a port or not"))
+            .map_err(|_| format!("`{text}` is not an IP address, with a port or not"))?;
+        if address.port() == 0 || address.ip().is_unspecified() {
+            return Err(format!("`{text}` is port 0 or the unspecified address"));
+        }
+        Ok(Self(address))
     }
 }
 
@@ -121,7 +125,7 @@ impl TryFrom<String> for Domain {
 /// # Errors
 ///
 /// No zone, or more than [`MAX_ZONES`]; a zone given twice; a zone with both or neither of `file` and `secondary`,
-/// with no primary or more than [`MAX_PRIMARIES`]; a zone that does not load, at the start or new to the
+/// with no primary or more than [`MAX_PRIMARIES`]; a secondary zone with an `update` list; a zone that does not load, at the start or new to the
 /// configuration (a zone served keeps its last version, D55); an access list line without a network or with a key
 /// not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks.
 pub(super) fn authoritative(
@@ -147,6 +151,11 @@ pub(super) fn authoritative(
                 zones.push((store.zones.zone(apex, path).with_context(context)?, access));
             }
             (None, Some(secondary)) => {
+                ensure!(
+                    zone.update.is_empty(),
+                    "{}: a secondary zone takes no `update`, UPDATE is refused (D215)",
+                    context()
+                );
                 let primaries = primaries(secondary, keys).with_context(context)?;
                 secondaries.push(Secondary {
                     apex: apex.clone(),
@@ -416,11 +425,27 @@ mod tests {
                 "file: x.zone, secondary: {primaries: [{address: '192.0.2.53'}]}",
                 "give one of `file` and `secondary`",
             ),
+            (
+                "secondary: {primaries: [{address: '192.0.2.53'}]}, update: [{networks: ['192.0.2.0/24']}]",
+                "stage `zones`, zone `example.`: a secondary zone takes no `update`",
+            ),
             ("transfer: []", "give one of `file` and `secondary`"),
             ("secondary: {primaries: []}", "`primaries` is empty"),
             (
                 "secondary: {primaries: [{address: primary.example}]}",
                 "is not an IP address",
+            ),
+            (
+                "secondary: {primaries: [{address: '192.0.2.53:0'}]}",
+                "is port 0 or the unspecified address",
+            ),
+            (
+                "secondary: {primaries: [{address: '0.0.0.0'}]}",
+                "is port 0 or the unspecified address",
+            ),
+            (
+                "secondary: {primaries: [{address: '[::]:53'}]}",
+                "is port 0 or the unspecified address",
             ),
             (
                 "secondary: {primaries: [{address: '192.0.2.53', key: other}]}",
