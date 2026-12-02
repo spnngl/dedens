@@ -377,6 +377,7 @@ pub(super) struct Encrypted(pub(super) Rc<Keys>);
 
 impl Codec for Encrypted {
     type Context = Reply;
+    const STREAMS: bool = false;
 
     fn silenced(&self, pipeline: &Pipeline, ip: IpAddr) -> bool {
         // Both actions: a client denied gets no answer, sealed or not (D99).
