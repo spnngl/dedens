@@ -10,6 +10,7 @@ use dedens_zone::Zone;
 
 use super::finish::reply;
 use super::{Pipeline, Signed, Stage, Step};
+use crate::Authority;
 use crate::reply::Client;
 
 /// An UPDATE the pipeline admitted (D216): well formed, of a zone a stage serves, from a client its access list
@@ -31,6 +32,18 @@ pub struct Updating {
     zone: Arc<Zone>,
     /// The time the request's TSIG was verified at, if it has one: the reply verifies it again at that time.
     verified_at: Option<u64>,
+}
+
+/// REFUSED with EDE 18 (Prohibited, RFC 8914 §4.19) to an UPDATE (RFC 2136 §3.3), written into `out`.
+fn refused(client: &Client<'_>, out: &mut [u8]) -> Step {
+    client
+        .reply(
+            Message::default(),
+            Rcode::REFUSED,
+            Some(InfoCode::PROHIBITED),
+            out,
+        )
+        .map_or(Step::Drop, Step::Reply)
 }
 
 impl Updating {
@@ -75,23 +88,18 @@ impl Pipeline {
         };
         let zones = self.stages.get(..self.zones).unwrap_or_default();
         let held = zones.iter().find_map(|stage| match stage {
-            Stage::Authoritative(zones) => zones
-                .access(update.zone())
-                .filter(|(zone, _)| zone.apex() == update.zone()),
+            Stage::Authoritative(zones) => zones.access(update.zone()),
             _ => None,
         });
-        let Some((zone, access)) = held else {
-            return reply(client, Message::default(), Rcode::NOTAUTH, out);
+        // A secondary zone takes no UPDATE (D215), with a version or without one: refused, as a client its list
+        // does not permit is.
+        let (zone, access) = match held {
+            Some(Authority::Zone(zone, access)) if zone.apex() == update.zone() => (zone, access),
+            Some(Authority::Unavailable(_)) => return refused(client, out),
+            _ => return reply(client, Message::default(), Rcode::NOTAUTH, out),
         };
         if !access.permits_update(from, client.key(), &update) {
-            return client
-                .reply(
-                    Message::default(),
-                    Rcode::REFUSED,
-                    Some(InfoCode::PROHIBITED),
-                    out,
-                )
-                .map_or(Step::Drop, Step::Reply);
+            return refused(client, out);
         }
         Step::Update(Box::new(Updating {
             request: query.wire().into(),

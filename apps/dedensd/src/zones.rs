@@ -830,7 +830,7 @@ pub(crate) mod tests {
         assert!(held.zones.is_empty());
 
         // A secondary zone's version the same (D215).
-        let zone = Held::default().zone(&apex(), &path).unwrap();
+        let zone = Held::default().zone(&apex(), &path, None).unwrap();
         metrics::with_local_recorder(&recorder, || {
             held.transferred(apex(), Some(zone));
             held.begin();
@@ -964,19 +964,19 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = isi(dir.path());
             let mut held = Held::default();
-            held.zone(&apex(), &path).unwrap();
+            held.zone(&apex(), &path, None).unwrap();
             assert_eq!(changes_held(&held, &path), 0);
             rewrite(dir.path(), &path, 21, "ADDED MB F.ISI.ARPA.\n");
-            held.zone(&apex(), &path).unwrap();
+            held.zone(&apex(), &path, None).unwrap();
             assert_eq!(changes_held(&held, &path), 1);
             // Only a comment more: the zone is the same, the files are not.
             rewrite(dir.path(), &path, 21, "; nothing more\n");
-            held.zone(&apex(), &path).unwrap();
+            held.zone(&apex(), &path, None).unwrap();
             assert_eq!(changes_held(&held, &path), 1, "kept");
             assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains("WARN"));
             // A record more, the serial the same.
             rewrite(dir.path(), &path, 21, "ADDED2 MB F.ISI.ARPA.\n");
-            held.zone(&apex(), &path).unwrap();
+            held.zone(&apex(), &path, None).unwrap();
             assert_eq!(changes_held(&held, &path), 0, "reset");
         });
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();

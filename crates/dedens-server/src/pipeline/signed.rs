@@ -155,7 +155,7 @@ impl Keys {
     /// pipeline: the one this pipeline would verify it with; `None` once a reload revoked it (D211, D214). A reload
     /// keeps a key only unchanged.
     pub(super) fn running(&self, key: &Key) -> Option<VerifiedKey<'_>> {
-        let kept = self.keys.get(key.name())?;
+        let kept = self.ring.get(key.name())?;
         (kept.algorithm() == key.algorithm()).then_some(VerifiedKey(kept))
     }
 
@@ -180,8 +180,8 @@ impl<'k> Signed<'k> {
             return Step::Update(updating);
         }
         let len = client.reply(Message::default(), Rcode::NOTAUTH, None, out);
-        seal(client, len, out, |wire| {
-            self.request.replayed().sign(wire, self.now)
+        seal(client, len, out, |message| {
+            self.request.replayed().sign_in(message, self.now)
         })
     }
 
