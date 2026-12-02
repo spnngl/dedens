@@ -454,7 +454,9 @@ fn build(
     );
     let mut pipeline = guard.around(built, previous)?.with_prewarm(warmed);
     if authoritative {
-        pipeline = pipeline.with_keys(keys.ring, Arc::new(unix_seconds));
+        pipeline = pipeline
+            .with_keys(keys.ring, Arc::new(unix_seconds))
+            .with_replays_of(previous);
     }
     Ok(Config {
         listen: file.listen,

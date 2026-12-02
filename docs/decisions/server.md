@@ -3231,8 +3231,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     only does not refuse the update to a line below it (Knot's `acl_allowed` goes on to the next ACL when
     `update_match` fails). It leaves as `Step::Update(Box<Updating>)`: the request's bytes
     and what its reply needs, owned, and the zone (`Arc<Zone>`) the stage serves. `Pipeline::updated(&Updating, rcode, ede, out)` writes the reply once the
-    update is made: the request read and its TSIG verified again (a request past its fudge then is BADTIME), the
-    header and the zone section copied, the other sections empty (§3.8), signed as the request (D211). The replies
+    update is made: the request read and its TSIG verified again, at the time it was verified at first, so that an
+    update that waited past its fudge is not BADTIME, the header and the zone section copied, the other sections
+    empty (§3.8), signed as the request (D211), at the time of the reply. The replies
     are Knot's to the byte on the 20 captured requests that reach it. A secondary's zone (step 13) has no `update`
     list: it refuses, nothing is forwarded (§6).
   - `dedensd` (amends D208): the serving thread hands the update to the thread reloading, which holds the zones
@@ -3266,12 +3267,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). The
     directory is made for the user when root is dropped, as the root files' (D128). A record count per
     UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
-  - Replay (amends D205): no last Time Signed per key, §5.2.3's SHOULD, decided against: an UPDATE replayed as is
-    carries the same Time Signed, which that check passes (it refuses an earlier one only), so it would stop only
-    an older request replayed after a newer one; it would answer BADTIME to a client's own updates reordered over
-    UDP (knsupdate does not retry); Knot and NSD keep none (`src/libknot/tsig-op.c`, `tsig.c`); a client's
-    prerequisites make its replayed update a no-op; the window is the fudge, 300 s, and needs a capture on the
-    path, which a transport with TLS closes.
+  - Replay (amends D205): a signed request verifies within its fudge (300 s) of its Time Signed, so a copy
+    captured on the path verifies for up to 600 s of the server's time, and a replayed UPDATE is made again,
+    undoing what came after it (a delete replayed once the name was added back). The pipeline keeps, per key, the MAC of
+    each signed UPDATE it admitted, until the request's Time Signed plus its fudge, at most `REPLAYS_PER_KEY`
+    1024 (the oldest forgotten first), shared by the pipelines of a reload (`Pipeline::with_replays_of`): a
+    request whose MAC it holds is answered NOTAUTH with a TSIG error BADTIME, signed (§5.2.3: a time the server
+    does not accept; §5.2.3's SHOULD of a last Time Signed per key is not done: it refuses an earlier time only,
+    and a UDP reordering of a client's own updates would be refused), and not made. The MAC covers the message ID
+    (§4.3.2), so a client's retry, which sends a new ID, is another request; only the same bytes are a replay.
+    The cost: a client that resends its bytes after a lost reply is answered BADTIME, though the update was made,
+    until a new request; Knot and NSD keep nothing (`src/libknot/tsig-op.c`, `tsig.c`). Only admitted UPDATEs: a replayed query or transfer request reads and changes nothing.
+    A server restart forgets them: a copy within the window is then admitted once more.
+    The memory is `REPLAYS_PER_KEY` MACs of at most 64 bytes per key, the keys the configuration names.
   - Not yet: UPDATE of a signed zone (online signing); forwarding (§6); GSS-TSIG and
     SIG(0); an UPDATE from `dedens` (TODECIDE, D212).
   - Tests: `dedens-proto`'s `tests/update.rs` the captured requests (D203) as `Update`s (snapshot), each FORMERR
@@ -3287,4 +3295,5 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the zones already, and a reload swaps the whole pipeline lock-free for them); making the update on the serving
     thread (its writes and fsync would stall its queries); replaying the journal over the zone file at each load,
     as Knot's `zonefile-load: difference` (the saved zone is whole, the journal is for IXFR); a per-key last Time
-    Signed (above).
+    Signed (above); BADSIG or a plain REFUSED for a replay (BADTIME says the time is not acceptable, which is the
+    case for a copy, and a client reads it as clock trouble, which a retry with a new ID answers).

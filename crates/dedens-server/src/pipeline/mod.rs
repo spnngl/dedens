@@ -239,6 +239,17 @@ impl Pipeline {
         self
     }
 
+    /// This pipeline remembering the signed UPDATEs `previous` made, so that a reload does not let a request be
+    /// replayed (D216).
+    #[must_use]
+    pub fn with_replays_of(mut self, previous: &Self) -> Self {
+        self.keys = match (self.keys, previous.keys.as_ref()) {
+            (Some(keys), Some(previous)) => Some(keys.replaying(previous)),
+            (keys, _) => keys,
+        };
+        self
+    }
+
     /// The keys requests are verified with, if any: read once, before the privileges are dropped, a reload keeps
     /// them (D211).
     #[must_use]
@@ -453,7 +464,7 @@ impl Pipeline {
         let signed = match self
             .keys
             .as_ref()
-            .map(|keys| keys.verify((&query, wire), &client, out))
+            .map(|keys| keys.verify((&query, wire), &client, out, None))
         {
             None | Some(Ok(None)) => None,
             Some(Ok(Some(signed))) => Some(signed),
@@ -468,8 +479,9 @@ impl Pipeline {
             (Some(signed), Step::Transfer(transfer)) => {
                 Step::Transfer(Box::new(transfer.signed(signed.signer())))
             }
-            // An update's reply is sealed by `Pipeline::updated`, the request verified again.
-            (_, step @ Step::Update(_)) | (None, step) => step,
+            // An update is made once: its reply is sealed by `Pipeline::updated`, the request verified again.
+            (Some(signed), Step::Update(updating)) => signed.admit(updating, &client, out),
+            (None, step) => step,
             // Only replies, transfers and updates come of a signed request: the stages past the zones are refused it.
             (Some(_), _) => Step::Drop,
         }
