@@ -650,20 +650,17 @@ fn refreshed_zone(
         Outcome::Failed => ("failed", false, None),
     };
     metrics::counter!(REFRESHES, "result" => result).increment(1);
-    zone.next = match &zone.version {
-        Some((version, kept)) => {
-            let intervals = Intervals::of(version.soa());
-            let at = if answered {
-                intervals.refresh_at(now, draw)
-            } else {
-                intervals.retry_at(now, draw)
-            };
-            at.min(kept.expires)
-        }
-        None => {
-            zone.tries = zone.tries.saturating_add(1);
-            bootstrap_at(now, zone.tries, draw)
-        }
+    zone.next = if let Some((version, kept)) = &zone.version {
+        let intervals = Intervals::of(version.soa());
+        let at = if answered {
+            intervals.refresh_at(now, draw)
+        } else {
+            intervals.retry_at(now, draw)
+        };
+        at.min(kept.expires)
+    } else {
+        zone.tries = zone.tries.saturating_add(1);
+        bootstrap_at(now, zone.tries, draw)
     };
     new
 }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use dedens_proto::{MAX_NAME_LEN, Name, decode_base64};
 use ring::hmac;
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::algorithm::Algorithm;
@@ -103,7 +104,7 @@ impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.algorithm == other.algorithm
-            && ring::constant_time::verify_slices_are_equal(&self.secret, &other.secret).is_ok()
+            && bool::from(self.secret.ct_eq(&other.secret))
     }
 }
 
