@@ -3038,6 +3038,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     key verified (D211: a changed key is not read until a restart). The TSIG is written in place after the message
     (`sign_in`, also for every signed reply, D211's copy gone): one allocation less a signed reply, and no 16 KB
     copy a message (docs/benchmarks.md).
+  - Access (D211): the zone's `transfer` list is asked again at each message, of the running pipeline, for the
+    request's address and key (verified or none), as the key is: a reload that removes the grant, the key or the
+    zone cuts the transfer at the next message, not at its end up to 120 minutes later. A list that no longer
+    names the client is as the zone's removal: the transfer is not refused, it stops.
   - The stream (`dedensd`): a connection that starts a transfer reads no more requests until it ends, as Knot's
     and NSD's; replies of requests in flight before may come between its messages (RFC 9103 §6.3.2: MAY
     intermingle). A message is made when no more than `TCP_QUEUED` bytes (D47) wait for the writer: a client that

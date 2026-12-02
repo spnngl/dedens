@@ -91,11 +91,17 @@ impl Keys {
         }
     }
 
-    /// The time to sign a message with `key` at, the clock's; `None` once the keyring has no key of its name and
-    /// algorithm: a reload revoked it, and its transfers stop (D211, D214). A reload keeps a key only unchanged.
-    pub(super) fn signing_time(&self, key: &Key) -> Option<u64> {
+    /// The key of the keyring that has the name and the algorithm of `key`, a request's verified at an earlier
+    /// pipeline: the one this pipeline would verify it with; `None` once a reload revoked it (D211, D214). A reload
+    /// keeps a key only unchanged.
+    pub(super) fn running(&self, key: &Key) -> Option<VerifiedKey<'_>> {
         let kept = self.keys.get(key.name())?;
-        (kept.algorithm() == key.algorithm()).then(|| (self.clock)())
+        (kept.algorithm() == key.algorithm()).then_some(VerifiedKey(kept))
+    }
+
+    /// The time to sign a message with `key` at, the clock's; `None` unless [`Keys::running`].
+    pub(super) fn signing_time(&self, key: &Key) -> Option<u64> {
+        self.running(key).map(|_| (self.clock)())
     }
 }
 

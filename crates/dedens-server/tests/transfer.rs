@@ -106,8 +106,13 @@ fn permitting() -> ZoneAccess {
 
 /// The server of `zone`, with its `history`, permitting transfers to [`SECONDARY`] and holding [`key`].
 fn server(zone: Arc<Zone>, history: History) -> Pipeline {
+    guarding(zone, permitting(), history)
+}
+
+/// The server of `zone`, with its `history`, its transfer list `access`, and holding [`key`].
+fn guarding(zone: Arc<Zone>, access: ZoneAccess, history: History) -> Pipeline {
     let apex = zone.apex().clone();
-    let stage = Authoritative::guarded([(zone, permitting())]).expect("one zone");
+    let stage = Authoritative::guarded([(zone, access)]).expect("one zone");
     let keys = Keyring::new([key()]).expect("one key");
     Pipeline::new(vec![Stage::Authoritative(
         stage.with_history(&apex, history),
@@ -376,6 +381,75 @@ fn s5_3_1_a_key_a_reload_revokes_cuts_the_transfer_at_the_next_message() {
         transfer.next(&pipeline, &mut out),
         Next::Message(_)
     ));
+}
+
+#[test]
+fn d214_a_reload_that_no_longer_permits_the_client_cuts_the_transfer_at_the_next_message() {
+    let zone = load(FILES[6]);
+    let key = key();
+    let other: Network = "198.51.100.0/24".parse().expect("a network");
+    let secondary: Network = format!("{SECONDARY}/32").parse().expect("a network");
+    let list = |grants: Vec<Grant>| ZoneAccess::default().with(Action::Transfer, grants);
+    // What a reload may leave the transfer list: another client's, only a key's, none.
+    let reloads = [
+        list(vec![Grant::new([other], None)]),
+        list(vec![Grant::new([secondary], Some(&key))]),
+        list(vec![]),
+    ];
+    for (signed, kept, reloaded) in [
+        (
+            false,
+            list(vec![Grant::new([secondary], None)]),
+            &reloads[0],
+        ),
+        (
+            false,
+            list(vec![Grant::new([secondary], None)]),
+            &reloads[1],
+        ),
+        (
+            false,
+            list(vec![Grant::new([secondary], None)]),
+            &reloads[2],
+        ),
+        (
+            true,
+            list(vec![Grant::new([secondary], Some(&key))]),
+            &reloads[0],
+        ),
+        (
+            true,
+            list(vec![Grant::new([secondary], Some(&key))]),
+            &reloads[2],
+        ),
+    ] {
+        let pipeline = guarding(Arc::clone(&zone), kept, History::default());
+        let signer = signed.then_some(&key);
+        let (request, _) = request(zone.apex(), Asked::Axfr(None), false, signer);
+        let mut out = vec![0; MAX_MESSAGE_LEN];
+        let Step::Transfer(mut transfer) = ask(&pipeline, &request, Transport::Tcp, &mut out)
+        else {
+            unreachable!("a transfer");
+        };
+        let reload = guarding(Arc::clone(&zone), reloaded.clone(), History::default());
+        assert_eq!(transfer.next(&reload, &mut out), Next::Cut);
+        assert!(matches!(
+            transfer.next(&pipeline, &mut out),
+            Next::Message(_)
+        ));
+    }
+}
+
+#[test]
+fn d214_a_reload_that_stops_serving_the_zone_cuts_the_transfer_at_the_next_message() {
+    let zone = load(FILES[6]);
+    let pipeline = server(Arc::clone(&zone), History::default());
+    let (request, _) = request(zone.apex(), Asked::Axfr(None), false, None);
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    let Step::Transfer(mut transfer) = ask(&pipeline, &request, Transport::Tcp, &mut out) else {
+        unreachable!("a transfer");
+    };
+    assert_eq!(transfer.next(&Pipeline::new(vec![]), &mut out), Next::Cut);
 }
 
 #[test]
