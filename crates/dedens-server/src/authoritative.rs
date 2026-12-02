@@ -15,6 +15,7 @@ use dedens_zone::Zone;
 
 use crate::Step;
 use crate::metrics::Answers;
+use crate::pipeline::VerifiedKey;
 use crate::reply::Client;
 use crate::transfer::{History, Transfer};
 use crate::zone_access::{Action, ZoneAccess};
@@ -287,6 +288,18 @@ fn find<T>(
 }
 
 impl Authoritative {
+    /// Whether the transfer list of the zone with `apex` permits `from`, its request signed with `key` if any: what a
+    /// running transfer asks again for each message (D214). `None` when no zone has that apex.
+    pub(crate) fn permits_transfer(
+        &self,
+        apex: &Name<'_>,
+        from: IpAddr,
+        key: Option<VerifiedKey<'_>>,
+    ) -> Option<bool> {
+        let index = self.apex(apex)?;
+        Some(self.access[index].permits(Action::Transfer, from, key))
+    }
+
     /// The answer to `query`, an AXFR or IXFR from `client` at `from`, when a zone has its name as apex and its
     /// class (RFC 5936 §2.2, RFC 1995 §3); `None` passes it on (D214).
     ///
@@ -345,7 +358,7 @@ impl Authoritative {
             None
         };
         let request = (client.header, question.clone().into_owned());
-        let transfer = Transfer::new(Arc::clone(zone), changes, request, client.opt(None));
+        let transfer = Transfer::new(Arc::clone(zone), changes, from, request, client.opt(None));
         Some(Step::Transfer(Box::new(transfer)))
     }
 }

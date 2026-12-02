@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::iter;
-use std::mem;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::{iter, mem};
 
 use dedens_proto::edns::{Edns, EdnsOption, ExtendedError, InfoCode};
 use dedens_proto::{
@@ -151,8 +151,9 @@ pub enum Next {
     Message(usize),
     /// Nothing: the transfer is whole, the connection reads the next request.
     Ended,
-    /// Nothing, and close the connection: the transfer cannot go on. The key the request was signed with is
-    /// revoked (D211), or a record is longer than a message.
+    /// Nothing, and close the connection: the transfer cannot go on. The zone's transfer list no longer permits
+    /// the client, the key the request was signed with is revoked, or the zone is no longer served (D211), or a
+    /// record is longer than a message.
     Cut,
 }
 
@@ -164,6 +165,8 @@ pub enum Next {
 #[derive(Debug)]
 pub struct Transfer {
     zone: Arc<Zone>,
+    /// The client's address, for the transfer list to permit it again at each message (D214).
+    from: IpAddr,
     body: Body,
     cursor: Cursor,
     /// The header of each message: the request's ID and opcode, QR, AA and its RD (RFC 5936 §2.2.1).
@@ -181,6 +184,7 @@ impl Transfer {
     pub(crate) fn new(
         zone: Arc<Zone>,
         changes: Option<Vec<Arc<Changeset>>>,
+        from: IpAddr,
         (header, question): (Header, Question<'static>),
         edns: Option<Edns<'static>>,
     ) -> Self {
@@ -190,6 +194,7 @@ impl Transfer {
         };
         Self {
             zone,
+            from,
             body,
             cursor,
             header: Header {
@@ -227,16 +232,24 @@ impl Transfer {
     ///
     /// Each message is filled to [`MESSAGE_LEN`], its names compressed within it (RFC 5936 §3.4); a record that
     /// alone does not fit gets one of its own, up to 65535 bytes. A signed request's messages are each signed, at
-    /// the time `pipeline`'s clock reads, with the key the request was verified with while `pipeline` holds it: a
-    /// reload that revokes the key (D211) cuts the transfer at the next message.
+    /// the time `pipeline`'s clock reads, with the key the request was verified with while `pipeline` holds it.
+    /// Each message asks `pipeline` again whether the zone's transfer list permits the client and the key (D211):
+    /// a reload that revokes the key or the grant, or stops serving the zone, cuts the transfer at the next message.
+    /// The clients the list permits are asked at each message, not once: a grant revoked is revoked.
     pub fn next(&mut self, pipeline: &Pipeline, out: &mut [u8]) -> Next {
         if self.cursor == Cursor::Done {
             return Next::Ended;
         }
-        if let Body::Pending(pending) = mem::replace(&mut self.body, Body::Zone) {
-            match condensed(pending) {
-                Some(changes) => self.body = Body::Changes(changes),
-                None => self.cursor = Cursor::Opening,
+        let key = self.signer.as_ref().map(ResponseSigner::key);
+        if !pipeline.permits_transfer(self.zone.apex(), self.from, key) {
+            return Next::Cut;
+        }
+        if let Body::Pending(pending) = &mut self.body {
+            if let Some(changes) = condensed(mem::take(pending)) {
+                self.body = Body::Changes(changes);
+            } else {
+                self.body = Body::Zone;
+                self.cursor = Cursor::Opening;
             }
         }
         let now = match &self.signer {
@@ -424,6 +437,7 @@ mod tests {
     use dedens_zone::{Limits, Source};
 
     use super::*;
+    use crate::{Action, Authoritative, Grant, Network, Stage, ZoneAccess};
 
     /// The zone of RFC 1035 §5.3.
     fn isi() -> Arc<Zone> {
@@ -472,10 +486,22 @@ mod tests {
         .map(|changeset| changeset.expect("a changeset"))
     }
 
+    /// The client of the transfers of the tests.
+    const CLIENT: &str = "192.0.2.53";
+
     fn ixfr(zone: &Arc<Zone>, changes: Option<Vec<Arc<Changeset>>>) -> Transfer {
         let question = Question::new(zone.apex().clone(), RecordType::IXFR);
         let request = (Header::default(), question);
-        Transfer::new(Arc::clone(zone), changes, request, None)
+        let from = CLIENT.parse().expect("an address");
+        Transfer::new(Arc::clone(zone), changes, from, request, None)
+    }
+
+    /// A pipeline that serves `zone` and permits transfers of it to [`CLIENT`].
+    fn serving(zone: &Arc<Zone>) -> Pipeline {
+        let network: Network = format!("{CLIENT}/32").parse().expect("a network");
+        let access = ZoneAccess::default().with(Action::Transfer, [Grant::new([network], None)]);
+        let stage = Authoritative::guarded([(Arc::clone(zone), access)]).expect("one zone");
+        Pipeline::new(vec![Stage::Authoritative(stage)])
     }
 
     #[test]
@@ -502,7 +528,7 @@ mod tests {
         assert!(matches!(&transfer.body, Body::Pending(p) if p.len() == 2));
         let mut out = vec![0; MAX_MESSAGE_LEN];
         assert!(matches!(
-            transfer.next(&Pipeline::new(vec![]), &mut out),
+            transfer.next(&serving(&zone), &mut out),
             Next::Message(_)
         ));
         let Body::Changes(changes) = &transfer.body else {
@@ -523,7 +549,7 @@ mod tests {
         let mut transfer = ixfr(&zone, Some(pending));
         assert!(transfer.incremental());
         let mut out = vec![0; MAX_MESSAGE_LEN];
-        let Next::Message(len) = transfer.next(&Pipeline::new(vec![]), &mut out) else {
+        let Next::Message(len) = transfer.next(&serving(&zone), &mut out) else {
             unreachable!("no message");
         };
         assert!(!transfer.incremental());

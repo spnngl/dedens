@@ -14,7 +14,8 @@ use std::time::Duration;
 use dedens_cache::{Cache, Checked, StalePolicy};
 use dedens_proto::edns::{Cookie, EdnsOption, InfoCode};
 use dedens_proto::{
-    Class, Decoded, Flags, Header, Message, Opcode, Query, Question, Rcode, RecordType, Transport,
+    Class, Decoded, Flags, Header, Message, Name, Opcode, Query, Question, Rcode, RecordType,
+    Transport,
 };
 use dedens_tsig::{Key, Keyring};
 
@@ -253,6 +254,32 @@ impl Pipeline {
     /// key of its name and algorithm (D211, D214).
     pub(crate) fn signing_time(&self, key: &Key) -> Option<u64> {
         self.keys.as_ref()?.signing_time(key)
+    }
+
+    /// Whether a transfer of the zone `apex` to the client at `from`, its request signed with `key` if any, may
+    /// go on: the key still in the pipeline's keys and the zone still served, with a `transfer` list that still
+    /// permits the client and the key (D211, D214). A reload that changes what the zone permits, or revokes the key,
+    /// cuts the transfers it runs, as one that serves the zone no more.
+    pub(crate) fn permits_transfer(
+        &self,
+        apex: &Name<'_>,
+        from: IpAddr,
+        key: Option<&Key>,
+    ) -> bool {
+        let key = match key {
+            Some(key) => match self.keys.as_ref().and_then(|keys| keys.running(key)) {
+                Some(running) => Some(running),
+                None => return false,
+            },
+            None => None,
+        };
+        let zones = &self.stages[..self.zones];
+        (zones.iter())
+            .find_map(|stage| match stage {
+                Stage::Authoritative(zones) => zones.permits_transfer(apex, from, key),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// The cookies made and checked, if any.
