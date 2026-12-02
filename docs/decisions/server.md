@@ -3039,10 +3039,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     next refresh and expire now). A zone without a version is tried at 5 s × tries², at most
     2 h, plus a draw under 30 s, Knot's `zone_bootstrap_next` (`src/knot/zone/zone.c`).
   - Expire: a version past its expire is dropped, logged at error and counted; a zone without a version (never
-    transferred, expired, or its files not read) is held by the stage (`Authoritative::with_unavailable`) and its
-    names answered SERVFAIL with EDE 24 Invalid Data (RFC 8914 §4.25), as Knot answers a zone without contents
-    (`NS_NEED_ZONE_CONTENTS`, `src/knot/nameserver/internet.h`) and NSD one not loaded (`query.c`), not left to the
-    next stage. It stays tried as above.
+    transferred, expired, or its files not read) is held by the stage (`Authoritative::with_unavailable`, with the
+    zone's access lists) and its names answered SERVFAIL with EDE 24 Invalid Data (RFC 8914 §4.25), as Knot answers
+    a zone without contents (`NS_NEED_ZONE_CONTENTS`, `src/knot/nameserver/internet.h`) and NSD one not loaded
+    (`query.c`), not left to the next stage; the prewarm leaves such names alone (`Authoritative::holds`). It stays
+    tried as above.
+  - Requests for a zone without a version (closes the TODECIDE on its access lists): the stage routes them by the
+    one holder of a name, `Authoritative::access`, which gives the zone or the unavailable apex with its lists
+    (`Authority`). A transfer (AXFR, IXFR) of such a zone is answered SERVFAIL, as a query, before its `transfer`
+    list: Knot checks the contents first (`NS_NEED_ZONE_CONTENTS`, `axfr.c`, `ixfr.c`), and EDE 24 not 14 (Not
+    Ready), which Knot gives only a transfer held back (`axfr.c:144`, `ixfr.c:187`, a frozen zone); an UPDATE is
+    refused as for every secondary (above). A NOTIFY goes through the zone's `notify` list and starts a refresh, not
+    SERVFAIL: it is what brings a zone its first version (Knot's `notify.c` asks no contents). The sending of
+    transfers is step 14's, NOTIFY's step 15's; they follow these rules.
   - Persistence (`secondary/disk.rs`), `state_dir/zones/<zone>/`, `<zone>` the apex lowercased, bytes outside
     `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives; the
     one layout, `secondary::zone_dir`, of every zone that keeps files, a directory holding either a secondary's
