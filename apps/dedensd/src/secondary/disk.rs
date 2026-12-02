@@ -267,11 +267,16 @@ impl Disk {
             builder.recursive(true);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            let missing: Vec<_> = (self.dir.ancestors())
-                .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+            let missing: Vec<_> = self
+                .dir
+                .ancestors()
+                .take_while(|path| !path.exists())
                 .collect();
             builder.create(&self.dir)?;
-            (missing.iter().filter_map(|path| path.parent())).try_for_each(download::sync_dir)
+            // A relative path's last parent is the empty path, the working directory, which cannot be opened.
+            (missing.iter().filter_map(|path| path.parent()))
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .try_for_each(download::sync_dir)
         };
         make().with_context(|| format!("making `{}`", self.dir.display()))
     }
