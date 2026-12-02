@@ -82,6 +82,10 @@ impl Ask {
 /// cache (RFC 8767 §5), then the response's unless that went out; none after a prefetch. A query parked waits for
 /// the allowance first ([`wait`]), and is given up if it waits too long. A query the recurse stage resolves goes to
 /// [`recurse::resolve`], an UPDATE to [`update`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop whose steps share the query's state: split, each would take the half of it"
+)]
 pub(super) async fn answer<N: Io>(
     thread: &Thread<N>,
     pipeline: &Pipeline,
@@ -184,7 +188,14 @@ pub(super) async fn answer<N: Io>(
         };
         // After `receive`, which put what the response proved in the key cache, and before the client is
         // written to, which may wait.
-        finished(fetched);
+        if let Fetched::Own(result, Some(lead)) = fetched {
+            match result {
+                Ok(response) => lead.finish(Some(&response.wire)),
+                Err(error) if !error.is_local() => lead.finish(None),
+                // Not sent: the followers ask for themselves.
+                Err(_) => drop(lead),
+            }
+        }
         if let Some(reply) = reply {
             deliver(reply).await;
         }
@@ -192,18 +203,6 @@ pub(super) async fn answer<N: Io>(
             return;
         };
         upstream = next;
-    }
-}
-
-/// Tells the queries that wait for the one `fetched` answered what it got, when it led them.
-fn finished(fetched: Fetched<'_>) {
-    if let Fetched::Own(result, Some(lead)) = fetched {
-        match result {
-            Ok(response) => lead.finish(Some(&response.wire)),
-            Err(error) if !error.is_local() => lead.finish(None),
-            // Not sent: the followers ask for themselves.
-            Err(_) => drop(lead),
-        }
     }
 }
 

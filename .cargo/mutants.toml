@@ -290,11 +290,12 @@ exclude_re = [
   # A zone and an unavailable apex holding one name with as many labels are the same apex, which `with_unavailable`
   # refuses (D215): `>=` is `>`.
   'authoritative\.rs:\d+:\d+: replace > with >= in Authoritative::holder$',
-  # The directories a secondary zone's files are made with, synced into their parents (D215): the parents left out
-  # (`!exists` read as `exists`) only lose a directory entry to a power loss, which no test can cut, as the
+  # The directories a secondary zone's, or an updated primary's (D216), files are made with, synced into their parents
+  # (D215): the parents left out (`!exists` read as `exists`) only lose a directory entry to a power loss, which no
+  # test can cut, as the
   # journal's (D207); and the empty path of a relative `dir`, whose sync fails, which no test of the working
   # directory could cover under threads.
-  'disk\.rs:\d+:\d+: delete ! in Disk::made$',
+  'disk\.rs:\d+:\d+: delete ! in made$',
   # The removal of the saved zone and of a journal dropped (D216) warns of a failure other than "not found": the
   # guard decides a log line, and a test would need a file it cannot remove, which running as root (CI containers)
   # removes all the same.
