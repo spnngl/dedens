@@ -280,7 +280,7 @@ exclude_re = [
   # refuses (D215): `>=` is `>`.
   'authoritative\.rs:\d+:\d+: replace > with >= in Authoritative::holder$',
   # The directories a secondary zone's files are made with, synced into their parents (D215): the parents left out
-  # (`exists` read as `!exists`) only lose a directory entry to a power loss, which no test can cut, as the
+  # (`!exists` read as `exists`) only lose a directory entry to a power loss, which no test can cut, as the
   # journal's (D207); and the empty path of a relative `dir`, whose sync fails, which no test of the working
   # directory could cover under threads.
   'disk\.rs:\d+:\d+: delete ! in Disk::made$',
