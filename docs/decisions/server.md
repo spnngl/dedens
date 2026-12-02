@@ -3001,9 +3001,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
     (`file` becomes optional; the settings keep two `Option`s, `file` and `secondary`, one of them checked when the
     stage is built: an `untagged` or flattened enum would answer "did not match any variant" for a typo in either,
-    and `flatten` voids `deny_unknown_fields`). `address` an IP address, port 53 unless given, neither port 0 nor the unspecified
-    address; `key` a name of `keys:` (D211), the
-    queries signed with it; at most `MAX_PRIMARIES`, 16 (D115: each costs up to the SOA query's 10 s when a refresh
+    and `flatten` voids `deny_unknown_fields`). `address` an IP address, port 53 unless given, neither port 0 nor
+    the unspecified address; `key` a name of `keys:` (D211), the queries signed with it; at most `MAX_PRIMARIES`, 16 (D115: each costs up to the SOA query's 10 s when a refresh
     fails; Knot, NSD and BIND bound none). A secondary apex is in one stage. Primaries are asked in order, the first
     that answers decides; transfers are over TCP only (no XoT, the phase's choice). The zone's access lists apply as
     to a zone file's. A secondary zone with a non-empty `update:` is a configuration error: UPDATE is refused for a
@@ -3013,8 +3012,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     after each configuration built, when it differs from the last told, as each transfer rebuilds one
     (`Secondaries::configure`; `Key` compares by name, algorithm and secret, in constant time; a zone kept keeps
     its version and timers, a new one is read from disk, a zone gone is dropped with its refresh, aborted, which
-    frees its slot, its files left and logged: none is deleted, the directory being shared, see below); it sends back each new version, or the end of one
-    (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
+    frees its slot, its files left and logged: none is deleted, the directory being shared, see below); it sends
+    back each new version, or the end of one (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
     the last text read, as a rollover does (D200): a version costs a rebuild, a query nothing. `Secondaries::refresh`
     makes a zone due now: NOTIFY's entry point (step 15), whose NOTIFY during a refresh marks the zone due again at
     its end, or the change it announces waits for the next refresh (NSD keeps the notified serial while a transfer
@@ -3069,14 +3068,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     written after each answer. Read when a zone is first configured: the text loaded (no `$INCLUDE`), the journal
     replayed from its serial (one that does not apply is cleared, warned; a file that is not a journal or is over
     D207's size is removed and made again, warned, and one that cannot be emptied is left, the text and the timers
-    kept all the same: the journal is derived data), served until its expire, refreshed at
-    its refresh; past its expire, or a file that does not read, the zone is transferred again. A `.part` file a
+    kept all the same: the journal is derived data; one that cannot be opened is skipped, warned, and the text
+    written whole after each IXFR), served until its expire, refreshed at its refresh; past its expire, or a file that does not read, the zone is transferred again. A `.part` file a
     killed write left is removed at that read, text or not. The directory is `0700` made or found (a new one synced
     into its parent), and `state_dir/zones` made for the user `dedensd` drops to (amends D122) whenever privileges
     are dropped, whatever the zones, so that a secondary added by a reload finds it (the one entry
     `secondary::dir`, which `privileges::prepare` shares with the downloads' directory: made when missing, left as
     is, whoever owns it, when it exists), and checked writable by it, an error at start, only if the start
-    configuration has a secondary; else warned of, as D128 does. `state_dir` is made for the user before it (it is a
+    configuration has a secondary; else only made, a failure warned of. `state_dir` is made for the user before it (it is a
     directory of root files, D128), or `prepare` would make it as root, with the parents it makes, and the user
     could not write the root anchors' state there; the `state_dir` of the first configuration with a secondary is
     taken, a changed one after that takes a restart for them, warned once per directory.
