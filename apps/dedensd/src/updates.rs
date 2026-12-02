@@ -449,7 +449,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         let restored = restore(isi(), [], dir.path());
-        assert!(restored.zone == updated[0].loaded.zone);
+        assert_eq!(restored.zone, updated[0].loaded.zone);
         assert!(restored.history.is_empty(), "none that ends at it");
         assert!(
             restored.journal.is_some(),

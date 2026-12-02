@@ -443,10 +443,10 @@ fn dirs<'a>(
     if !roots.contains(&downloads.state_dir.as_path()) {
         roots.push(&downloads.state_dir);
     }
-    if !kept {
-        roots.push(zones);
-    } else {
+    if kept {
         written.push(("state_dir", zones));
+    } else {
+        roots.push(zones);
     }
     (written, roots)
 }
