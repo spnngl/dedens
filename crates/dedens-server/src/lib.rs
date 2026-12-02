@@ -43,6 +43,7 @@ pub use authoritative::{Authoritative, Authority, Duplicate};
 pub use budget::{Budget, BudgetError, Budgets, MAX_BUDGET, Slot, Spent};
 pub use cookie::{Cookies, Secret, SecretError, Secrets, Standing};
 pub use forward::{Forward, OdohProxy, Server, Via};
+pub use metrics::TRANSFERS_TOTAL;
 pub use park::{Parking, Place};
 pub use pipeline::{Parked, Pipeline, Stage, Step, Upstream, VerifiedKey, Warm, Warmth};
 pub use plugin::{Answer, Plugin, Records, Reviewer};
