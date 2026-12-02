@@ -493,10 +493,11 @@ impl Pipeline {
             && query.edns().is_none_or(|edns| edns.version == 0)
         {
             return self.update(query, client, from, out);
+        } else if query.edns().is_some_and(|edns| edns.version > 0) {
+            // Before the opcode: a version not implemented is BADVERS whatever the request asks (RFC 6891 §6.1.3).
+            Rcode::BADVERS
         } else if header.opcode != Opcode::QUERY {
             Rcode::NOTIMP
-        } else if query.edns().is_some_and(|edns| edns.version > 0) {
-            Rcode::BADVERS
         } else {
             match query.question() {
                 // A query with a cookie and no question asks for one (RFC 7873 §5.4).
