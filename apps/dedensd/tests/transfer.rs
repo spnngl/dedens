@@ -61,7 +61,7 @@ fn ask(server: SocketAddr, apex: &Name<'static>, asked: Asked) -> TcpStream {
 }
 
 /// What the client reads of `server`'s answer to `asked` of `apex`.
-fn received(server: SocketAddr, apex: &str, asked: Asked) -> Transfer {
+pub(crate) fn received(server: SocketAddr, apex: &str, asked: Asked) -> Transfer {
     let apex: Name<'static> = apex.parse().expect("a name");
     let mut stream = ask(server, &apex, asked);
     let mut reader = Reader::new(apex, ID, asked, None, &Limits::default());
@@ -75,7 +75,7 @@ fn received(server: SocketAddr, apex: &str, asked: Asked) -> Transfer {
 }
 
 /// The records of the zone file at `path`, as `dedens-zone` loads it, against those of `transfer`.
-fn whole(transfer: Transfer) -> dedens_zone::Zone {
+pub(crate) fn whole(transfer: Transfer) -> dedens_zone::Zone {
     let Transfer::Full(loaded) = transfer else {
         unreachable!("not the whole zone: {transfer:?}");
     };

@@ -1,7 +1,9 @@
 //! `dedensd`'s secondary zones (D215), against a primary on the loopback address that replays the captures of Knot
 //! (D203): the first transfer an AXFR (RFC 5936 §2.2), the next an IXFR from the version kept on disk (RFC 1995 §4),
 //! a restart serving that version (another `state_dir` taking one), a primary whose serial is behind ours not followed (RFC 1982 §3.2), and a zone
-//! past its SOA expire (RFC 1034 §4.3.5) answered SERVFAIL with EDE 24 (RFC 8914 §4.25).
+//! past its SOA expire (RFC 1034 §4.3.5) answered SERVFAIL with EDE 24 (RFC 8914 §4.25). A secondary zone is
+//! transferred out as any served zone (D214): by AXFR, and by IXFR as the zone whole, its history not kept (D215);
+//! one without a version answers a transfer SERVFAIL with EDE 24 after its `transfer` list.
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -9,13 +11,16 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dedens_net::transfer::Transfer;
+use dedens_net::transfer::stream::Asked;
 use dedens_proto::edns::{Edns, EdnsOption, InfoCode};
 use dedens_proto::rdata::RData;
-use dedens_proto::{Flags, Message, Name, Question, Rcode, RecordType};
+use dedens_proto::{Flags, Message, Name, Question, Rcode, RecordType, Serial};
 use dedens_testkit::authoritative::{Answers, Peer, Recording, Server as Captured, Transport};
 
 use crate::reload::logged;
-use crate::util::{Server, ask_udp, silent};
+use crate::transfer::{received, whole};
+use crate::util::{Server, ask_tcp, ask_udp, silent};
 
 /// The serial of the root zone of `root-previous.zone`, and of `root.zone`, which `root-ixfr` goes between.
 const PREVIOUS: u32 = 2_026_111_401;
@@ -91,6 +96,29 @@ fn secondary(listen: &str, zone: &str, primary: SocketAddr, state: &Path) -> Str
         "listen: ['{listen}']\nstate_dir: '{}'\npipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n      - {{name: '{zone}', secondary: {{primaries: [{{address: '{primary}'}}]}}}}\n",
         state.display()
     )
+}
+
+/// A server of the secondary zone `zone`, as [`secondary`], its `transfer` list naming `networks`.
+fn transferring(
+    listen: &str,
+    zone: &str,
+    primary: SocketAddr,
+    (state, networks): (&Path, &str),
+) -> String {
+    format!(
+        "listen: ['{listen}']\nstate_dir: '{}'\npipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n      - {{name: '{zone}', secondary: {{primaries: [{{address: '{primary}'}}]}}, transfer: [{{networks: ['{networks}']}}]}}\n",
+        state.display()
+    )
+}
+
+/// The reply to an AXFR of `zone` over TCP, EDNS on: the refusal or error, the stream's first message otherwise.
+fn axfr(server: &Server, zone: &str) -> Message<'static> {
+    let mut query = Message::query(
+        1,
+        Question::new(zone.parse().expect("a name"), RecordType::AXFR),
+    );
+    query.edns = Some(Edns::default());
+    ask_tcp(server.addr, &query.to_vec().expect("a query fits"))
 }
 
 /// Writes the files of the secondary zone kept in directory `dir` of `state`: the zone of `file`, refreshed at
@@ -261,4 +289,52 @@ fn rfc1034_4_3_5_an_expired_zone_is_answered_servfail() {
     assert_eq!(reply.rcode(), Rcode::SERVFAIL);
     assert_eq!(errors(&reply), [InfoCode::INVALID_DATA]);
     assert_eq!(reply.answer.len(), 0);
+}
+
+/// RFC 5936 §2.2, D214: a secondary zone is transferred out by AXFR, whole, as the zone it serves; an IXFR from an
+/// older serial gets it whole too, its history not kept (D215), and from its own serial the SOA alone.
+#[test]
+fn rfc5936_2_2_a_secondary_zone_is_transferred_out_by_axfr() {
+    let state = tempfile::tempdir().expect("a directory");
+    let example = dedens_testkit::path("zones/rfc4035_appendix_a.zone");
+    kept(state.path(), "example.", &example, (0, now() + 3_600_000));
+    let (_quiet, nobody) = silent();
+    let server = Server::configured(|listen| {
+        transferring(listen, "example.", nobody, (state.path(), "127.0.0.0/8"))
+    });
+    serves(&server, "example.", EXAMPLE);
+    let zone = whole(received(server.addr, "example.", Asked::Axfr(None)));
+    assert_eq!(zone.soa().serial, EXAMPLE);
+    let file = dedens_testkit::zone("rfc4035_appendix_a.zone");
+    assert_eq!(zone.record_count(), file.len());
+    let behind = received(
+        server.addr,
+        "example.",
+        Asked::Ixfr(Serial::new(EXAMPLE - 1)),
+    );
+    assert_eq!(whole(behind).record_count(), file.len());
+    let current = received(server.addr, "example.", Asked::Ixfr(Serial::new(EXAMPLE)));
+    assert!(matches!(current, Transfer::UpToDate), "{current:?}");
+}
+
+/// D215, D214: a transfer of a zone without a version is answered SERVFAIL with EDE 24, after its `transfer` list:
+/// a client the list names gets it, one it does not is refused with EDE 18.
+#[test]
+fn d215_a_transfer_of_an_expired_zone_is_servfail_after_the_transfer_list() {
+    let state = tempfile::tempdir().expect("a directory");
+    let example = dedens_testkit::path("zones/rfc4035_appendix_a.zone");
+    kept(state.path(), "example.", &example, (0, 1));
+    let (_quiet, nobody) = silent();
+    for (networks, rcode, error) in [
+        ("127.0.0.0/8", Rcode::SERVFAIL, InfoCode::INVALID_DATA),
+        ("192.0.2.0/24", Rcode::REFUSED, InfoCode::PROHIBITED),
+    ] {
+        let server = Server::configured(|listen| {
+            transferring(listen, "example.", nobody, (state.path(), networks))
+        });
+        let reply = axfr(&server, "example.");
+        assert_eq!(reply.rcode(), rcode, "{networks}");
+        assert_eq!(errors(&reply), [error], "{networks}");
+        assert_eq!(reply.answer.len(), 0);
+    }
 }

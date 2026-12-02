@@ -305,6 +305,8 @@ impl Authoritative {
     /// class (RFC 5936 §2.2, RFC 1995 §3); `None` passes it on (D214).
     ///
     /// The zone's access list decides first: REFUSED with EDE 18 (Prohibited) to a client it does not permit (D211).
+    /// A zone without a version (D215), of class IN, is answered after its list and the transport, SERVFAIL with EDE 24
+    /// (Invalid Data), as Knot does (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`).
     /// Over TCP and TLS the transfer is a [`Step::Transfer`]. An IXFR from a client whose serial is not behind
     /// the zone's, or over UDP, gets the SOA alone (RFC 1995 §2, §4; Knot's `ixfr_process_query`, BIND's
     /// `xfrout.c`); the changes since the client's serial, condensed (§6), when the history has them, else the
@@ -320,15 +322,22 @@ impl Authoritative {
         out: &mut [u8],
     ) -> Option<Step> {
         let question = client.question.as_ref()?;
-        let index = self
-            .apex(&question.name)
-            .filter(|&index| self.zones[index].class() == question.qclass)?;
-        let zone = &self.zones[index];
+        let held = (self.apex(&question.name))
+            .filter(|&index| self.zones[index].class() == question.qclass);
+        let access = if let Some(index) = held {
+            &self.access[index]
+        } else {
+            let missing = (self.unavailable)
+                .binary_search_by(|apex| apex.cmp(&question.name))
+                .ok()
+                .filter(|_| question.qclass == Class::IN)?;
+            &self.unavailable_access[missing]
+        };
         let replied = |len: Option<usize>| Some(len.map_or(Step::Drop, Step::Reply));
         let ixfr = question.qtype == RecordType::IXFR;
         let stream = matches!(client.transport, Transport::Tcp | Transport::Tls);
         let carried = stream || ixfr && client.transport == Transport::Udp;
-        let refusal = if !self.access[index].permits(Action::Transfer, from, client.key()) {
+        let refusal = if !access.permits(Action::Transfer, from, client.key()) {
             Some(InfoCode::PROHIBITED)
         } else if !carried {
             Some(InfoCode::NOT_SUPPORTED)
@@ -339,6 +348,16 @@ impl Authoritative {
             self.answers.refused(ixfr);
             return replied(client.reply(Message::default(), Rcode::REFUSED, Some(error), out));
         }
+        let Some(index) = held else {
+            self.answers.unavailable();
+            return replied(client.reply(
+                Message::default(),
+                Rcode::SERVFAIL,
+                Some(InfoCode::INVALID_DATA),
+                out,
+            ));
+        };
+        let zone = &self.zones[index];
         let changes = if ixfr {
             let Some(serial) = client_serial(query, &question.name) else {
                 return replied(client.reply(Message::default(), Rcode::FORMERR, None, out));
