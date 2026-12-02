@@ -3251,9 +3251,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     each new version (§3.5), builds the pipeline again from the text it last read (D55's reload, no file read, and
     the zones held as they are: no file is looked at, so a file edited without a SIGHUP is not read, nor an
     update just answered dropped by its serial) so the next query is answered from it, then answers. The update
-    is made on the zone the request's pipeline serves, found by `Arc::ptr_eq` against the version the last reading
-    that succeeded gave a pipeline, not by its apex: a reading that failed, or a zone read from another file, or
-    two stages with one apex, make no ambiguity; a zone no longer served is NOTAUTH. At most `MAX_PENDING_PER_ZONE` 8
+    is made on the zone the request's pipeline serves, found by the zone's lineage, not by its apex: the zone held
+    keeps a `Weak` of every version it handed a reading (`Held::zone`), which an update's `Arc` is matched against,
+    and the update is made on the last version, whichever the pipeline that admitted it serves (a second update
+    waiting for the thread is of the pipeline of the version before the first's). The versions nothing holds are
+    dropped at the end of a reading. A zone read from another file, or two stages with one apex, make no
+    ambiguity; a zone no longer served is NOTAUTH. At most `MAX_PENDING_PER_ZONE` 8
     wait for a zone, and `MAX_PENDING` 100 together (Knot's queue of a zone is 8, but only while its updates are
     frozen, `update_enqueue`, `src/knot/nameserver/update.c`; BIND's `update-quota` is 100,
     `bin/include/defaultconfig.h`): past either, REFUSED with EDE 14 (Not Ready), so a zone whose client floods its updates does not take the
