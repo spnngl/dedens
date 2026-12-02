@@ -247,10 +247,7 @@ impl Disk {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    let mode = fs::metadata(&self.dir)?.permissions().mode() & 0o777;
-                    if mode != 0o700 {
-                        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
-                    }
+                    fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
                 }
                 return Ok(());
             }
