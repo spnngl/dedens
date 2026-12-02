@@ -162,14 +162,20 @@ pub(crate) fn sign(
     Ok((mac, len))
 }
 
-/// Runs `write` on `wire` grown to the longest message, with the length of the message it holds, and keeps the
-/// length `write` returns: the [`Vec`] form of the functions that sign in place.
+/// More than the most a TSIG record takes, 606 bytes: two names (owner and algorithm, 255 each), the longest MAC
+/// (SHA-512's 64 bytes), the fixed fields (10 and 16) and the 6 bytes of Other Data of a BADTIME (RFC 8945 §4.2,
+/// §5.2.3). A round figure: a sum here would have mutants no test can tell from the slack.
+const TSIG_ROOM: usize = 1024;
+
+/// Runs `write` on `wire` grown by the room of a TSIG record, with the length of the message it holds, and keeps
+/// the length `write` returns: the [`Vec`] form of the functions that sign in place. Grown to the longest message
+/// instead, a 65535-byte buffer would be zeroed for each message signed.
 pub(crate) fn grown<T>(
     wire: &mut Vec<u8>,
     write: impl FnOnce((&mut [u8], usize)) -> Result<(T, usize), SignError>,
 ) -> Result<T, SignError> {
     let len = wire.len();
-    wire.resize(len.max(MAX_MESSAGE_LEN), 0);
+    wire.resize((len + TSIG_ROOM).min(MAX_MESSAGE_LEN).max(len), 0);
     let written = write((wire, len));
     wire.truncate(written.as_ref().map_or(len, |(_, end)| *end));
     written.map(|(value, _)| value)
