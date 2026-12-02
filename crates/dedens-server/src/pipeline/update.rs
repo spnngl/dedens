@@ -29,9 +29,16 @@ pub struct Updating {
     /// The zone as the stage that admitted the request serves it: what the update is made on, while that version is
     /// the one served, and none if the zone is not served any more.
     zone: Arc<Zone>,
+    /// The time the request's TSIG was verified at, if it has one: the reply verifies it again at that time.
+    verified_at: Option<u64>,
 }
 
 impl Updating {
+    /// Keeps the time `at` the request's TSIG was verified at, for the reply.
+    pub(super) const fn verified_at(&mut self, at: u64) {
+        self.verified_at = Some(at);
+    }
+
     /// The update: its zone, prerequisites and changes.
     #[must_use]
     pub const fn update(&self) -> &Update<'static> {
@@ -93,13 +100,14 @@ impl Pipeline {
             recursion: client.recursion(),
             update: update.into_owned(),
             zone: Arc::clone(zone),
+            verified_at: None,
         }))
     }
 
     /// The reply to `updating` with `rcode`, and the extended error `error` if any, written into `out` (RFC 2136
     /// §3.8): the header and the zone section of the request, no other record; signed with the key of a signed
-    /// request, its TSIG verified again at the clock's time (RFC 8945 §5.3): past the window of `Time Signed`
-    /// the reply is BADTIME, though the update was made.
+    /// request (RFC 8945 §5.3), its TSIG verified again at the time it was verified at first, and the reply signed
+    /// at the clock's time: an update that waited past the window of `Time Signed` is not answered BADTIME.
     ///
     /// `updating` comes from this pipeline.
     pub fn updated(
@@ -116,11 +124,14 @@ impl Pipeline {
         let client = Client::of(&query, updating.transport)
             .with_cookie(updating.cookie)
             .with_recursion(updating.recursion);
-        let signed = match self
-            .keys
-            .as_ref()
-            .map(|keys| keys.verify((&query, &updating.request), &client, out))
-        {
+        let signed = match self.keys.as_ref().map(|keys| {
+            keys.verify(
+                (&query, &updating.request),
+                &client,
+                out,
+                updating.verified_at,
+            )
+        }) {
             None | Some(Ok(None)) => None,
             Some(Ok(Some(signed))) => Some(signed),
             Some(Err(step)) => return step,

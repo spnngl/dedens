@@ -7,14 +7,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use dedens_proto::edns::{EdnsOption, InfoCode};
-use dedens_proto::{Message, Opcode, Rcode, RecordType, Transport};
+use dedens_proto::{Message, Opcode, Rcode, RecordType, Transport, TsigError};
 use dedens_server::{
     Action, Authoritative, Grant, Network, Owner, OwnerMatch, Pipeline, Scope, Stage, Step,
     Updating, ZoneAccess,
 };
 use dedens_testkit::authoritative::{Peer, Recording};
 use dedens_testkit::dns;
-use dedens_tsig::{Keyring, ResponseVerifier, Verified};
+use dedens_tsig::{Keyring, ResponseVerifier, Verified, sign_request};
 use dedens_zone::{Limits, Zone};
 
 use crate::authoritative::example;
@@ -136,6 +136,133 @@ fn rfc8945_s5_3_a_signed_update_is_answered_signed() {
         (reply.rcode(), reply.header.opcode),
         (Rcode::NOERROR, Opcode::UPDATE)
     );
+}
+
+/// RFC 8945 §5.3, D216: an UPDATE that waited for the server to make it, past the window of its Time Signed, is
+/// answered as made, signed at the time of the reply: the request is verified again at the time it was admitted at.
+#[test]
+fn rfc8945_s5_3_the_reply_of_an_update_that_waited_is_signed_at_the_time_of_the_reply() {
+    let key = key();
+    let (request, transport) = captured("update-signed");
+    let record = dedens_proto::find_tsig(&request)
+        .expect("well formed")
+        .expect("signed");
+    let time = record.tsig.time_signed();
+    let (Step::Update(updating), _) = step(&server(time), &request, transport) else {
+        unreachable!("an update");
+    };
+    // The reply is made 400 seconds later, past the fudge of 300: a request verified now would be BADTIME.
+    let later = server(time + 400);
+    let reply = updated(&later, &updating, Rcode::NOERROR);
+    let mut verifier = ResponseVerifier::new(&key, record.tsig.mac());
+    assert_eq!(
+        verifier.verify(&reply, time + 400).ok(),
+        Some(Verified::Signed)
+    );
+    assert_eq!(decode(&reply).rcode(), Rcode::NOERROR);
+    let sealed = dedens_proto::find_tsig(&reply)
+        .expect("well formed")
+        .expect("signed");
+    assert_eq!(sealed.tsig.time_signed(), time + 400);
+    // An update not asked is the other case: the same request, late, is refused.
+    let (_, refused) = step(&server(time + 400), &request, transport);
+    assert_eq!(decode(&refused).rcode(), Rcode::NOTAUTH);
+}
+
+/// RFC 8945 §5.2.3, D216: a signed UPDATE the server admitted is not admitted twice, its Time Signed in the window
+/// or not: the copy is answered NOTAUTH with BADTIME, signed, and never made; another request of the same key, the
+/// same time, is. A reload that keeps the keys keeps what the server has seen.
+#[test]
+fn rfc8945_s5_2_3_a_signed_update_seen_is_not_admitted_again() {
+    let key = key();
+    let (request, transport) = captured("update-signed");
+    let record = dedens_proto::find_tsig(&request)
+        .expect("well formed")
+        .expect("signed");
+    let time = record.tsig.time_signed();
+    let pipeline = server(time);
+    assert!(matches!(
+        step(&pipeline, &request, transport).0,
+        Step::Update(_)
+    ));
+    for now in [time, time + 100, time + 300] {
+        let (step, reply) = step(&server(now).with_replays_of(&pipeline), &request, transport);
+        assert!(matches!(step, Step::Reply(_)), "{step:?}");
+        assert_eq!(decode(&reply).rcode(), Rcode::NOTAUTH);
+        let answer = dedens_proto::find_tsig(&reply)
+            .expect("well formed")
+            .expect("signed");
+        assert_eq!(answer.tsig.error, TsigError::BADTIME);
+        assert_eq!(answer.tsig.other(), &now.to_be_bytes()[2..]);
+        let mut verifier = ResponseVerifier::new(&key, record.tsig.mac());
+        assert_eq!(
+            verifier.verify(&reply, time).ok(),
+            None,
+            "a refusal is not a verified reply"
+        );
+    }
+    // Without what the pipeline saw, the same bytes are admitted.
+    assert!(matches!(
+        step(&server(time), &request, transport).0,
+        Step::Update(_)
+    ));
+    // Another request, another MAC: the ID is covered by it.
+    let other = resigned(&request, 1, time);
+    assert!(matches!(
+        step(&pipeline, &other, transport).0,
+        Step::Update(_)
+    ));
+}
+
+/// The captured signed update `request` with the ID of the request plus `plus`, signed with the captures'' key at
+/// `time`.
+fn resigned(request: &[u8], plus: u16, time: u64) -> Vec<u8> {
+    let mut message = Message::decode(request).expect("a message").message;
+    message.header.id = message.header.id.wrapping_add(plus);
+    message
+        .additional
+        .retain(|record| record.rtype() != RecordType::TSIG);
+    let mut signed = message.to_vec().expect("a message");
+    sign_request(&key(), &mut signed, time).expect("signed");
+    signed
+}
+
+/// D216: the server remembers 1024 requests of a key, the newest: past them the oldest is admitted again, bounded
+/// whatever a key''s holder sends.
+#[test]
+fn d216_the_requests_remembered_are_bounded_per_key() {
+    let (request, transport) = captured("update-signed");
+    let time = dedens_proto::find_tsig(&request)
+        .expect("well formed")
+        .expect("signed")
+        .tsig
+        .time_signed();
+    let pipeline = server(time);
+    let first = resigned(&request, 1, time);
+    for plus in 1..=1024 {
+        let signed = resigned(&request, plus, time);
+        assert!(matches!(
+            step(&pipeline, &signed, transport).0,
+            Step::Update(_)
+        ));
+    }
+    // The 1024th is remembered, the first is the oldest: it is the 1025th that makes it forgotten.
+    assert!(matches!(
+        step(&pipeline, &resigned(&request, 1024, time), transport).0,
+        Step::Reply(_)
+    ));
+    assert!(matches!(
+        step(&pipeline, &first, transport).0,
+        Step::Reply(_)
+    ));
+    assert!(matches!(
+        step(&pipeline, &resigned(&request, 1025, time), transport).0,
+        Step::Update(_)
+    ));
+    assert!(matches!(
+        step(&pipeline, &first, transport).0,
+        Step::Update(_)
+    ));
 }
 
 /// RFC 2136 §3.3, RFC 3007 §3, D211: a client the access list does not permit is REFUSED, signed when its request

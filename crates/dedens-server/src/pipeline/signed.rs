@@ -1,14 +1,16 @@
 //! Signed requests (D211): the TSIG of a request checked before the core's own checks, whatever its opcode (RFC
 //! 8945 §5.2), its failures answered as §5.3.2 says, and the reply to a signed request signed with its key (§5.3).
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dedens_proto::edns::InfoCode;
-use dedens_proto::{Message, Query, Rcode};
+use dedens_proto::{Message, Name, Query, Rcode};
 use dedens_tsig::{Key, Keyring, Refusal, Request, ResponseSigner, SignError, verify_request};
 
-use super::Step;
 use super::finish::reply;
+use super::{Step, Updating};
 use crate::reply::Client;
 use crate::validate::Clock;
 
@@ -17,6 +19,39 @@ use crate::validate::Clock;
 pub(super) struct Keys {
     keys: Keyring,
     clock: Clock,
+    replays: Arc<Replays>,
+}
+
+/// The most requests of one key [`Replays`] remembers.
+const REPLAYS_PER_KEY: usize = 1024;
+
+/// The signed UPDATEs the server made lately, by key: the MAC of each, until the time it could be replayed to the
+/// last (D216). A request verifies within its Fudge of its Time Signed, either side (RFC 8945 §5.2.3), so a copy
+/// of one verifies until its Time Signed plus its Fudge: twice the Fudge after the server first sees it at most.
+/// The MAC covers the request's ID and its records, so a client's retry, with an ID of its own, is another request.
+#[derive(Default)]
+struct Replays(Mutex<HashMap<Name<'static>, VecDeque<(u64, Box<[u8]>)>>>);
+
+impl Replays {
+    /// Whether `request` is seen for the first time, at `now`: if it is, it is remembered. The `REPLAYS_PER_KEY`
+    /// that a key's requests go past in a window forget the oldest, which could then be replayed: a key's holder
+    /// who makes more than that has a signed request of his own to send instead.
+    fn first(&self, request: &Request<'_>, now: u64) -> bool {
+        let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = keys.entry(request.key().name().clone()).or_default();
+        seen.retain(|(until, _)| *until >= now);
+        if seen.iter().any(|(_, mac)| **mac == *request.mac()) {
+            return false;
+        }
+        if seen.len() == REPLAYS_PER_KEY {
+            seen.pop_front();
+        }
+        let until = request
+            .time_signed()
+            .saturating_add(u64::from(request.fudge()));
+        seen.push_back((until, request.mac().into()));
+        true
+    }
 }
 
 impl fmt::Debug for Keys {
@@ -42,15 +77,28 @@ impl<'k> VerifiedKey<'k> {
     }
 }
 
-/// A request verified as signed, and the time it was: its reply is signed with its key at that time.
+/// A request verified as signed, at the time `verified`: its reply is signed with its key at the time `now` it is
+/// made, which is the same for a request answered at once.
 pub(super) struct Signed<'k> {
     request: Request<'k>,
+    replays: &'k Replays,
+    verified: u64,
     now: u64,
 }
 
 impl Keys {
     pub(super) fn new(keys: Keyring, clock: Clock) -> Self {
-        Self { keys, clock }
+        Self {
+            keys,
+            clock,
+            replays: Arc::default(),
+        }
+    }
+
+    /// These keys remembering the requests `previous` did, a reload not forgetting them.
+    pub(super) fn replaying(mut self, previous: &Self) -> Self {
+        self.replays = Arc::clone(&previous.replays);
+        self
     }
 
     pub(super) const fn keyring(&self) -> &Keyring {
@@ -68,19 +116,28 @@ impl Keys {
     /// has none, with no read of the clock and no second walk of the message. A TSIG that is not alone and last or
     /// is malformed is answered FORMERR, unsigned (RFC 8945 §5.2); an unknown key or a wrong MAC NOTAUTH, unsigned,
     /// BADKEY or BADSIG in the TSIG; a time outside the fudge or a truncated MAC NOTAUTH, signed, BADTIME or
-    /// BADTRUNC (§5.2.1 to §5.2.4, §5.3.2). The error is written into `out`.
+    /// BADTRUNC (§5.2.1 to §5.2.4, §5.3.2). The error is written into `out`. The time it is verified at is the
+    /// clock's, or `at` for a request verified before, to answer it: the one that made the update and its reply may
+    /// be seconds apart, and the reply is not BADTIME of a window the request was in.
     pub(super) fn verify(
         &self,
         (query, wire): (&Query<'_>, &[u8]),
         client: &Client<'_>,
         out: &mut [u8],
+        at: Option<u64>,
     ) -> Result<Option<Signed<'_>>, Step> {
         if !query.has_tsig() {
             return Ok(None);
         }
         let now = (self.clock)();
-        match verify_request(&self.keys, wire, now) {
-            Ok(request) => Ok(request.map(|request| Signed { request, now })),
+        let verified = at.unwrap_or(now);
+        match verify_request(&self.keys, wire, verified) {
+            Ok(request) => Ok(request.map(|request| Signed {
+                request,
+                replays: &self.replays,
+                verified,
+                now,
+            })),
             Err(Refusal::Format(_)) => Err(reply(client, Message::default(), Rcode::FORMERR, out)),
             Err(Refusal::NotAuth(not_auth)) => {
                 let len = client.reply(Message::default(), Rcode::NOTAUTH, None, out);
@@ -106,6 +163,25 @@ impl Keys {
 }
 
 impl<'k> Signed<'k> {
+    /// The update `updating` of this request, admitted unless the server made it already (D216): a request seen
+    /// before, its MAC the same, is answered NOTAUTH, signed, BADTIME (RFC 8945 §5.2.3) and not made again. The
+    /// time it was verified at is kept for the reply.
+    pub(super) fn admit(
+        &self,
+        mut updating: Box<Updating>,
+        client: &Client<'_>,
+        out: &mut [u8],
+    ) -> Step {
+        if self.replays.first(&self.request, self.now) {
+            updating.verified_at(self.verified);
+            return Step::Update(updating);
+        }
+        let len = client.reply(Message::default(), Rcode::NOTAUTH, None, out);
+        seal(client, len, out, |wire| {
+            self.request.replayed().sign(wire, self.now)
+        })
+    }
+
     /// The key the request is signed with.
     pub(super) const fn key(&self) -> VerifiedKey<'k> {
         VerifiedKey(self.request.key())

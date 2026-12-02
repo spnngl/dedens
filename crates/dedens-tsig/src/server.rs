@@ -181,6 +181,8 @@ pub fn verify_request<'k>(
     Ok(Some(Request {
         key,
         mac: mac.to_vec(),
+        time_signed: tsig.time_signed(),
+        fudge: tsig.fudge,
     }))
 }
 
@@ -189,6 +191,8 @@ pub fn verify_request<'k>(
 pub struct Request<'k> {
     key: &'k Key,
     mac: Vec<u8>,
+    time_signed: u64,
+    fudge: u16,
 }
 
 impl<'k> Request<'k> {
@@ -202,6 +206,35 @@ impl<'k> Request<'k> {
     #[must_use]
     pub fn mac(&self) -> &[u8] {
         &self.mac
+    }
+
+    /// The request's Time Signed, in seconds since 1970.
+    #[must_use]
+    pub const fn time_signed(&self) -> u64 {
+        self.time_signed
+    }
+
+    /// The request's Fudge, in seconds: it verified at a time within it of [`Request::time_signed`].
+    #[must_use]
+    pub const fn fudge(&self) -> u16 {
+        self.fudge
+    }
+
+    /// The answer to a request the server has seen already (RFC 8945 §5.2.3): NOTAUTH, signed, BADTIME, as to a
+    /// request whose time is not acceptable, which a replay's is not once its first is. Written as [`NotAuth`] is.
+    #[must_use]
+    pub fn replayed(&self) -> NotAuth<'k> {
+        NotAuth {
+            error: TsigError::BADTIME,
+            owner: self.key.name().clone(),
+            algorithm: self.key.algorithm().name(),
+            time: self.time_signed,
+            signed: Some(Signed {
+                key: self.key,
+                request_mac: self.mac.clone(),
+                fudge: self.fudge,
+            }),
+        }
     }
 
     /// The signer of the response, which is a message or a stream of them.
