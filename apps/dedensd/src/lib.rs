@@ -512,7 +512,10 @@ mod tests {
         let zones = ("state_dir", std::path::PathBuf::from("/state/zones"));
         let lists = ("downloads.dir", std::path::PathBuf::from("/lists"));
         let none = build("    type: cache\n");
-        assert_eq!(super::written_dirs(&none.downloads), [zones.clone()]);
+        assert_eq!(
+            super::written_dirs(&none.downloads),
+            std::slice::from_ref(&zones)
+        );
         let some = build("    type: blocklist\n    urls: ['https://lists.example/list.txt']\n");
         assert_eq!(super::written_dirs(&some.downloads), [lists, zones]);
     }

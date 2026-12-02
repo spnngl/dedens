@@ -428,7 +428,7 @@ mod tests {
                 fs::File::create(path)
                     .unwrap()
                     .set_len((1 << 30) + 1)
-                    .unwrap()
+                    .unwrap();
             },
         ];
         for spoil in spoilt {
@@ -444,7 +444,7 @@ mod tests {
                 .load(&apex)
                 .unwrap()
                 .unwrap();
-            assert!(read == zone);
+            assert_eq!(read, zone);
             assert_eq!(timers, kept);
             let journal = Journal::open(files.path().join(JOURNAL), JournalLimits::default());
             assert!(journal.unwrap().is_empty(), "made again at the load");
@@ -479,10 +479,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let (made, found) = (dir.path().join("made"), dir.path().join("found"));
-        fs::create_dir(&found).unwrap();
-        fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
-        for files in [&made, &found] {
+        let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+        fs::create_dir(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        for files in [&new, &old] {
             Disk::new(files.clone())
                 .timers(Kept {
                     refreshed: 1,
