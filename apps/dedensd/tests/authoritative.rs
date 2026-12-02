@@ -316,8 +316,30 @@ fn rfc8945_5_3_a_signed_query_is_answered_signed() {
     );
 }
 
+/// The changes an IXFR of `ISI.EDU.` from the serial 20 brings: one changeset to `serial`, adding `NEW.ISI.EDU.`.
+fn assert_ixfr_brings_the_update(server: &Server, serial: u32) {
+    use dedens_net::transfer::Transfer;
+    use dedens_net::transfer::stream::Asked;
+
+    let asked = Asked::Ixfr(dedens_proto::Serial::new(20));
+    let Transfer::Incremental(changes) = crate::transfer::received(server.addr, "ISI.EDU.", asked)
+    else {
+        unreachable!("not the changes");
+    };
+    let [changes] = &changes[..] else {
+        unreachable!("not one changeset: {changes:?}");
+    };
+    assert_eq!(
+        (changes.from_serial().get(), changes.to_serial().get()),
+        (20, serial)
+    );
+    let added: Vec<_> = changes.added().iter().map(ToString::to_string).collect();
+    assert_eq!(added, ["NEW.ISI.EDU.\t3600\tIN\tA\t10.0.0.1"]);
+}
+
 /// RFC 2136 §3, D216: an UPDATE signed with the key of the zone's `update` list is made, saved in `state_dir`,
-/// served, and answered signed once served; a start restores it. The same unsigned is REFUSED.
+/// served, and answered signed once served; an IXFR from the serial before gets its changes, as after a start,
+/// which restores it. The same unsigned is REFUSED.
 #[test]
 fn rfc2136_3_an_update_permitted_is_served_and_kept() {
     use dedens_proto::{Class, Opcode, Record, Ttl};
@@ -328,7 +350,7 @@ fn rfc2136_3_an_update_permitted_is_served_and_kept() {
     write_key(&secret, TSIG_KEY.secret);
     let config = |listen: &str| {
         let list = format!(
-            "{{name: ISI.EDU, update: [{{networks: ['127.0.0.0/8'], key: {}}}], ",
+            "{{name: ISI.EDU, transfer: [{{networks: ['127.0.0.0/8']}}], update: [{{networks: ['127.0.0.0/8'], key: {}}}], ",
             TSIG_KEY.name
         );
         format!(
@@ -371,10 +393,12 @@ fn rfc2136_3_an_update_permitted_is_served_and_kept() {
     assert_eq!(ask(&server, name, RecordType::A).answer.len(), 1);
     assert_eq!(serial(&server), 21);
     assert!(state.join("zones/isi.edu./journal").exists());
+    assert_ixfr_brings_the_update(&server, 21);
     drop(server);
     let server = Server::configured(config);
     assert_eq!(serial(&server), 21, "restored");
     assert_eq!(ask(&server, name, RecordType::A).answer.len(), 1);
+    assert_ixfr_brings_the_update(&server, 21);
 }
 
 /// D211, D115: a key file others can read is refused at start.

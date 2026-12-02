@@ -239,6 +239,11 @@ impl Journal {
         Some(self.entries.iter().skip(from).map(|e| &e.changeset))
     }
 
+    /// Every changeset, oldest first: what a history of the versions the journal holds is made of.
+    pub fn changesets(&self) -> impl ExactSizeIterator<Item = &Changeset> {
+        self.entries.iter().map(|e| &e.changeset)
+    }
+
     /// Empties the journal: a zone that was replaced whole has no differences from before.
     ///
     /// # Errors

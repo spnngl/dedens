@@ -21,7 +21,7 @@ use dedens_zone::journal::Journal;
 use dedens_zone::{Include, Limits, Rejection, Source, Zone};
 
 use crate::lists::Stamp;
-use crate::updates;
+use crate::updates::{self, Restored};
 
 /// The most bytes a zone file, or a file it includes, holds: 1 GiB (2³⁰), the most RDATA a zone may hold
 /// (`dedens_zone::Limits::rdata_bytes`). The text is read whole before it is parsed, so a bound on it is a bound on
@@ -237,9 +237,14 @@ impl Held {
                 let read = files.iter().map(|(path, _)| path.as_path());
                 updates::restore(zone, read, &state.dir)
             }
-            None => zone,
+            None => Restored::file(zone),
         }) {
-            Ok(zone) => {
+            Ok(Restored {
+                zone,
+                journal,
+                history: restored,
+                replaced,
+            }) => {
                 metrics::counter!(LOADS, "result" => "ok").increment(1);
                 tracing::info!(
                     zone = %apex,
@@ -248,9 +253,17 @@ impl Held {
                     records = zone.record_count(),
                     "zone loaded"
                 );
-                let history = self.zones.get(&key).map_or_else(History::default, |kept| {
-                    changes(apex, &kept.zone, &zone, kept.history.clone())
-                });
+                // What this process held of the zone goes on while the zone file is not what replaced the versions
+                // saved: else the history and the journal restored are all there is, none for a zone not kept.
+                let (history, journal) = match self.zones.get_mut(&key) {
+                    Some(kept) if !replaced => {
+                        let held = kept.state.as_mut().and_then(|(_, journal)| journal.take());
+                        let history = changes(apex, &kept.zone, &zone, kept.history.clone());
+                        (history, held.or(journal))
+                    }
+                    Some(_) => (History::default(), None),
+                    None => (restored, journal),
+                };
                 let zone = Arc::new(zone);
                 let kept = Kept {
                     zone: Arc::clone(&zone),
@@ -259,7 +272,7 @@ impl Held {
                     files,
                     failed: None,
                     used: true,
-                    state: state.map(|state| (state, None)),
+                    state: state.map(|state| (state, journal)),
                 };
                 self.zones.insert(key, kept);
                 Ok(zone)
@@ -352,6 +365,9 @@ impl Held {
             "zone updated"
         );
         metrics::gauge!(SERIAL, "zone" => apex.to_string()).set(f64::from(zone.soa().serial));
+        // The reading that follows finds the files unchanged and keeps this history: it ends at the new version,
+        // so that an IXFR from the one before is answered with the update's changes (RFC 1995 §4, D216).
+        kept.history = kept.history.clone().with(updated.changeset, zone.record_count());
         kept.zone = Arc::new(zone);
         Ok(true)
     }
@@ -513,7 +529,8 @@ fn read(path: &Path, max: u64, files: &mut Files) -> anyhow::Result<Vec<u8>> {
 pub(crate) mod tests {
     use std::fs;
 
-    use dedens_proto::{Message, Opcode, Question, Record, RecordType};
+    use dedens_proto::{Message, Opcode, Question, Record, RecordType, Serial};
+    use dedens_zone::journal::{Journal, JournalLimits};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use super::*;
@@ -569,8 +586,15 @@ pub(crate) mod tests {
         assert_eq!(updated.soa().serial, first.soa().serial + 1);
         assert!(updated.node(&name).is_some());
         assert!(state.join("journal").exists());
-        let restored = Held::default().zone(&apex(), &path, Some(kept(&state)));
+        // The update is the history's last changeset, so that an IXFR from the serial before gets it, whether the
+        // reading that follows finds the files unchanged or a restart reads the journal.
+        let history = held.history(&apex(), &path);
+        assert_eq!((history.len(), history.tip()), (1, Some(Serial::new(21))));
+        let mut restarted = Held::default();
+        let restored = restarted.zone(&apex(), &path, Some(kept(&state)));
         assert!(restored.unwrap() == updated, "restored");
+        let history = restarted.history(&apex(), &path);
+        assert_eq!((history.len(), history.tip()), (1, Some(Serial::new(21))));
         // A zone whose list does not permit updates serves what they made all the same, and takes no more.
         let closed = State {
             dir: state.clone(),
@@ -593,6 +617,30 @@ pub(crate) mod tests {
         assert!(edited.node(&name).is_none(), "the update dropped");
         assert!(!state.join("zone").exists(), "what it saved too");
         assert!(!state.join("journal").exists());
+    }
+
+    /// D216: a zone file whose serial is ahead of the updates replaces them, and with them the history and the
+    /// journal this process holds: a later update is saved in a journal of its own, that starts at the file's version.
+    #[test]
+    fn a_zone_file_ahead_resets_the_history_and_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
+        assert_eq!(held.history(&apex(), &path).len(), 1);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
+        let edited = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        assert_eq!(edited.soa().serial, 30);
+        assert!(held.history(&apex(), &path).is_empty(), "history reset");
+        assert!(!state.join("journal").exists(), "journal removed");
+        assert_eq!(held.update(&adding("B.ISI.EDU."), &edited), Ok(true));
+        let journal = Journal::open(state.join("journal"), JournalLimits::default()).unwrap();
+        assert_eq!(journal.len(), 1, "the old handle wrote nowhere");
+        assert_eq!(journal.tip(), Some(Serial::new(31)));
+        let history = held.history(&apex(), &path);
+        assert_eq!((history.len(), history.tip()), (1, Some(Serial::new(31))));
     }
 
     /// D216, D215: a directory of a secondary the zone was, its `timers` there, serves no copy and is written no
