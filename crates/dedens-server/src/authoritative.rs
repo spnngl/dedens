@@ -289,7 +289,8 @@ fn find<T>(
 
 impl Authoritative {
     /// Whether the transfer list of the zone with `apex` permits `from`, its request signed with `key` if any: what a
-    /// running transfer asks again for each message (D214). `None` when no zone has that apex.
+    /// running transfer asks again for each message (D214). `None` when no zone has that apex. The class is not
+    /// asked: a stage holds one zone per apex (D208), whose class the transfer's start checked.
     pub(crate) fn permits_transfer(
         &self,
         apex: &Name<'_>,

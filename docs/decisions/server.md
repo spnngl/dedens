@@ -3053,7 +3053,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `TRANSFERS_PER_CLIENT` 2 per client (BIND's `transfers-out`, `transfers-per-ns`), past which SERVFAIL, signed
     when the request is. A client is an IPv4 address or an IPv6 /64, an IPv4-mapped address (`::ffff:a.b.c.d`)
     counting as the IPv4 one: a host owns its /64 (RFC 4291 §2.5.4), and would else take a quota for each address
-    it has; `TRANSFER_TIME` 120 minutes (BIND's `max-transfer-time-out`), past which the connection
+    it has, so two secondaries sharing a provider's /64 share its 2 transfers; `TRANSFER_TIME` 120 minutes (BIND's `max-transfer-time-out`), past which the connection
     closes. Knot and NSD bound transfers by their TCP clients only (`tcp-max-clients`, `tcp-count`). There is no
     bound per connection: a connection runs one transfer at a time (above), so its bound is one, and `TRANSFERS` and
     `TRANSFERS_PER_CLIENT` bound the connections. A transfer's peak memory, over the zone (shared) and the buffer,
