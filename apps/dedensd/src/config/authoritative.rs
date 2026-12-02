@@ -730,7 +730,9 @@ mod tests {
         let [Stage::Authoritative(stage)] = pipeline.stages() else {
             panic!("{:?}", pipeline.stages());
         };
-        let (_, access) = stage.access(&"www.example.".parse().unwrap()).unwrap();
+        let Some(Authority::Zone(_, access)) = stage.access(&"www.example.".parse().unwrap()) else {
+            panic!("in the zone");
+        };
         let from = "192.0.2.7".parse().unwrap();
         let key = verified(&pipeline, "k");
         // The change of type `rtype` of the RRset at `owner` deleted (RFC 2136 §2.5.2: class ANY, no data).
