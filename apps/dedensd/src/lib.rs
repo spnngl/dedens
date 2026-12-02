@@ -504,6 +504,16 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    fn dirs<'a>(
+        config: &'a super::Config,
+        zones: &'a std::path::Path,
+    ) -> (
+        Vec<(&'static str, &'a std::path::Path)>,
+        Vec<&'a std::path::Path>,
+    ) {
+        super::dirs(&config.downloads, zones, &config.secondaries)
+    }
+
     /// D122, D128, D215: `state_dir` is made for the user first, then the zones' directory, whatever the zones: one
     /// the user must write if the start configuration has a secondary, else one it may; the lists' only when the
     /// configuration downloads some.
@@ -526,15 +536,6 @@ mod tests {
             std::path::Path::new("/state/zones"),
             std::path::Path::new("/lists"),
         );
-        fn dirs<'a>(
-            config: &'a super::Config,
-            zones: &'a std::path::Path,
-        ) -> (
-            Vec<(&'static str, &'a std::path::Path)>,
-            Vec<&'a std::path::Path>,
-        ) {
-            super::dirs(&config.downloads, zones, &config.secondaries)
-        }
         let none = build("    type: cache\n");
         assert_eq!(dirs(&none, zones), (vec![], vec![state, zones]));
         let urls = build("    type: blocklist\n    urls: ['https://lists.example/list.txt']\n");
