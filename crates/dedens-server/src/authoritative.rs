@@ -36,9 +36,10 @@ pub struct Authoritative {
 pub enum Authority<'a> {
     /// A zone that answers it.
     Zone(&'a Arc<Zone>, &'a ZoneAccess),
-    /// A zone without a version (D215): a query, a transfer (AXFR, IXFR) or an UPDATE of it is answered SERVFAIL, as
-    /// Knot does (`NS_NEED_ZONE_CONTENTS`, before its access lists); a NOTIFY goes through its lists, to start a
-    /// refresh.
+    /// A zone without a version (D215): a query is answered SERVFAIL, and so is a transfer (AXFR, IXFR) from a client
+    /// its `transfer` list permits, one it does not being refused first, as Knot checks the zone, then the client,
+    /// then the contents (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`); an UPDATE is refused, as for
+    /// every secondary; a NOTIFY goes through its lists, to start a refresh.
     Unavailable(&'a ZoneAccess),
 }
 
