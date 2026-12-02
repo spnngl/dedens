@@ -292,6 +292,8 @@ pub(crate) struct Config {
     pub(crate) downloads: Downloads,
     /// The secondary zones of the authoritative stages, which their thread transfers (D215).
     pub(crate) secondaries: Vec<Secondary>,
+    /// Whether a zone takes updates: its versions are kept in `state_dir/zones` (D216).
+    pub(crate) updating: bool,
     /// What upstream servers over TLS and QUIC are checked against.
     pub(crate) trust: Trust,
 }
@@ -413,6 +415,7 @@ fn build(
     let none = Keyring::default();
     let kept = started.map(|_| previous.keys().unwrap_or(&none));
     let keys = keys(&file.keys, kept, &mut store.key_files)?;
+    let updating = file.stages.values().any(StageFile::updates);
     let mut secondaries = Vec::new();
     let (mut built, warmed) = stages(
         &file.pipeline,
@@ -472,6 +475,7 @@ fn build(
         zones,
         downloads,
         secondaries,
+        updating,
         trust: trusted(file.upstream_ca.as_deref())?,
     })
 }

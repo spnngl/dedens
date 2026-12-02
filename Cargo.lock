@@ -1253,6 +1253,7 @@ dependencies = [
  "mimalloc",
  "nix",
  "pin-project-lite",
+ "ring",
  "serde",
  "serde-saphyr",
  "serde_json",

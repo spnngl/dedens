@@ -41,3 +41,6 @@ belongs in `crates/dedens-server` and its sans-IO tests.
   timers included: other threads send it commands (`Secondaries`), and it sends each version to the thread reloading
   (`Wake::Zone`), which holds it in `zones::Held` and builds the pipeline again. A version is kept on disk before it
   is sent; a write that fails is logged, and the version served all the same.
+- An updated primary (D216) keeps its files in the same layout (`secondary::zone_dir`, `disk::write_zone`), written by
+  the thread reloading, not the secondaries': a `timers` file marks a secondary's directory, which updates neither
+  read nor write (a zone that changed kind keeps its old copy). Whoever reads a zone's directory checks that.

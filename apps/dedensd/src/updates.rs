@@ -3,24 +3,24 @@
 //! ([`Held::update`](crate::zones::Held::update)), saves each new version before the reply (§3.5, [`save`]),
 //! serves it, then answers.
 //!
-//! A zone updated is kept in `state_dir/zones/<zone>/`: `zone`, the version served, written whole after each
-//! update, and `journal`, its changesets (D207), the history a transfer by IXFR reads. The `zone` is the commit
-//! point ([`save`]). At a load, the version saved serves, whatever the zone's `update` list is, unless the zone
+//! A zone updated is kept in its directory of `state_dir/zones` ([`secondary::zone_dir`](crate::secondary::zone_dir),
+//! shared with the secondaries'): `zone`, the version served, written whole after each update by the secondaries'
+//! writer, and `journal`, its changesets (D207), the history a transfer by IXFR reads. The `zone` is the commit point ([`save`]). At a load, the version saved serves, whatever the zone's `update` list is, unless the zone
 //! file's serial is ahead of it ([`restore`]): an operator's edit with a higher serial replaces the updates, as
 //! BIND's and Knot's `zonefile-load: difference` do not.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, ensure};
 use dedens_proto::edns::InfoCode;
-use dedens_proto::{Name, Rcode, Record, Serial, Update};
+use dedens_proto::{Name, Rcode, Serial, Update};
 use dedens_zone::journal::{Journal, JournalError, JournalLimits};
-use dedens_zone::{Limits, Source, Updated, Zone};
+use dedens_zone::{Updated, Zone};
 
 use crate::rollover::Wake;
+use crate::secondary::disk::{self, JOURNAL, TIMERS, ZONE};
 
 /// The most updates waiting for the thread reloading, all zones together: 100, BIND's `update-quota`
 /// (`bin/include/defaultconfig.h`), past which it drops them. One past it is REFUSED with EDE 14, Not Ready (RFC
@@ -118,20 +118,13 @@ impl Drop for Asked {
     }
 }
 
-/// The directory of the zone of apex `apex` in `state_dir`: `zones/` and its name in lower case, `/` written
-/// `\047`; the root's `@`, which a name's text never is alone.
-pub(crate) fn dir(state_dir: &Path, apex: &Name<'_>) -> PathBuf {
-    let name = if apex.is_root() {
-        "@".to_owned()
-    } else {
-        apex.to_string().to_ascii_lowercase().replace('/', "\\047")
-    };
-    state_dir.join("zones").join(name)
-}
-
 /// The zone the file loaded, `file`, from the files `read`, or the version of it saved in `dir` when there is one and
 /// the file's serial is not ahead of it (RFC 1982). It does not matter whether the zone takes updates now: what an
 /// update made stays served, as a zone file reverted would take the serial back below what secondaries hold.
+///
+/// A directory that holds `timers` is a secondary's, from before the zone became a primary's (D215): its copy is
+/// not the zone file's version, so the file serves and the directory is left as it is. The `.part` files that a
+/// killed process left in the directory are removed first (D104).
 ///
 /// A zone file that wins drops what was saved ([`discard`]): the version and the changesets that end at it are
 /// not those served any more. A zone file that does not win, though edited since the last update, is warned of:
@@ -142,10 +135,17 @@ pub(crate) fn restore<'a>(
     dir: &Path,
 ) -> Zone {
     let apex = file.apex().clone();
-    let path = dir.join("zone");
-    let saved = match saved(&apex, &path) {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return file,
+    if dir.join(TIMERS).exists() {
+        tracing::warn!(zone = %apex, dir = %dir.display(), "directory holds a secondary's files: the zone file serves, they are left");
+        return file;
+    }
+    let (path, journal) = (dir.join(ZONE), dir.join(JOURNAL));
+    crate::download::sweep(&[path.clone(), journal], dir);
+    if !path.exists() {
+        return file;
+    }
+    let saved = match crate::zones::stored(&apex, &path) {
+        Ok(saved) => saved,
         Err(error) => {
             tracing::error!(zone = %apex, file = %path.display(), error = format!("{error:#}"), "updated zone not read, serving the zone file");
             return file;
@@ -166,7 +166,7 @@ pub(crate) fn restore<'a>(
 
 /// Removes the zone saved in `dir` and its journal, which the zone file replaces.
 fn discard(apex: &Name<'_>, dir: &Path) {
-    for name in ["zone", "journal"] {
+    for name in [ZONE, JOURNAL] {
         let path = dir.join(name);
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -192,24 +192,6 @@ fn edited_since<'a>(read: impl IntoIterator<Item = &'a Path>, saved: &Path) -> b
         .any(|modified| modified > saved)
 }
 
-/// The zone saved at `path`, `None` when there is none.
-fn saved(apex: &Name<'static>, path: &Path) -> anyhow::Result<Option<Zone>> {
-    let text = match std::fs::read(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        read => read.with_context(|| format!("reading `{}`", path.display()))?,
-    };
-    let name = path.display().to_string();
-    let source = Source {
-        name: &name,
-        text: &text,
-        default_ttl: None,
-    };
-    let mut include = |_: &str| Err("not in a zone saved".to_owned());
-    let loaded = Zone::load(apex.clone(), source, &mut include, &Limits::default())
-        .map_err(|report| anyhow!("{report}"))?;
-    Ok(Some(loaded.zone))
-}
-
 /// Saves `updated` in `dir`, made if missing: the zone whole, which is the commit point, then its changeset appended
 /// to `journal`, opened at the first. The zone written is the version a restart serves, so the update is made once
 /// it is: a journal that fails after it is dropped and its file removed, logged, and the transfers by IXFR of the
@@ -219,17 +201,23 @@ fn saved(apex: &Name<'static>, path: &Path) -> anyhow::Result<Option<Zone>> {
 ///
 /// # Errors
 ///
-/// The directory or the zone not written: the update is not made.
+/// The directory or the zone not written: the update is not made. So is one into a directory that holds `timers`,
+/// a secondary's, from before the zone became a primary's: its copy is not overwritten ([`restore`]).
 pub(crate) fn save(
     dir: &Path,
     updated: &Updated,
     journal: &mut Option<Journal>,
 ) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("making `{}`", dir.display()))?;
-    let path = dir.join("zone");
-    crate::download::replace(&path, text(&updated.loaded.zone))
+    ensure!(
+        !dir.join(TIMERS).exists(),
+        "`{}` holds a secondary's files: not overwritten",
+        dir.display()
+    );
+    disk::made(dir)?;
+    let path = dir.join(ZONE);
+    crate::download::replace_with(&path, |out| disk::write_zone(&updated.loaded.zone, out))
         .with_context(|| format!("writing `{}`", path.display()))?;
-    let path = dir.join("journal");
+    let path = dir.join(JOURNAL);
     if let Err(error) = append(&path, updated, journal) {
         let apex = updated.loaded.zone.apex();
         tracing::error!(zone = %apex, file = %path.display(), %error, "journal not written, dropped: IXFR falls back to AXFR");
@@ -263,34 +251,12 @@ fn append(
     .map(|_| ())
 }
 
-/// The text of `zone`: a record a line, its signatures after each node's `RRsets`.
-fn text(zone: &Zone) -> String {
-    let mut text = String::new();
-    for (name, node) in zone.nodes() {
-        let sets = node
-            .rrsets()
-            .map(|(_, set)| set)
-            .chain(node.signature_sets());
-        for set in sets {
-            for rdata in set.rdatas() {
-                let record = Record {
-                    name: name.clone(),
-                    class: zone.class(),
-                    ttl: set.ttl(),
-                    rdata: rdata.clone(),
-                };
-                let _ = writeln!(text, "{record}");
-            }
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use dedens_proto::rdata::RData;
-    use dedens_proto::{Class, Message, Opcode, Question, RecordType, Ttl};
+    use dedens_proto::{Class, Message, Opcode, Question, Record, RecordType, Ttl};
     use dedens_testkit::dns;
+    use dedens_zone::{Limits, Source};
 
     use super::*;
 
@@ -377,25 +343,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// D216: a directory of the secondary the zone was, its `timers` there, is neither read nor written: the zone
+    /// file serves, and an update is not saved over its copy.
     #[test]
-    fn a_zone_has_a_directory_of_its_own() {
-        let state = Path::new("/state");
-        let dir = |apex: &str| dir(state, &dns(apex));
-        assert_eq!(dir("Example."), Path::new("/state/zones/example."));
-        assert_eq!(dir("."), Path::new("/state/zones/@"));
-        assert_eq!(
-            dir("a/b.example."),
-            Path::new("/state/zones/a\\047b.example.")
-        );
+    fn a_secondarys_directory_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let updated = made(&isi(), &["A.ISI.EDU."]);
+        save(dir.path(), &updated[0], &mut None).unwrap();
+        std::fs::write(dir.path().join(TIMERS), "refreshed 1\nexpires 2\n").unwrap();
+        let zone = std::fs::read(dir.path().join(ZONE)).unwrap();
+        let restored = restore(isi(), [], dir.path());
+        assert!(restored == isi(), "the zone file serves");
+        let error = save(dir.path(), &updated[0], &mut None).unwrap_err();
+        assert!(format!("{error:#}").contains("secondary's files"), "{error:#}");
+        assert_eq!(std::fs::read(dir.path().join(ZONE)).unwrap(), zone);
+        assert!(dir.path().join(JOURNAL).exists());
     }
 
-    /// No saved zone is no error; one that cannot be read is, logged before the zone file serves.
+    /// D104: the `.part` files a killed update left beside the zone and the journal are removed by a load, and the
+    /// files of others are not.
     #[test]
-    fn a_saved_zone_unread_is_an_error() {
+    fn the_leftovers_of_a_killed_update_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let apex = dns("example.");
-        assert!(saved(&apex, &dir.path().join("zone")).unwrap().is_none());
-        assert!(saved(&apex, dir.path()).is_err(), "a directory");
+        let updated = made(&isi(), &["A.ISI.EDU."]);
+        save(dir.path(), &updated[0], &mut None).unwrap();
+        let torn = ["zone.k3Ux9f.part", "journal.Q1w2e3.part"];
+        let others = ["zones.k3Ux9f.part", "other.part", "notes"];
+        for name in torn.iter().chain(&others) {
+            std::fs::write(dir.path().join(name), "half").unwrap();
+        }
+        let _ = restore(isi(), [], dir.path());
+        assert!(torn.iter().all(|name| !dir.path().join(name).exists()));
+        assert!(others.iter().all(|name| dir.path().join(name).exists()));
     }
 
     /// An UPDATE of the zone `apex` with no change.
