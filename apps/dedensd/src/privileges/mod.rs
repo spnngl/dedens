@@ -201,7 +201,8 @@ pub(crate) fn resolve(identity: Option<&Identity>) -> anyhow::Result<Plan> {
 /// The drop `plan` decided, after every socket is bound and every file read at start that needs it; it creates what
 /// the dropped user must write first ([`os::prepare`]), and logs it. `written` are the directories the user writes,
 /// each with the setting naming it: that of the lists to download, if the configuration has any (one that `urls`
-/// adds at a reload needs a directory the user can write already), that of the secondary zones (D215). `roots` are
+/// adds at a reload needs a directory the user can write already), and that of the zones' files, `state_dir/zones`
+/// (D215), always: a secondary a reload adds needs it written already. `roots` are
 /// the directories of the root files (D128), made for the user too; one that cannot be is warned of only: its copy,
 /// or the bundled one, serves.
 ///

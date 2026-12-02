@@ -423,6 +423,17 @@ fn read(file: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
 }
 
+/// The directories the user writes once root is dropped, each with the setting naming it: that of the lists, if
+/// `downloads` has any, and that of the zones' files, whatever the zones (D122, D215): a secondary a reload adds
+/// finds it written already.
+fn written_dirs(downloads: &config::Downloads) -> Vec<(&'static str, PathBuf)> {
+    let lists = downloads
+        .written_dir()
+        .map(|dir| ("downloads.dir", dir.to_path_buf()));
+    let zones = ("state_dir", secondary::dir(&downloads.state_dir));
+    lists.into_iter().chain([zones]).collect()
+}
+
 /// Applies `plan` (D122). After a drop, the configuration `file` is read again as the user, so that a file it cannot
 /// read fails the start, not the first reload: its text and what it says. It is read as a reload reads it, after
 /// `previous` built with `store`: each file is opened as the user, and parsed again only if it changed since
@@ -440,15 +451,10 @@ fn drop_root(
 ) -> anyhow::Result<Option<(String, Config)>> {
     let dropping = matches!(plan, privileges::Plan::Drop { .. });
     let downloads = &previous.downloads;
-    let zones = secondary::dir(&downloads.state_dir);
-    let written: Vec<_> = (downloads.written_dir().map(|dir| ("downloads.dir", dir)))
-        .into_iter()
-        .chain(
-            previous
-                .secondaries
-                .first()
-                .map(|_| ("state_dir", zones.as_path())),
-        )
+    let written = written_dirs(downloads);
+    let written: Vec<_> = written
+        .iter()
+        .map(|(setting, dir)| (*setting, dir.as_path()))
         .collect();
     privileges::apply(plan, &written, &downloads.roots_dirs())?;
     if !dropping {
@@ -487,6 +493,30 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    /// D122, D215: the zones' directory is prepared for the user whatever the zones, a configuration with no
+    /// secondary included; the lists' only when it downloads some.
+    #[test]
+    fn d215_the_zones_directory_is_written_by_the_user_whatever_the_zones() {
+        let build = |stage: &str| {
+            let text = format!(
+                "listen: ['127.0.0.1:53']\nstate_dir: /state\ndownloads:\n  dir: /lists\npipeline: [s]\nstages:\n  s:\n{stage}"
+            );
+            super::build(
+                std::path::Path::new("dedensd.yaml"),
+                &text,
+                (&super::Pipeline::default(), None),
+                &mut super::Store::default(),
+            )
+            .unwrap()
+        };
+        let zones = ("state_dir", std::path::PathBuf::from("/state/zones"));
+        let lists = ("downloads.dir", std::path::PathBuf::from("/lists"));
+        let none = build("    type: cache\n");
+        assert_eq!(super::written_dirs(&none.downloads), [zones.clone()]);
+        let some = build("    type: blocklist\n    urls: ['https://lists.example/list.txt']\n");
+        assert_eq!(super::written_dirs(&some.downloads), [lists, zones]);
+    }
+
     /// D195: an unlimited hard limit refused, as macOS refuses it, the soft limit is raised to `OPEN_MAX`, never
     /// lowered to it; a hard limit taken, or refused for another reason, is the end of it.
     #[cfg(unix)]
