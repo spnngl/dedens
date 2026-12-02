@@ -423,15 +423,29 @@ fn read(file: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
 }
 
-/// The directories the user writes once root is dropped, each with the setting naming it: that of the lists, if
-/// `downloads` has any, and that of the zones' files, whatever the zones (D122, D215): a secondary a reload adds
-/// finds it written already.
-fn written_dirs(downloads: &config::Downloads) -> Vec<(&'static str, PathBuf)> {
-    let lists = downloads
+/// The directories made for the user once root is dropped (D122, D215), as [`privileges::apply`] takes them: the
+/// ones it must write, each with the setting naming it, and the ones it may write, made first. The zones' files'
+/// directory is made whatever the zones, so that a secondary a reload adds finds it written already, and is one it
+/// must write only if `secondaries` has one at start: D128 only warns of the others. `state_dir`, its parent, is made
+/// first for the user, not by the zones' directory as root.
+fn dirs<'a>(
+    downloads: &'a config::Downloads,
+    zones: &'a Path,
+    secondaries: &[secondary::Secondary],
+) -> (Vec<(&'static str, &'a Path)>, Vec<&'a Path>) {
+    let mut written: Vec<_> = downloads
         .written_dir()
-        .map(|dir| ("downloads.dir", dir.to_path_buf()));
-    let zones = ("state_dir", secondary::dir(&downloads.state_dir));
-    lists.into_iter().chain([zones]).collect()
+        .map(|dir| ("downloads.dir", dir))
+        .into_iter()
+        .collect();
+    let mut roots = downloads.roots_dirs();
+    roots.push(&downloads.state_dir);
+    if secondaries.is_empty() {
+        roots.push(zones);
+    } else {
+        written.push(("state_dir", zones));
+    }
+    (written, roots)
 }
 
 /// Applies `plan` (D122). After a drop, the configuration `file` is read again as the user, so that a file it cannot
@@ -451,12 +465,9 @@ fn drop_root(
 ) -> anyhow::Result<Option<(String, Config)>> {
     let dropping = matches!(plan, privileges::Plan::Drop { .. });
     let downloads = &previous.downloads;
-    let written = written_dirs(downloads);
-    let written: Vec<_> = written
-        .iter()
-        .map(|(setting, dir)| (*setting, dir.as_path()))
-        .collect();
-    privileges::apply(plan, &written, &downloads.roots_dirs())?;
+    let zones = secondary::dir(&downloads.state_dir);
+    let (written, roots) = dirs(downloads, &zones, &previous.secondaries);
+    privileges::apply(plan, &written, &roots)?;
     if !dropping {
         return Ok(None);
     }
@@ -493,10 +504,11 @@ fn build(
 
 #[cfg(test)]
 mod tests {
-    /// D122, D215: the zones' directory is prepared for the user whatever the zones, a configuration with no
-    /// secondary included; the lists' only when it downloads some.
+    /// D122, D128, D215: `state_dir` is made for the user first, then the zones' directory, whatever the zones: one
+    /// the user must write if the start configuration has a secondary, else one it may; the lists' only when the
+    /// configuration downloads some.
     #[test]
-    fn d215_the_zones_directory_is_written_by_the_user_whatever_the_zones() {
+    fn d215_the_zones_directory_is_prepared_for_the_user_whatever_the_zones() {
         let build = |stage: &str| {
             let text = format!(
                 "listen: ['127.0.0.1:53']\nstate_dir: /state\ndownloads:\n  dir: /lists\npipeline: [s]\nstages:\n  s:\n{stage}"
@@ -509,15 +521,34 @@ mod tests {
             )
             .unwrap()
         };
-        let zones = ("state_dir", std::path::PathBuf::from("/state/zones"));
-        let lists = ("downloads.dir", std::path::PathBuf::from("/lists"));
-        let none = build("    type: cache\n");
-        assert_eq!(
-            super::written_dirs(&none.downloads),
-            std::slice::from_ref(&zones)
+        let (state, zones, lists) = (
+            std::path::Path::new("/state"),
+            std::path::Path::new("/state/zones"),
+            std::path::Path::new("/lists"),
         );
-        let some = build("    type: blocklist\n    urls: ['https://lists.example/list.txt']\n");
-        assert_eq!(super::written_dirs(&some.downloads), [lists, zones]);
+        fn dirs<'a>(
+            config: &'a super::Config,
+            zones: &'a std::path::Path,
+        ) -> (
+            Vec<(&'static str, &'a std::path::Path)>,
+            Vec<&'a std::path::Path>,
+        ) {
+            super::dirs(&config.downloads, zones, &config.secondaries)
+        }
+        let none = build("    type: cache\n");
+        assert_eq!(dirs(&none, zones), (vec![], vec![state, zones]));
+        let urls = build("    type: blocklist\n    urls: ['https://lists.example/list.txt']\n");
+        assert_eq!(
+            dirs(&urls, zones),
+            (vec![("downloads.dir", lists)], vec![state, zones])
+        );
+        let secondary = build(
+            "    type: authoritative\n    zones:\n      - {name: example, secondary: {primaries: [{address: '192.0.2.53'}]}}\n",
+        );
+        assert_eq!(
+            dirs(&secondary, zones),
+            (vec![("state_dir", zones)], vec![state])
+        );
     }
 
     /// D195: an unlimited hard limit refused, as macOS refuses it, the soft limit is raised to `OPEN_MAX`, never
