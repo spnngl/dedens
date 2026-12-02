@@ -25,15 +25,21 @@ pub struct Authoritative {
     /// The apexes of the zones the server is the authority for without a version to answer from, sorted as
     /// `zones`, none of theirs: a secondary zone not transferred yet or expired (D215).
     unavailable: Box<[Name<'static>]>,
+    /// The access lists of the apex at the same index of `unavailable`: a NOTIFY for such a zone is what brings it
+    /// its first version (D215).
+    unavailable_access: Box<[ZoneAccess]>,
     answers: Answers,
 }
 
-/// What holds the name of a question.
-enum Authority<'a> {
+/// What holds a name, with its access lists (D211).
+#[derive(Debug)]
+pub enum Authority<'a> {
     /// A zone that answers it.
-    Zone(&'a Arc<Zone>),
-    /// A zone without a version.
-    Unavailable,
+    Zone(&'a Arc<Zone>, &'a ZoneAccess),
+    /// A zone without a version (D215): a query, a transfer (AXFR, IXFR) or an UPDATE of it is answered SERVFAIL, as
+    /// Knot does (`NS_NEED_ZONE_CONTENTS`, before its access lists); a NOTIFY goes through its lists, to start a
+    /// refresh.
+    Unavailable(&'a ZoneAccess),
 }
 
 /// Two zones of [`Authoritative::new`] have the same apex: which answers would be a guess.
@@ -73,11 +79,13 @@ impl Authoritative {
             zones: zones.into(),
             access: access.into(),
             unavailable: Box::default(),
+            unavailable_access: Box::default(),
             answers: Answers::new(),
         })
     }
 
-    /// The stage with `apexes` the zones of class IN it is the authority for but holds no version of: a name whose
+    /// The stage with `apexes`, each with its access lists, the zones of class IN it is the authority for but holds
+    /// no version of: a name whose
     /// longest apex is one of them is answered SERVFAIL with EDE 24, Invalid Data (RFC 8914 §4.25: "its most recent
     /// zone being too old or having expired"), as Knot answers a zone without contents (`NS_NEED_ZONE_CONTENTS`,
     /// `nameserver/internet.h`) and NSD one configured but not loaded (`query.c`, `answer_lookup_zone`) (D215). The
@@ -88,21 +96,23 @@ impl Authoritative {
     /// [`Duplicate`] when an apex is given twice, or is that of a zone of the stage.
     pub fn with_unavailable(
         mut self,
-        apexes: impl IntoIterator<Item = Name<'static>>,
+        apexes: impl IntoIterator<Item = (Name<'static>, ZoneAccess)>,
     ) -> Result<Self, Duplicate> {
         let mut apexes: Vec<_> = apexes.into_iter().collect();
-        apexes.sort();
-        if let Some(pair) = apexes.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(Duplicate(pair[0].clone()));
+        apexes.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if let Some(pair) = apexes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Duplicate(pair[0].0.clone()));
         }
-        if let Some(apex) = apexes.iter().find(|apex| {
+        if let Some((apex, _)) = apexes.iter().find(|(apex, _)| {
             self.zones
                 .binary_search_by(|zone| zone.apex().cmp(apex))
                 .is_ok()
         }) {
             return Err(Duplicate(apex.clone()));
         }
+        let (apexes, access): (Vec<_>, Vec<_>) = apexes.into_iter().unzip();
         self.unavailable = apexes.into();
+        self.unavailable_access = access.into();
         Ok(self)
     }
 
@@ -125,12 +135,19 @@ impl Authoritative {
         self.index(name).map(|index| &self.zones[index])
     }
 
-    /// [`Authoritative::zone`] of `name`, with its access lists (D211): what a transfer, NOTIFY or UPDATE of the
-    /// zone asks.
+    /// What holds `name` (the zone, or the zone without a version, whose apex is the longest it is at or below),
+    /// with its access lists (D211): what a transfer, NOTIFY or UPDATE of the zone asks. Not DS-aware: the name is a
+    /// request's zone, not a question's.
     #[must_use]
-    pub fn access(&self, name: &Name<'_>) -> Option<(&Arc<Zone>, &ZoneAccess)> {
-        self.index(name)
-            .map(|index| (&self.zones[index], &self.access[index]))
+    pub fn access(&self, name: &Name<'_>) -> Option<Authority<'_>> {
+        let mut buf = [0; MAX_NAME_LEN];
+        self.holder(name.to_wire(&mut buf), name.label_count())
+    }
+
+    /// Whether a zone, with or without a version, holds `name`: this stage is the authority for it.
+    #[must_use]
+    pub fn holds(&self, name: &Name<'_>) -> bool {
+        self.access(name).is_some()
     }
 
     /// The index in `zones` of [`Authoritative::zone`] of `name`.
@@ -147,16 +164,17 @@ impl Authoritative {
     /// What holds the name `wire`, uncompressed, of `count` labels: the zone or the unavailable apex that is the
     /// longest it is at or below.
     fn holder(&self, wire: &[u8], count: usize) -> Option<Authority<'_>> {
-        let zone = find(&self.zones, |zone| zone.apex(), wire, count).map(|i| &self.zones[i]);
+        let zone = find(&self.zones, |zone| zone.apex(), wire, count);
         let unavailable = find(&self.unavailable, |apex| apex, wire, count);
+        let held = |i: usize| Authority::Zone(&self.zones[i], &self.access[i]);
         match (zone, unavailable) {
             (Some(zone), Some(i))
-                if zone.apex().label_count() > self.unavailable[i].label_count() =>
+                if self.zones[zone].apex().label_count() > self.unavailable[i].label_count() =>
             {
-                Some(Authority::Zone(zone))
+                Some(held(zone))
             }
-            (_, Some(_)) => Some(Authority::Unavailable),
-            (Some(zone), None) => Some(Authority::Zone(zone)),
+            (_, Some(i)) => Some(Authority::Unavailable(&self.unavailable_access[i])),
+            (Some(zone), None) => Some(held(zone)),
             (None, None) => None,
         }
     }
@@ -185,8 +203,8 @@ impl Authoritative {
     pub(crate) fn reply(&self, client: &Client<'_>, out: &mut [u8]) -> Option<Step> {
         let question = client.question.as_ref()?;
         let zone = match self.authority(question)? {
-            Authority::Zone(zone) => zone,
-            Authority::Unavailable => {
+            Authority::Zone(zone, _) => zone,
+            Authority::Unavailable(_) => {
                 if question.qclass != Class::IN && question.qclass != Class::ANY {
                     return None;
                 }
@@ -346,19 +364,25 @@ mod tests {
         let names = |names: [&str; 2]| names.map(|name| name.parse().expect("a name"));
         let error = (stage
             .clone()
-            .with_unavailable(names(["a.example.", "A.EXAMPLE."])))
+            .with_unavailable(open(names(["a.example.", "A.EXAMPLE."]))))
         .expect_err("twice");
         assert_eq!(error.to_string(), "zone `a.example.` is given twice");
-        let error = (stage.with_unavailable(names(["org.", "Example."]))).expect_err("a zone");
+        let error =
+            (stage.with_unavailable(open(names(["org.", "Example."])))).expect_err("a zone");
         assert_eq!(error.to_string(), "zone `Example.` is given twice");
+    }
+
+    /// `apexes` with no access list.
+    fn open(apexes: [Name<'static>; 2]) -> [(Name<'static>, ZoneAccess); 2] {
+        apexes.map(|apex| (apex, ZoneAccess::default()))
     }
 
     /// What holds `name`: the apex of its zone, or `!` and the unavailable apex.
     fn held(stage: &Authoritative, name: &str, qtype: RecordType) -> Option<String> {
         let question = Question::new(name.parse().expect("a name"), qtype);
         stage.authority(&question).map(|authority| match authority {
-            Authority::Zone(zone) => zone.apex().to_string(),
-            Authority::Unavailable => "unavailable".to_owned(),
+            Authority::Zone(zone, _) => zone.apex().to_string(),
+            Authority::Unavailable(_) => "unavailable".to_owned(),
         })
     }
 
@@ -366,7 +390,9 @@ mod tests {
     fn an_unavailable_zone_holds_its_names_by_the_longest_apex() {
         let stage = Authoritative::new(["example.", "b.a.example."].map(zone))
             .and_then(|stage| {
-                stage.with_unavailable(["a.example.", "org."].map(|n| n.parse().expect("a name")))
+                stage.with_unavailable(open(
+                    ["a.example.", "org."].map(|n| n.parse().expect("a name")),
+                ))
             })
             .expect("no apex twice");
         let cases = [

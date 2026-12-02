@@ -5,7 +5,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use dedens_proto::{Message, Question, RecordType};
-use dedens_server::{Action, Authoritative, Grant, Network, Pipeline, VerifiedKey, ZoneAccess};
+use dedens_server::{
+    Action, Authoritative, Authority, Grant, Network, Pipeline, VerifiedKey, ZoneAccess,
+};
 use dedens_testkit::dns;
 use dedens_tsig::{Algorithm, Key, Keyring, sign_request};
 
@@ -168,11 +170,34 @@ fn the_stage_holds_each_zones_lists() {
     let open = Grant::new(networks(&["192.0.2.0/24"]), None);
     let access = ZoneAccess::default().with(Action::Transfer, [open]);
     let stage = Authoritative::guarded([(example(), access)]).expect("one zone");
-    let (zone, access) = stage.access(&dns("www.example.")).expect("in the zone");
+    let Some(Authority::Zone(zone, access)) = stage.access(&dns("www.example.")) else {
+        panic!("in the zone");
+    };
     assert_eq!(zone.apex(), &dns("example."));
     assert!(access.permits(Action::Transfer, addr("192.0.2.1"), None));
     assert!(stage.access(&dns("example.org.")).is_none());
     let plain = Authoritative::new([example()]).expect("one zone");
-    let (_, access) = plain.access(&dns("example.")).expect("in the zone");
+    let Some(Authority::Zone(_, access)) = plain.access(&dns("example.")) else {
+        panic!("in the zone");
+    };
     assert!(!access.permits(Action::Transfer, addr("192.0.2.1"), None));
+}
+
+/// D215: a zone without a version holds its names with its own lists, and the stage holds them: a NOTIFY for it
+/// finds its `notify` line, a transfer finds it unavailable (Knot answers SERVFAIL there, `axfr.c`, `ixfr.c`).
+#[test]
+fn a_zone_without_a_version_holds_its_names_with_its_lists() {
+    let open = Grant::new(networks(&["192.0.2.0/24"]), None);
+    let notify = ZoneAccess::default().with(Action::Notify, [open]);
+    let stage = Authoritative::new([example()])
+        .and_then(|stage| stage.with_unavailable([(dns("org"), notify)]))
+        .expect("two apexes");
+    let Some(Authority::Unavailable(access)) = stage.access(&dns("www.org.")) else {
+        panic!("unavailable");
+    };
+    assert!(access.permits(Action::Notify, addr("192.0.2.1"), None));
+    assert!(!access.permits(Action::Transfer, addr("192.0.2.1"), None));
+    assert!(stage.holds(&dns("www.org.")));
+    assert!(stage.holds(&dns("www.example.")));
+    assert!(!stage.holds(&dns("www.net.")));
 }

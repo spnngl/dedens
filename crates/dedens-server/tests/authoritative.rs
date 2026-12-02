@@ -9,7 +9,9 @@ use std::sync::Arc;
 use dedens_cache::{Cache, Config};
 use dedens_proto::edns::{Edns, EdnsFlags, EdnsOption, InfoCode};
 use dedens_proto::{Class, Flags, Message, Question, Rcode, Record, RecordType, Transport, Ttl};
-use dedens_server::{Access, Authoritative, Denial, Forward, Network, Pipeline, Stage, Step};
+use dedens_server::{
+    Access, Authoritative, Denial, Forward, Network, Pipeline, Stage, Step, ZoneAccess,
+};
 use dedens_testkit::dns;
 use dedens_zone::{Limits, Source, Zone};
 
@@ -505,7 +507,7 @@ fn rfc1034_4_3_2_a_name_of_another_class_goes_on() {
 #[test]
 fn rfc8914_4_25_a_zone_without_a_version_is_servfail() {
     let unavailable = Authoritative::new([example()])
-        .and_then(|stage| stage.with_unavailable([dns("org")]))
+        .and_then(|stage| stage.with_unavailable([(dns("org"), ZoneAccess::default())]))
         .expect("two apexes");
     let pipeline = Pipeline::new(vec![
         Stage::Authoritative(unavailable),

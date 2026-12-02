@@ -9,8 +9,8 @@ use dedens_cache::{Cache, Config};
 use dedens_dnssec::{Limits, TrustAnchors, Validator};
 use dedens_proto::{Class, Flags, Message, Question, Rcode, RecordType, Transport};
 use dedens_server::{
-    Answer, Budget, Budgets, Forward, Pipeline, Plugin, Stage, Step, Upstream, Validating, Warm,
-    Warmth,
+    Answer, Authoritative, Budget, Budgets, Forward, Pipeline, Plugin, Stage, Step, Upstream,
+    Validating, Warm, Warmth, ZoneAccess,
 };
 use dedens_testkit::dnssec::Captures;
 use dedens_testkit::{captured, dns, query};
@@ -208,6 +208,26 @@ fn what_a_stage_before_the_cache_answers_is_not_asked() {
         panic!("two names");
     };
     assert!(matches!(pipeline.prewarm(blocked, 0), Warmth::Local));
+    assert!(matches!(pipeline.prewarm(other, 0), Warmth::Upstream(_)));
+}
+
+/// D215: a name under a zone the stage is the authority for but holds no version of (a secondary not transferred
+/// yet) is not asked upstream either: the stage answers it SERVFAIL, so it is kept out of the cache as a zone's are.
+#[test]
+fn a_name_under_a_zone_without_a_version_is_not_asked() {
+    let stage = Authoritative::new([])
+        .and_then(|stage| stage.with_unavailable([(dns("org"), ZoneAccess::default())]))
+        .expect("one apex");
+    let pipeline = Pipeline::new(vec![
+        Stage::Authoritative(stage),
+        Stage::Cache(Arc::new(Cache::new(Config::default()).expect("settings"))),
+        Stage::Forward(Forward::new(servers()).expect("servers")),
+    ])
+    .with_prewarm([a_of("www.org"), a_of("www.net")]);
+    let [under, other] = pipeline.warmed() else {
+        panic!("two names");
+    };
+    assert!(matches!(pipeline.prewarm(under, 0), Warmth::Local));
     assert!(matches!(pipeline.prewarm(other, 0), Warmth::Upstream(_)));
 }
 

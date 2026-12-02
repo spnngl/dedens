@@ -136,7 +136,7 @@ impl Pipeline {
                 Stage::Authoritative(zones) => {
                     if query
                         .question()
-                        .is_some_and(|question| zones.zone(&question.name).is_some())
+                        .is_some_and(|question| zones.holds(&question.name))
                     {
                         return Warmth::Local;
                     }
