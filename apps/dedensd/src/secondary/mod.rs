@@ -65,7 +65,7 @@ pub(crate) fn describe() {
 }
 
 /// A secondary zone, as configured.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Secondary {
     pub(crate) apex: Name<'static>,
     /// Asked in order.
@@ -73,7 +73,7 @@ pub(crate) struct Secondary {
 }
 
 /// A primary of a secondary zone.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Primary {
     pub(crate) address: SocketAddr,
     /// What signs the queries (RFC 8945), if any.
@@ -107,6 +107,9 @@ pub(crate) struct Secondaries {
     wakes: mpsc::Sender<Wake>,
     /// The thread's commands, once started.
     commands: Option<flume::Sender<Command>>,
+    /// The zones the thread was last told: a reload that changes none costs it nothing, where each transfer of a
+    /// zone of a primary of the configuration rebuilds the pipeline (O(zones), D215).
+    told: Vec<Secondary>,
 }
 
 impl Secondaries {
@@ -117,6 +120,7 @@ impl Secondaries {
             warned: None,
             wakes,
             commands: None,
+            told: Vec::new(),
         }
     }
 
@@ -148,8 +152,11 @@ impl Secondaries {
                 Err(error) => tracing::error!(%error, "secondary zones not served: no thread"),
             }
         }
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::Configure(secondaries));
+        if let Some(commands) = &self.commands
+            && self.told != secondaries
+        {
+            let _ = commands.send(Command::Configure(secondaries.clone()));
+            self.told = secondaries;
         }
     }
 
@@ -724,6 +731,49 @@ mod tests {
     /// The timers of the version of `zone`.
     fn kept(zone: &Held) -> Kept {
         zone.version.as_ref().map(|(_, kept)| *kept).unwrap()
+    }
+
+    /// A configuration that leaves the zones as they were is not sent to the thread again; one that changes a
+    /// primary's key, address or order, adds or drops a zone, is (D215).
+    #[test]
+    fn the_thread_is_told_only_what_changed() {
+        let (wakes, _) = mpsc::channel();
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        let (commands, told) = flume::unbounded();
+        secondaries.commands = Some(commands);
+        let zone = |label: &str, address: &str, secret: &[u8]| Secondary {
+            apex: format!("{label}.example.").parse().unwrap(),
+            primaries: vec![Primary {
+                address: address.parse().unwrap(),
+                key: Some(
+                    dedens_tsig::Key::new(
+                        "k.".parse().unwrap(),
+                        dedens_tsig::Algorithm::HmacSha256,
+                        secret.to_vec(),
+                    )
+                    .unwrap(),
+                ),
+            }],
+        };
+        let mut told_so_far = 0;
+        let mut configured = |zones: Vec<Secondary>, sent: bool| {
+            secondaries.configure(Path::new("/a"), zones);
+            told_so_far += usize::from(sent);
+            assert_eq!(told.len(), told_so_far);
+        };
+        configured(vec![zone("a", "192.0.2.1:53", b"one")], true);
+        configured(vec![zone("a", "192.0.2.1:53", b"one")], false);
+        configured(vec![zone("a", "192.0.2.1:53", b"two")], true);
+        configured(vec![zone("a", "192.0.2.2:53", b"two")], true);
+        configured(
+            vec![
+                zone("a", "192.0.2.2:53", b"two"),
+                zone("b", "192.0.2.2:53", b"two"),
+            ],
+            true,
+        );
+        configured(Vec::new(), true);
+        configured(Vec::new(), false);
     }
 
     /// A new `state_dir` takes a restart once the thread runs, and is taken as is before (D215).

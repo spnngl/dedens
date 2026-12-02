@@ -58,6 +58,21 @@ fn s2_keys() {
     assert_eq!(key.algorithm(), Algorithm::HmacSha256);
 }
 
+/// D205, D215: two keys are the same when name (without case), algorithm and secret are, so that a configuration
+/// that changed a secret is told from one that did not.
+#[test]
+fn d215_keys_compare_by_name_algorithm_and_secret() {
+    let key = |name: &str, algorithm, secret: &[u8]| {
+        Key::new(dns(name), algorithm, secret.to_vec()).expect("valid")
+    };
+    let one = key("k.", Algorithm::HmacSha256, b"secret");
+    assert_eq!(one, key("K.", Algorithm::HmacSha256, b"secret"));
+    assert_ne!(one, key("j.", Algorithm::HmacSha256, b"secret"));
+    assert_ne!(one, key("k.", Algorithm::HmacSha512, b"secret"));
+    assert_ne!(one, key("k.", Algorithm::HmacSha256, b"secreu"));
+    assert_ne!(one, key("k.", Algorithm::HmacSha256, b"secrets"));
+}
+
 /// D205: the secret never reaches a log through `Debug`.
 #[test]
 fn d205_debug_hides_the_secret() {

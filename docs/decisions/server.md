@@ -3008,7 +3008,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     zone whose text its primary owns (RFC 2136 §3.1.1 has a slave forward it to the primary, §6, which no step does).
   - One thread, `dedensd-secondaries`, owns every secondary zone: files, timers and transfers, on a compio runtime,
     its task generic over `Io` so that the simulator drives its clock (D182). The thread reloading sends it the zones
-    after each configuration built (`Secondaries::configure`; a zone kept keeps its version and timers, a new one is
+    after each configuration built, when it differs from the last told, as each transfer rebuilds one
+    (`Secondaries::configure`; `Key` compares by name, algorithm and secret, in constant time; a zone kept keeps its version and timers, a new one is
     read from disk, a zone gone is dropped with its refresh, aborted, which frees its slot, its files left and
     logged: none is deleted, the directory being shared, see below); it sends back each new version, or the end of one
     (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
