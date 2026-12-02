@@ -3310,13 +3310,15 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     captured on the path verifies for up to 600 s of the server's time, and a replayed UPDATE is made again,
     undoing what came after it (a delete replayed once the name was added back). The pipeline keeps, per key, the MAC of
     each signed UPDATE it admitted, until the request's Time Signed plus its fudge, at most `REPLAYS_PER_KEY`
-    1024 (the oldest forgotten first), shared by the pipelines of a reload (`Pipeline::with_replays_of`): a
-    request whose MAC it holds is answered NOTAUTH with a TSIG error BADTIME, signed (§5.2.3: a time the server
-    does not accept; §5.2.3's SHOULD of a last Time Signed per key is not done: it refuses an earlier time only,
-    and a UDP reordering of a client's own updates would be refused), and not made. The MAC covers the message ID
-    (§4.3.2), so a client's retry, which sends a new ID, is another request; only the same bytes are a replay.
-    The cost: a client that resends its bytes after a lost reply is answered BADTIME, though the update was made,
-    until a new request; Knot and NSD keep nothing (`src/libknot/tsig-op.c`, `tsig.c`). Only admitted UPDATE requests: a replayed query or transfer request reads and changes nothing.
+    1024 (the oldest forgotten first), shared by the pipelines of a reload (`Pipeline::with_replays_of`), and
+    what became of it: pending until `Pipeline::updated` gives the RCODE of the reply, then made. A copy of one
+    pending is dropped, and the client's wait goes on; a copy of one made is answered the RCODE of the first (no
+    EDE), signed at the time of the copy, and not made again. The MAC covers the message ID (§4.3.2), so only the
+    same bytes are a copy; and a client resends them: BIND's `nsupdate` sends the same bytes again, to the same
+    server, after 3 s (`lib/dns/request.c`), so that an answer of BADTIME (§5.2.3's) would make a client whose
+    reply was lost fail an update that was made. §5.2.3's SHOULD of a last Time Signed per key is not done: it
+    refuses an earlier time only, and a UDP reordering of a client's own updates would be refused. Knot and NSD
+    keep nothing (`src/libknot/tsig-op.c`, `tsig.c`). Only admitted UPDATE requests: a replayed query or transfer request reads and changes nothing.
     A server restart forgets them: a copy within the window is then admitted once more.
     The memory is `REPLAYS_PER_KEY` MACs of at most 64 bytes per key, the keys the configuration names.
   - Not yet: UPDATE of a signed zone (online signing); forwarding (§6); GSS-TSIG and
@@ -3336,5 +3338,6 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the zones already, and a reload swaps the whole pipeline lock-free for them); making the update on the serving
     thread (its writes and fsync would stall its queries); replaying the journal over the zone file at each load,
     as Knot's `zonefile-load: difference` (the saved zone is whole, the journal is for IXFR); a per-key last Time
-    Signed (above); BADSIG or a plain REFUSED for a replay (BADTIME says the time is not acceptable, which is the
-    case for a copy, and a client reads it as clock trouble, which a retry with a new ID answers).
+    Signed (above); BADTIME, BADSIG or a plain REFUSED for a copy (BIND's `nsupdate` resends the same bytes, and
+    reads BADTIME as clock trouble, a failed update, though it was made); a copy of one pending answered at once
+    (the RCODE is not known yet, and a reply of another would be taken for the first's).

@@ -25,26 +25,36 @@ pub(super) struct Keys {
 /// The most requests of one key [`Replays`] remembers.
 const REPLAYS_PER_KEY: usize = 1024;
 
-/// The signed UPDATE requests the server made lately, by key: the MAC of each, until the time it could be replayed to the
-/// last (D216). A request verifies within its Fudge of its Time Signed, either side (RFC 8945 §5.2.3), so a copy
-/// of one verifies until its Time Signed plus its Fudge: twice the Fudge after the server first sees it at most.
-/// The MAC covers the request's ID and its records, so a client's retry, with an ID of its own, is another request.
+/// The signed UPDATE requests the server admitted lately, by key: the MAC of each, until the time it could be
+/// replayed to the last, and what became of it (D216). A request verifies within its Fudge of its Time Signed,
+/// either side (RFC 8945 §5.2.3), so a copy of one verifies until its Time Signed plus its Fudge: twice the Fudge
+/// after the server first sees it at most. The MAC covers the request's ID and its records, so only the same bytes
+/// are a copy, which a client resends when it has no reply (BIND's `nsupdate` does, after 3 s).
 #[derive(Default)]
 struct Replays(Mutex<HashMap<Name<'static>, Seen>>);
 
-/// The requests of one key, oldest first: the time each can be replayed until, and its MAC.
-type Seen = VecDeque<(u64, Box<[u8]>)>;
+/// The requests of one key, oldest first: the time each can be replayed until, its MAC, and its [`Answer`].
+type Seen = VecDeque<(u64, Box<[u8]>, Answer)>;
+
+/// What became of a request admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// The update waits for the thread making it: a copy is dropped, the client keeps waiting for the reply.
+    Pending,
+    /// The update was made, and answered with this RCODE: a copy is answered the same, and not made again.
+    Made(Rcode),
+}
 
 impl Replays {
-    /// Whether `request` is seen for the first time, at `now`: if it is, it is remembered. The `REPLAYS_PER_KEY`
-    /// that a key's requests go past in a window forget the oldest, which could then be replayed: a key's holder
-    /// who makes more than that has a signed request of his own to send instead.
-    fn first(&self, request: &Request<'_>, now: u64) -> bool {
+    /// What became of `request` if it is seen already, at `now`; else it is remembered, [`Answer::Pending`], and
+    /// `None`. The `REPLAYS_PER_KEY` that a key's requests go past in a window forget the oldest, which could then
+    /// be replayed: a key's holder who makes more than that has a signed request of his own to send instead.
+    fn see(&self, request: &Request<'_>, now: u64) -> Option<Answer> {
         let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let seen = keys.entry(request.key().name().clone()).or_default();
-        seen.retain(|(until, _)| *until >= now);
-        if seen.iter().any(|(_, mac)| **mac == *request.mac()) {
-            return false;
+        seen.retain(|(until, ..)| *until >= now);
+        if let Some((.., answer)) = seen.iter().find(|(_, mac, _)| **mac == *request.mac()) {
+            return Some(*answer);
         }
         if seen.len() == REPLAYS_PER_KEY {
             seen.pop_front();
@@ -52,8 +62,19 @@ impl Replays {
         let until = request
             .time_signed()
             .saturating_add(u64::from(request.fudge()));
-        seen.push_back((until, request.mac().into()));
-        true
+        seen.push_back((until, request.mac().into(), Answer::Pending));
+        None
+    }
+
+    /// Records that `request`, remembered, was answered `rcode`.
+    fn made(&self, request: &Request<'_>, rcode: Rcode) {
+        let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = keys
+            .get_mut(request.key().name())
+            .and_then(|seen| seen.iter_mut().find(|(_, mac, _)| **mac == *request.mac()));
+        if let Some((.., answer)) = found {
+            *answer = Answer::Made(rcode);
+        }
     }
 }
 
@@ -166,23 +187,34 @@ impl Keys {
 }
 
 impl<'k> Signed<'k> {
-    /// The update `updating` of this request, admitted unless the server made it already (D216): a request seen
-    /// before, its MAC the same, is answered NOTAUTH, signed, BADTIME (RFC 8945 §5.2.3) and not made again. The
-    /// time it was verified at is kept for the reply.
+    /// The update `updating` of this request, admitted unless the server saw it already (D216), its MAC the
+    /// same, and not made again: a copy of one waiting for its reply is dropped, the client's wait goes on; a copy
+    /// of one made is answered what the first was, RCODE and no more, signed now. The time the request was
+    /// verified at is kept for the reply.
     pub(super) fn admit(
         &self,
         mut updating: Box<Updating>,
         client: &Client<'_>,
         out: &mut [u8],
     ) -> Step {
-        if self.replays.first(&self.request, self.now) {
-            updating.verified_at(self.verified);
-            return Step::Update(updating);
+        match self.replays.see(&self.request, self.now) {
+            None => {
+                updating.verified_at(self.verified);
+                Step::Update(updating)
+            }
+            Some(Answer::Pending) => Step::Drop,
+            Some(Answer::Made(rcode)) => {
+                let Some(len) = client.reply(Message::default(), rcode, None, out) else {
+                    return Step::Drop;
+                };
+                self.seal(client, len, out)
+            }
         }
-        let len = client.reply(Message::default(), Rcode::NOTAUTH, None, out);
-        seal(client, len, out, |message| {
-            self.request.replayed().sign_in(message, self.now)
-        })
+    }
+
+    /// Records that the update of this request was made and answered `rcode`, for the copies of it.
+    pub(super) fn made(&self, rcode: Rcode) {
+        self.replays.made(&self.request, rcode);
     }
 
     /// The key the request is signed with.

@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use dedens_proto::edns::{EdnsOption, InfoCode};
-use dedens_proto::{Message, Opcode, Rcode, RecordType, Transport, TsigError};
+use dedens_proto::{Message, Opcode, Rcode, RecordType, Transport};
 use dedens_server::{
     Action, Authoritative, Grant, Network, Owner, OwnerMatch, Pipeline, Scope, Stage, Step,
     Updating, ZoneAccess,
@@ -170,8 +170,10 @@ fn rfc8945_s5_3_the_reply_of_an_update_that_waited_is_signed_at_the_time_of_the_
 }
 
 /// RFC 8945 §5.2.3, D216: a signed UPDATE the server admitted is not admitted twice, its Time Signed in the window
-/// or not: the copy is answered NOTAUTH with BADTIME, signed, and never made; another request of the same key, the
-/// same time, is. A reload that keeps the keys keeps what the server has seen.
+/// or not. A copy of one waiting for its reply is dropped, as the client's wait goes on (BIND's `nsupdate` resends
+/// its bytes after 3 s); a copy of one made is answered the RCODE of the first, signed at the time of the copy, and
+/// never made again; another request of the same key, the same time, is admitted. A reload that keeps the keys
+/// keeps what the server has seen.
 #[test]
 fn rfc8945_s5_2_3_a_signed_update_seen_is_not_admitted_again() {
     let key = key();
@@ -181,24 +183,24 @@ fn rfc8945_s5_2_3_a_signed_update_seen_is_not_admitted_again() {
         .expect("signed");
     let time = record.tsig.time_signed();
     let pipeline = server(time);
-    assert!(matches!(
-        step(&pipeline, &request, transport).0,
-        Step::Update(_)
-    ));
+    let (Step::Update(updating), _) = step(&pipeline, &request, transport) else {
+        unreachable!("an update");
+    };
+    for now in [time, time + 100, time + 300] {
+        let (step, _) = step(&server(now).with_replays_of(&pipeline), &request, transport);
+        assert!(matches!(step, Step::Drop), "waiting: {step:?}");
+    }
+    let first = updated(&pipeline, &updating, Rcode::NXRRSET);
+    assert_eq!(decode(&first).rcode(), Rcode::NXRRSET);
     for now in [time, time + 100, time + 300] {
         let (step, reply) = step(&server(now).with_replays_of(&pipeline), &request, transport);
         assert!(matches!(step, Step::Reply(_)), "{step:?}");
-        assert_eq!(decode(&reply).rcode(), Rcode::NOTAUTH);
-        let answer = dedens_proto::find_tsig(&reply)
-            .expect("well formed")
-            .expect("signed");
-        assert_eq!(answer.tsig.error, TsigError::BADTIME);
-        assert_eq!(answer.tsig.other(), &now.to_be_bytes()[2..]);
+        assert_eq!(decode(&reply).rcode(), Rcode::NXRRSET, "the RCODE of the first");
         let mut verifier = ResponseVerifier::new(&key, record.tsig.mac());
         assert_eq!(
-            verifier.verify(&reply, time).ok(),
-            None,
-            "a refusal is not a verified reply"
+            verifier.verify(&reply, now).ok(),
+            Some(Verified::Signed),
+            "signed at {now}"
         );
     }
     // Without what the pipeline saw, the same bytes are admitted.
@@ -249,11 +251,11 @@ fn d216_the_requests_remembered_are_bounded_per_key() {
     // The 1024th is remembered, the first is the oldest: it is the 1025th that makes it forgotten.
     assert!(matches!(
         step(&pipeline, &resigned(&request, 1024, time), transport).0,
-        Step::Reply(_)
+        Step::Drop
     ));
     assert!(matches!(
         step(&pipeline, &first, transport).0,
-        Step::Reply(_)
+        Step::Drop
     ));
     assert!(matches!(
         step(&pipeline, &resigned(&request, 1025, time), transport).0,
