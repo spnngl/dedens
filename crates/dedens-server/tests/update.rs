@@ -357,6 +357,33 @@ fn rfc2136_s3_1_1_a_zone_not_served_is_notauth() {
     }
 }
 
+/// D215, D216: a secondary zone takes no UPDATE, with a version (its `update` list is empty, which config
+/// requires) or without one: REFUSED with EDE 18, not NOTAUTH, and not handed on, though a list that permitted every
+/// client were given to the apex without a version.
+#[test]
+fn d215_a_secondary_zone_refuses_an_update() {
+    let (request, transport) = captured("update-add-name");
+    let secondary = Authoritative::guarded([(example(), ZoneAccess::default())]).expect("one zone");
+    let unavailable = Authoritative::new([])
+        .and_then(|stage| stage.with_unavailable([(dns("example."), updaters(None))]))
+        .expect("one apex");
+    for stage in [secondary, unavailable] {
+        let pipeline = Pipeline::new(vec![Stage::Authoritative(stage)]);
+        let mut message = Message::decode(&request).expect("a message").message;
+        message.edns = Some(dedens_proto::edns::Edns::default());
+        let request = message.to_vec().expect("a message");
+        let (step, reply) = step(&pipeline, &request, transport);
+        assert!(matches!(step, Step::Reply(_)), "{step:?}");
+        let reply = decode(&reply);
+        assert_eq!(reply.rcode(), Rcode::REFUSED);
+        let options = reply.edns.expect("our OPT record").options;
+        assert!(
+            matches!(&options[..], [EdnsOption::Ede(e)] if e.code == InfoCode::PROHIBITED),
+            "{options:?}"
+        );
+    }
+}
+
 /// RFC 6891 §6.1.3: an UPDATE with an EDNS version the server does not implement is BADVERS, with zones as without,
 /// not the NOTIMP of an opcode (D41), nor handed on.
 #[test]
