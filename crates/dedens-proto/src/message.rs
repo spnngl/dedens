@@ -668,7 +668,7 @@ fn decode_into<'a>(msg: &'a [u8], out: &mut Decoded<'a>) -> Result<(), DecodeErr
                 let DecodedRecord {
                     record,
                     invalid_rdata,
-                } = Record::from_raw(raw)?;
+                } = Record::from_raw(raw, header.opcode == Opcode::UPDATE)?;
                 if let Some(error) = invalid_rdata {
                     violations.push(Violation::InvalidRdata {
                         section,

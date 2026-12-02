@@ -319,15 +319,17 @@ pub(crate) struct RawRecord<'a> {
 
 impl RawRecord<'_> {
     /// Whether the record names an `RRset` or a name without giving data: class ANY or NONE and no RDATA, in the
-    /// prerequisite and update sections of an UPDATE (RFC 2136 §2.4, §2.5). Its RDATA is valid whatever its type.
-    pub(crate) fn names_only(&self) -> bool {
-        names_only(self.class, self.rdata)
+    /// prerequisite and update sections of an UPDATE (RFC 2136 §2.4, §2.5), `update` being whether the message is
+    /// one: in any other, such a record is read as any other, its empty RDATA invalid for most types. Its RDATA is
+    /// valid whatever its type.
+    pub(crate) fn names_only(&self, update: bool) -> bool {
+        names_only(update, self.class, self.rdata)
     }
 }
 
 /// [`RawRecord::names_only`] of a record of `class` whose RDATA is `rdata`.
-fn names_only(class: Class, rdata: Reader<'_>) -> bool {
-    rdata.is_empty() && matches!(class, Class::ANY | Class::NONE)
+fn names_only(update: bool, class: Class, rdata: Reader<'_>) -> bool {
+    update && rdata.is_empty() && matches!(class, Class::ANY | Class::NONE)
 }
 
 /// Parses the RDATA of a record of `rtype`; RDATA invalid for its type is kept opaque, with why (D9).
@@ -427,7 +429,8 @@ impl<'a> Record<'a> {
     /// type with names in it refuses.
     pub fn from_wire(wire: &'a [u8]) -> Result<(DecodedRecord<'a>, usize), DecodeError> {
         let mut r = Reader::new(wire);
-        let decoded = Self::from_raw(Self::read_raw(&mut r)?)?;
+        // A record read alone has no message to say it is an UPDATE''s: it is read as one, as `write_wire` wrote it.
+        let decoded = Self::from_raw(Self::read_raw(&mut r)?, true)?;
         Ok((decoded, r.position()))
     }
 
@@ -456,12 +459,16 @@ impl<'a> Record<'a> {
     /// RDATA that is well delimited but invalid for its type is kept, reads as [`Opaque`] bytes, and is reported in
     /// [`DecodedRecord::invalid_rdata`], except for the types that may hold compressed names
     /// ([`RData::may_hold_compressed_names`]): their bytes mean nothing outside the message, so that is an error (D9).
-    /// A record [`RawRecord::names_only`] is valid whatever its type; its RDATA reads as empty [`Opaque`].
+    /// A record [`RawRecord::names_only`], `update` being whether its message is an UPDATE, is valid whatever its
+    /// type; its RDATA reads as empty [`Opaque`].
     ///
     /// # Errors
     ///
     /// [`DecodeError`] when the RDATA of a type with compressible names is invalid.
-    pub(crate) fn from_raw(raw: RawRecord<'a>) -> Result<DecodedRecord<'a>, DecodeError> {
+    pub(crate) fn from_raw(
+        raw: RawRecord<'a>,
+        update: bool,
+    ) -> Result<DecodedRecord<'a>, DecodeError> {
         let RawRecord {
             name,
             rtype,
@@ -469,7 +476,7 @@ impl<'a> Record<'a> {
             ttl,
             rdata,
         } = raw;
-        let (rdata, invalid_rdata) = if names_only(class, rdata) {
+        let (rdata, invalid_rdata) = if names_only(update, class, rdata) {
             (WireRdata::from_checked(rtype, Box::default()), None)
         } else {
             WireRdata::decode(rtype, rdata)?
@@ -590,7 +597,7 @@ mod tests {
         let mut r = Reader::new(&buf);
         r.bytes(start).expect("the name");
         let err = Record::read_raw(&mut r)
-            .and_then(Record::from_raw)
+            .and_then(|raw| Record::from_raw(raw, false))
             .expect_err("too long once expanded");
         assert_eq!(err.kind, DecodeErrorKind::RdataLength);
     }
