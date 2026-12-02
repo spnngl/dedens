@@ -230,6 +230,24 @@ fn rfc2136_s3_1_1_a_zone_not_served_is_notauth() {
     }
 }
 
+/// RFC 6891 §6.1.3: an UPDATE with an EDNS version the server does not implement is BADVERS, with zones as without,
+/// not the NOTIMP of an opcode (D41), nor handed on.
+#[test]
+fn rfc6891_s6_1_3_an_update_of_a_version_not_implemented_is_badvers() {
+    let (request, transport) = captured("update-add-name");
+    let mut message = Message::decode(&request).expect("a message").message;
+    message.edns = Some(dedens_proto::edns::Edns {
+        version: 1,
+        ..dedens_proto::edns::Edns::default()
+    });
+    let request = message.to_vec().expect("a message");
+    for pipeline in [server(0), Pipeline::new(Vec::new())] {
+        let (step, reply) = step(&pipeline, &request, transport);
+        assert!(matches!(step, Step::Reply(_)), "{step:?}");
+        assert_eq!(decode(&reply).rcode(), Rcode::BADVERS);
+    }
+}
+
 /// D41: without an authoritative stage, an UPDATE is not implemented.
 #[test]
 fn without_zones_an_update_is_notimp() {
