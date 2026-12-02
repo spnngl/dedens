@@ -17,7 +17,7 @@ use crate::validate::Clock;
 /// The keys requests are verified with, and the clock their times are checked against (Unix seconds).
 #[derive(Clone)]
 pub(super) struct Keys {
-    keys: Keyring,
+    ring: Keyring,
     clock: Clock,
     replays: Arc<Replays>,
 }
@@ -25,12 +25,15 @@ pub(super) struct Keys {
 /// The most requests of one key [`Replays`] remembers.
 const REPLAYS_PER_KEY: usize = 1024;
 
-/// The signed UPDATEs the server made lately, by key: the MAC of each, until the time it could be replayed to the
+/// The signed UPDATE requests the server made lately, by key: the MAC of each, until the time it could be replayed to the
 /// last (D216). A request verifies within its Fudge of its Time Signed, either side (RFC 8945 §5.2.3), so a copy
 /// of one verifies until its Time Signed plus its Fudge: twice the Fudge after the server first sees it at most.
 /// The MAC covers the request's ID and its records, so a client's retry, with an ID of its own, is another request.
 #[derive(Default)]
-struct Replays(Mutex<HashMap<Name<'static>, VecDeque<(u64, Box<[u8]>)>>>);
+struct Replays(Mutex<HashMap<Name<'static>, Seen>>);
+
+/// The requests of one key, oldest first: the time each can be replayed until, and its MAC.
+type Seen = VecDeque<(u64, Box<[u8]>)>;
 
 impl Replays {
     /// Whether `request` is seen for the first time, at `now`: if it is, it is remembered. The `REPLAYS_PER_KEY`
@@ -57,7 +60,7 @@ impl Replays {
 impl fmt::Debug for Keys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Keys")
-            .field("keys", &self.keys.len())
+            .field("keys", &self.ring.len())
             .finish_non_exhaustive()
     }
 }
@@ -89,7 +92,7 @@ pub(super) struct Signed<'k> {
 impl Keys {
     pub(super) fn new(keys: Keyring, clock: Clock) -> Self {
         Self {
-            keys,
+            ring: keys,
             clock,
             replays: Arc::default(),
         }
@@ -102,13 +105,13 @@ impl Keys {
     }
 
     pub(super) const fn keyring(&self) -> &Keyring {
-        &self.keys
+        &self.ring
     }
 
     /// The key of the request `wire`, signed with one of the keys and verified at the clock's time; `None` for a
     /// request that is unsigned or that does not verify.
     pub(super) fn verified_key(&self, wire: &[u8]) -> Option<VerifiedKey<'_>> {
-        let request = verify_request(&self.keys, wire, (self.clock)()).ok()??;
+        let request = verify_request(&self.ring, wire, (self.clock)()).ok()??;
         Some(VerifiedKey(request.key()))
     }
 
@@ -131,7 +134,7 @@ impl Keys {
         }
         let now = (self.clock)();
         let verified = at.unwrap_or(now);
-        match verify_request(&self.keys, wire, verified) {
+        match verify_request(&self.ring, wire, verified) {
             Ok(request) => Ok(request.map(|request| Signed {
                 request,
                 replays: &self.replays,

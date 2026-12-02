@@ -3286,7 +3286,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     and a UDP reordering of a client's own updates would be refused), and not made. The MAC covers the message ID
     (§4.3.2), so a client's retry, which sends a new ID, is another request; only the same bytes are a replay.
     The cost: a client that resends its bytes after a lost reply is answered BADTIME, though the update was made,
-    until a new request; Knot and NSD keep nothing (`src/libknot/tsig-op.c`, `tsig.c`). Only admitted UPDATEs: a replayed query or transfer request reads and changes nothing.
+    until a new request; Knot and NSD keep nothing (`src/libknot/tsig-op.c`, `tsig.c`). Only admitted UPDATE requests: a replayed query or transfer request reads and changes nothing.
     A server restart forgets them: a copy within the window is then admitted once more.
     The memory is `REPLAYS_PER_KEY` MACs of at most 64 bytes per key, the keys the configuration names.
   - Not yet: UPDATE of a signed zone (online signing); forwarding (§6); GSS-TSIG and

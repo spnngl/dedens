@@ -539,11 +539,11 @@ pub(crate) mod tests {
     }
 
     /// Where the zone is kept in `dir`, taking updates.
-    pub(crate) fn kept(dir: &Path) -> Option<State> {
-        Some(State {
+    pub(crate) fn kept(dir: &Path) -> State {
+        State {
             dir: dir.to_owned(),
             updatable: true,
-        })
+        }
     }
 
     /// D216: an update is saved in the zone's directory and held, a load restores it, even beside a zone file of the
@@ -562,14 +562,14 @@ pub(crate) mod tests {
             Err(Rcode::NOTAUTH),
             "no directory"
         );
-        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(held.update(&update, &first), Ok(true));
         assert_eq!(held.update(&update, &first), Ok(false), "made already");
-        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let updated = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(updated.soa().serial, first.soa().serial + 1);
         assert!(updated.node(&name).is_some());
         assert!(state.join("journal").exists());
-        let restored = Held::default().zone(&apex(), &path, kept(&state));
+        let restored = Held::default().zone(&apex(), &path, Some(kept(&state)));
         assert!(restored.unwrap() == updated, "restored");
         // A zone whose list does not permit updates serves what they made all the same, and takes no more.
         let closed = State {
@@ -582,11 +582,13 @@ pub(crate) mod tests {
         assert_eq!(held.update(&update, &restored), Err(Rcode::REFUSED));
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 21 ")).unwrap();
-        let level = Held::default().zone(&apex(), &path, kept(&state));
+        let level = Held::default().zone(&apex(), &path, Some(kept(&state)));
         assert!(level.unwrap() == updated, "the zone file level");
         assert!(state.join("zone").exists() && state.join("journal").exists());
         fs::write(&path, text.replace(" 20 ", " 22 ")).unwrap();
-        let edited = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
+        let edited = Held::default()
+            .zone(&apex(), &path, Some(kept(&state)))
+            .unwrap();
         assert_eq!(edited.soa().serial, 22);
         assert!(edited.node(&name).is_none(), "the update dropped");
         assert!(!state.join("zone").exists(), "what it saved too");
@@ -602,12 +604,14 @@ pub(crate) mod tests {
         let (first_file, second_file) = (isi(one.path()), isi(two.path()));
         let mut held = Held::default();
         held.begin();
-        let first = held.zone(&apex(), &first_file, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &first_file, Some(kept(&state))).unwrap();
         held.end();
         // A reading that failed after it read the zone from another file: both are held, both used.
         held.begin();
-        let second = held.zone(&apex(), &second_file, kept(&state)).unwrap();
-        held.zone(&apex(), &first_file, kept(&state)).unwrap();
+        let second = held
+            .zone(&apex(), &second_file, Some(kept(&state)))
+            .unwrap();
+        held.zone(&apex(), &first_file, Some(kept(&state))).unwrap();
         assert_eq!(held.update(&update, &first), Ok(true));
         let serials = |held: &Held| {
             let mut serials: Vec<_> = (held.zones.iter())
@@ -634,16 +638,17 @@ pub(crate) mod tests {
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         fs::create_dir_all(state.join("journal")).unwrap();
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
-        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let updated = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(updated.soa().serial, 21);
-        assert!(Held::default().zone(&apex(), &path, kept(&state)).unwrap() == updated);
+        let restored = Held::default().zone(&apex(), &path, Some(kept(&state)));
+        assert!(restored.unwrap() == updated, "restored");
         // Nothing to clear it with: the journal is what it was, and the next update is made as well.
         assert!(state.join("journal").is_dir());
         assert_eq!(held.update(&adding("NEW2.ISI.EDU."), &first), Ok(true));
         assert_eq!(
-            held.zone(&apex(), &path, kept(&state))
+            held.zone(&apex(), &path, Some(kept(&state)))
                 .unwrap()
                 .soa()
                 .serial,
@@ -658,7 +663,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let zone = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let zone = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         // The name must not be in use: it is (RFC 2136 §2.4.5).
         let none = Record::from_wire(&[0, 0, 255, 0, 254, 0, 0, 0, 0, 0, 0])
             .unwrap()
@@ -722,12 +727,12 @@ pub(crate) mod tests {
         // A file where the directory should be.
         fs::write(&state, "").unwrap();
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(
             held.update(&adding("NEW.ISI.EDU."), &first),
             Err(Rcode::SERVFAIL)
         );
-        let again = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let again = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "held unchanged");
         assert_eq!(again.soa().serial, 20);
     }
@@ -739,19 +744,21 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
         let torn = state.join("zone.k3Ux9f.part");
         fs::write(&torn, "NEW2.ISI.EDU. 3600 IN A 10.0.0.2\nISI.EDU. 3600 IN").unwrap();
         let mut restarted = Held::default();
-        let restored = restarted.zone(&apex(), &path, kept(&state)).unwrap();
+        let restored = restarted.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(restored.soa().serial, 21);
         assert!(restored.node(&"NEW.ISI.EDU.".parse().unwrap()).is_some());
         assert_eq!(
             restarted.update(&adding("NEW2.ISI.EDU."), &restored),
             Ok(true)
         );
-        let again = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
+        let again = Held::default()
+            .zone(&apex(), &path, Some(kept(&state)))
+            .unwrap();
         assert_eq!(again.soa().serial, 22);
     }
 
@@ -762,15 +769,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
         held.updating(true);
-        let kept_version = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let kept_version = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(kept_version.soa().serial, 21, "the update");
         held.updating(false);
-        let read = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let read = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
         assert_eq!(read.soa().serial, 30, "the file");
     }
 
