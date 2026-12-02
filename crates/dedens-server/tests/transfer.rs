@@ -372,6 +372,71 @@ fn s2_2_1_a_name_that_is_no_zones_apex_is_notauth() {
     }
 }
 
+/// D215, D214: the apex of a zone without a version (a secondary zone not transferred yet, or expired) answers a
+/// transfer SERVFAIL with EDE 24 (Knot's `NS_NEED_ZONE_CONTENTS`), but to a client its `transfer` list does not
+/// permit, REFUSED with EDE 18 first (`NS_NEED_AUTH`), and over a transport that carries no stream, REFUSED with
+/// EDE 21; a name below the apex, or another class, is no apex of a transfer.
+#[test]
+fn d215_a_zone_without_a_version_answers_a_transfer_servfail_after_its_list_and_transport() {
+    let stage = |access| {
+        let zones = Authoritative::new([load(FILES[2])]).expect("one zone");
+        let zones = zones
+            .with_unavailable([(dns("org."), access)])
+            .expect("an apex");
+        Pipeline::new(vec![Stage::Authoritative(zones)])
+    };
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    for (access, name, asked, transport, rcode, error) in [
+        (
+            permitting(),
+            "org.",
+            Asked::Axfr(None),
+            Transport::Tcp,
+            Rcode::SERVFAIL,
+            Some(InfoCode::INVALID_DATA),
+        ),
+        (
+            permitting(),
+            "ORG.",
+            Asked::Ixfr(Serial::new(1)),
+            Transport::Tls,
+            Rcode::SERVFAIL,
+            Some(InfoCode::INVALID_DATA),
+        ),
+        (
+            permitting(),
+            "org.",
+            Asked::Axfr(None),
+            Transport::Udp,
+            Rcode::REFUSED,
+            Some(InfoCode::NOT_SUPPORTED),
+        ),
+        (
+            ZoneAccess::default(),
+            "org.",
+            Asked::Axfr(None),
+            Transport::Tcp,
+            Rcode::REFUSED,
+            Some(InfoCode::PROHIBITED),
+        ),
+        (
+            permitting(),
+            "www.org.",
+            Asked::Axfr(None),
+            Transport::Tcp,
+            Rcode::NOTAUTH,
+            None,
+        ),
+    ] {
+        let (request, _) = request(&dns(name), asked, true, None);
+        let step = ask(&stage(access), &request, transport, &mut out);
+        let reply = reply(&step, &out);
+        assert_eq!(reply.rcode(), rcode, "{name} {transport:?}");
+        assert_eq!(ede(&reply), error, "{name} {transport:?}");
+        assert_eq!(reply.answer.len(), 0);
+    }
+}
+
 // --- RFC 5936 §5, D211 ---
 
 #[test]

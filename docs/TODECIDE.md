@@ -427,6 +427,11 @@ Open questions, each with its proposed default. Once answered, record the outcom
 - The history of a zone across restarts (D214): IXFR is answered from changesets kept in memory since the start, so
   a secondary's first refresh after a restart gets the zone whole. Default: write each changeset to D207's journal
   in the state directory once steps 13 and 14 settle who writes there; alternative: in memory, as now.
+- The IXFR history of secondary zones (D214, D215): a secondary zone is transferred out by AXFR, and an IXFR of it gets
+  the zone whole, as `dedensd` records no changeset for it: D215's refresh applies the primary's IXFR to the zone and
+  rebuilds it (`Held`), journaling the changesets for its own restarts (D207), but never feeds the `History` of the
+  stage (D214). A secondary that has secondaries of its own, a chain, transfers the whole zone at each serial.
+  Default: AXFR only; alternative: the refresh hands the changesets it applied to the stage's `History` (`History::with`), as a reload does for a file zone, so a downstream secondary follows by IXFR.
 
 ## Later
 

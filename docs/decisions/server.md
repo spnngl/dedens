@@ -3005,7 +3005,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     not permit: REFUSED, EDE 18, signed when the request is (D211). An AXFR over UDP (RFC 5936 §4.2: TCP only;
     BIND's `xfrout.c` FORMERR, Knot's `axfr_process_query` NOTIMP), and either over QUIC, HTTPS, ODoH, CoAP or
     DNSCrypt over TCP (a sealed reply holds one packet, `Codec::STREAMS`): REFUSED, EDE 21 Not Supported (RFC 9103
-    §7.8's answer to traffic a server will not take there).
+    §7.8's answer to traffic a server will not take there). A zone without a version (D215) is a zone for this: after
+    the list and the transport, SERVFAIL with EDE 24 (Knot's order, `NS_NEED_ZONE`, `NS_NEED_AUTH`,
+    `NS_NEED_ZONE_CONTENTS`), as D215 says.
   - IXFR (RFC 1995): the client's serial from the SOA in the authority section (FORMERR without one, or one
     not owned by the question's name, §3; Knot's `ixfr_query_check`). Not behind the zone's (§2; a serial RFC 1982
     cannot order with it, 2^31 apart, counts as behind, as Knot's and NSD's compare), or over UDP whatever the serial: the SOA alone, which tells the client to ask over TCP
@@ -3020,7 +3022,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     reload whose difference is not a changeset (serial not ahead, D207) starts the history again, with a warning
     when the records changed and the serial did not (secondaries would keep the old zone); one whose zone is equal
     to the version it replaces (a file touched, a comment) keeps it. A zone replaced without a changeset (an UPDATE,
-    a secondary zone) falls back to AXFR until it records one. A restart loses the
+    a secondary zone) falls back to AXFR until it records one. A secondary zone records none: D215 swaps in each
+    version by a rebuild, and nothing feeds `History` from the changesets of its IXFR, so a client's IXFR of a
+    secondary zone gets it whole (an AXFR works as for any served zone; docs/TODECIDE.md, "The IXFR history of
+    secondary zones"). A restart loses the
     history (docs/TODECIDE.md, "The history of a zone across restarts"), and an IXFR then gets the zone whole. `Zone::transfer_records` walks a zone from any
     `At` for the stream to resume, the apex SOA aside and its signatures within; occluded names and glue are
     transferred (RFC 5936 §3.5: MUST).
@@ -3066,8 +3071,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Tests: `dedens-zone`'s `tests/transfer.rs` the walk (the zone again from it, occluded names, any resume point);
     `dedens-server`'s `tests/transfer.rs` every test zone and the root capture read back by D210's stream reader,
     signed and unsigned, IXFR condensed, up to date, past the history, over UDP, refusals, the revoked key, the
-    message bounds; `dedensd`'s `tests/transfer.rs` AXFR and IXFR across a reload, a denied client, a client that
-    does not read and the quotas. `just transfer-interop` has Knot 3.6.2 transfer every test zone from `dedensd` by
+    message bounds, a zone without a version; `dedensd`'s `tests/transfer.rs` AXFR and IXFR across a reload, a denied client, a client that
+    does not read and the quotas, `tests/secondary.rs` a secondary zone transferred out by AXFR and one expired answered SERVFAIL. `just transfer-interop` has Knot 3.6.2 transfer every test zone from `dedensd` by
     AXFR, ISI.EDU. and the root by IXFR after a reload, unsigned then signed (outside the gate: it needs D203's
     image). A fuzz arm drains every transfer `serve_query` starts. `axfr_root` (docs/benchmarks.md): 1.2 ms the root
     unsigned, 1.6 ms signed.
@@ -3137,8 +3142,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     list does not permit is refused (D211's EDE 18), not told the zone has no contents. The EDE is 24, not 14 (Not
     Ready), which Knot gives only a transfer held back (`axfr.c:144`, `ixfr.c:187`, a frozen zone); an UPDATE is
     refused as for every secondary (above). A NOTIFY goes through the zone's `notify` list and starts a refresh, not
-    SERVFAIL: it is what brings a zone its first version (Knot's `notify.c` asks no contents). The sending of
-    transfers is step 14's, NOTIFY's step 15's; they follow these rules.
+    SERVFAIL: it is what brings a zone its first version (Knot's `notify.c` asks no contents). Transfers out are
+    D214's, which follows these rules (`Authoritative::transfer`, an apex of the zones without a version after one with
+    a version); the sending of NOTIFY is step 15's.
   - Persistence (`secondary/disk.rs`), `state_dir/zones/<zone>/`, `<zone>` the apex lowercased, bytes outside
     `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives; the
     one layout, `secondary::zone_dir`, of every zone that keeps files, a directory holding either a secondary's
