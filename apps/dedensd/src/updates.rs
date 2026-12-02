@@ -130,7 +130,7 @@ pub(crate) struct Restored {
     /// §4, D207, D216). Empty when the zone file serves.
     pub(crate) history: History,
     /// Whether the zone file replaced what was saved: the history and the journal of before are not those of `zone`
-    /// any more, and a holder of them drops them.
+    /// any more, and a holder of them drops them, and removes what is saved ([`discard`]) when it is sure of it.
     pub(crate) replaced: bool,
 }
 
@@ -157,8 +157,10 @@ impl Restored {
 /// The history the journal holds comes with the saved version, so that a transfer by IXFR from a version before the
 /// restart is answered with the changes (D216); a journal that does not end at the version is not one.
 ///
-/// A zone file that wins drops what was saved ([`discard`]): the version and the changesets that end at it are
-/// not those served any more. A zone file that does not win, though edited since the last update, is warned of:
+/// A zone file that wins is [`Restored::replaced`]: what was saved, the version and the changesets that end at it,
+/// is not what is served any more, and the holder removes it ([`discard`]) once the reading that loaded the file
+/// ended: a reading that fails leaves the versions of before served, with what they were saved in. A zone file that
+/// does not win, though edited since the last update, is warned of:
 /// its edit is ignored until the serial is raised.
 pub(crate) fn restore<'a>(
     file: Zone,
@@ -185,7 +187,6 @@ pub(crate) fn restore<'a>(
     let (ours, theirs) = (saved.soa().serial, file.soa().serial);
     if Serial::new(theirs) > Serial::new(ours) {
         tracing::warn!(zone = %apex, serial = theirs, updated = ours, "zone file ahead of the updates: they are dropped");
-        discard(&apex, dir);
         return Restored {
             replaced: true,
             ..Restored::file(file)
@@ -228,8 +229,8 @@ fn replayed(apex: &Name<'_>, path: &Path, saved: &Zone) -> (Option<Journal>, His
     (Some(journal), history)
 }
 
-/// Removes the zone saved in `dir` and its journal, which the zone file replaces.
-fn discard(apex: &Name<'_>, dir: &Path) {
+/// Removes the zone saved in `dir` and its journal, which the zone file replaces ([`Restored::replaced`]).
+pub(crate) fn discard(apex: &Name<'_>, dir: &Path) {
     for name in [ZONE, JOURNAL] {
         let path = dir.join(name);
         match std::fs::remove_file(&path) {

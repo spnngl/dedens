@@ -3292,7 +3292,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     1995 §4). At a load the saved zone serves, whether the zone's `update` list permits any now (a zone whose list
     was removed keeps its serial, which secondaries hold, RFC 1982; it takes no more: REFUSED), unless the zone
     file's serial is ahead of it: an operator's edit with a higher serial replaces the updates, warned of, and the
-    `zone` and `journal` saved are removed, as they end at a version no longer served, and the history and
+    `zone` and `journal` saved are removed, as they end at a version no longer served, at the end of the reading
+    that loaded the file (one that fails leaves the versions of before served, and saved), unless an update saved
+    anew first; the history and
     the journal held in memory are dropped with them (a journal handle left would append to a file removed). A file edited since the
     last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). A record
     count per UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
