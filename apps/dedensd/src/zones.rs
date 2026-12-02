@@ -96,8 +96,10 @@ struct Kept {
     failed: Option<Files>,
     /// Whether the reading under way used it: what is not is dropped at its end.
     used: bool,
-    /// Where it is kept, and its journal there once opened (D216).
-    state: Option<(State, Option<Journal>)>,
+    /// Where it is kept (D216).
+    state: State,
+    /// Its journal there, once opened.
+    journal: Option<Journal>,
 }
 
 /// The version of a secondary zone the secondaries' thread gave last (D215).
@@ -210,13 +212,13 @@ impl Held {
         &mut self,
         apex: &Name<'static>,
         path: &Path,
-        state: Option<State>,
+        state: State,
     ) -> anyhow::Result<Arc<Zone>> {
         let key = (apex.clone(), path.to_owned());
         if let Some(kept) = self.zones.get_mut(&key) {
-            let kept_state = kept.state.as_ref().map(|(state, _)| state);
-            if kept_state != state.as_ref() {
-                kept.state = state.clone().map(|state| (state, None));
+            if kept.state != state {
+                kept.state = state.clone();
+                kept.journal = None;
             }
             if self.updating || unchanged(&kept.files) {
                 kept.used = true;
@@ -232,13 +234,11 @@ impl Held {
         let file = path.display();
         let mut files = Files::new();
         let loaded = load(apex, path, MAX_ZONE_FILE_BYTES, &mut files);
-        match loaded.map(|zone| match &state {
-            Some(state) => {
-                let read = files.iter().map(|(path, _)| path.as_path());
-                updates::restore(zone, read, &state.dir)
-            }
-            None => Restored::file(zone),
-        }) {
+        let restored = loaded.map(|zone| {
+            let read = files.iter().map(|(path, _)| path.as_path());
+            updates::restore(zone, read, &state.dir)
+        });
+        match restored {
             Ok(Restored {
                 zone,
                 journal,
@@ -257,9 +257,8 @@ impl Held {
                 // saved: else the history and the journal restored are all there is, none for a zone not kept.
                 let (history, journal) = match self.zones.get_mut(&key) {
                     Some(kept) if !replaced => {
-                        let held = kept.state.as_mut().and_then(|(_, journal)| journal.take());
                         let history = changes(apex, &kept.zone, &zone, kept.history.clone());
-                        (history, held.or(journal))
+                        (history, kept.journal.take().or(journal))
                     }
                     Some(_) => (History::default(), None),
                     None => (restored, journal),
@@ -272,7 +271,8 @@ impl Held {
                     files,
                     failed: None,
                     used: true,
-                    state: state.map(|state| (state, journal)),
+                    state,
+                    journal,
                 };
                 self.zones.insert(key, kept);
                 Ok(zone)
@@ -306,8 +306,8 @@ impl Held {
 
     /// Makes `update` on the version held of the zone `served`, the one the pipeline that admitted it serves (RFC
     /// 2136 §3), and saves the new one in the zone's directory before it is held (§3.5): served from the next
-    /// reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no longer served, or
-    /// held without a directory; REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not
+    /// reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no longer served;
+    /// REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not
     /// met or a change refused; SERVFAIL when the new version is not saved (§3.4.2.1).
     ///
     /// # Errors
@@ -322,9 +322,7 @@ impl Held {
         let Some(((apex, _), kept)) = found else {
             return Err(Rcode::NOTAUTH);
         };
-        let Some((State { dir, updatable }, journal)) = &mut kept.state else {
-            return Err(Rcode::NOTAUTH);
-        };
+        let (State { dir, updatable }, journal) = (&kept.state, &mut kept.journal);
         if !*updatable {
             return Err(Rcode::REFUSED);
         }
@@ -566,6 +564,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where the zone of the file at `path` is kept, for a test that updates none: beside it.
+    fn plain(path: &Path) -> State {
+        kept(&path.with_file_name("state"))
+    }
+
     /// D216: an update is saved in the zone's directory and held, a load restores it, even beside a zone file of the
     /// same serial and whether the zone takes updates now, and the zone file with its serial ahead replaces it, and
     /// what was saved with it.
@@ -576,16 +579,10 @@ pub(crate) mod tests {
         let name: Name<'static> = "NEW.ISI.EDU.".parse().unwrap();
         let update = adding("NEW.ISI.EDU.");
         let mut held = Held::default();
-        let none = held.zone(&apex(), &path, None).unwrap();
-        assert_eq!(
-            held.update(&update, &none),
-            Err(Rcode::NOTAUTH),
-            "no directory"
-        );
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&update, &first), Ok(true));
         assert_eq!(held.update(&update, &first), Ok(false), "made already");
-        let updated = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(updated.soa().serial, first.soa().serial + 1);
         assert!(updated.node(&name).is_some());
         assert!(state.join("journal").exists());
@@ -594,7 +591,7 @@ pub(crate) mod tests {
         let history = held.history(&apex(), &path);
         assert_eq!((history.len(), history.tip()), (1, Some(Serial::new(21))));
         let mut restarted = Held::default();
-        let restored = restarted.zone(&apex(), &path, Some(kept(&state)));
+        let restored = restarted.zone(&apex(), &path, kept(&state));
         assert!(restored.unwrap() == updated, "restored");
         let history = restarted.history(&apex(), &path);
         assert_eq!((history.len(), history.tip()), (1, Some(Serial::new(21))));
@@ -604,17 +601,17 @@ pub(crate) mod tests {
             updatable: false,
         };
         let mut held = Held::default();
-        let restored = held.zone(&apex(), &path, Some(closed)).unwrap();
+        let restored = held.zone(&apex(), &path, closed).unwrap();
         assert!(restored == updated, "restored without the list");
         assert_eq!(held.update(&update, &restored), Err(Rcode::REFUSED));
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 21 ")).unwrap();
-        let level = Held::default().zone(&apex(), &path, Some(kept(&state)));
+        let level = Held::default().zone(&apex(), &path, kept(&state));
         assert!(level.unwrap() == updated, "the zone file level");
         assert!(state.join("zone").exists() && state.join("journal").exists());
         fs::write(&path, text.replace(" 20 ", " 22 ")).unwrap();
         let edited = Held::default()
-            .zone(&apex(), &path, Some(kept(&state)))
+            .zone(&apex(), &path, kept(&state))
             .unwrap();
         assert_eq!(edited.soa().serial, 22);
         assert!(edited.node(&name).is_none(), "the update dropped");
@@ -629,12 +626,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
         assert_eq!(held.history(&apex(), &path).len(), 1);
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
-        let edited = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let edited = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(edited.soa().serial, 30);
         assert!(held.history(&apex(), &path).is_empty(), "history reset");
         assert!(!state.join("journal").exists(), "journal removed");
@@ -653,12 +650,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
         fs::write(state.join("timers"), "refreshed 1\nexpires 2\n").unwrap();
         let copy = fs::read(state.join("zone")).unwrap();
         let mut held = Held::default();
-        let zone = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let zone = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(zone.soa().serial, 20, "the zone file, not the copy");
         assert_eq!(
             held.update(&adding("B.ISI.EDU."), &zone),
@@ -676,14 +673,14 @@ pub(crate) mod tests {
         let (first_file, second_file) = (isi(one.path()), isi(two.path()));
         let mut held = Held::default();
         held.begin();
-        let first = held.zone(&apex(), &first_file, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &first_file, kept(&state)).unwrap();
         held.end();
         // A reading that failed after it read the zone from another file: both are held, both used.
         held.begin();
         let second = held
-            .zone(&apex(), &second_file, Some(kept(&state)))
+            .zone(&apex(), &second_file, kept(&state))
             .unwrap();
-        held.zone(&apex(), &first_file, Some(kept(&state))).unwrap();
+        held.zone(&apex(), &first_file, kept(&state)).unwrap();
         assert_eq!(held.update(&update, &first), Ok(true));
         let serials = |held: &Held| {
             let mut serials: Vec<_> = (held.zones.iter())
@@ -710,17 +707,17 @@ pub(crate) mod tests {
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         fs::create_dir_all(state.join("journal")).unwrap();
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
-        let updated = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(updated.soa().serial, 21);
-        let restored = Held::default().zone(&apex(), &path, Some(kept(&state)));
+        let restored = Held::default().zone(&apex(), &path, kept(&state));
         assert!(restored.unwrap() == updated, "restored");
         // Nothing to clear it with: the journal is what it was, and the next update is made as well.
         assert!(state.join("journal").is_dir());
         assert_eq!(held.update(&adding("NEW2.ISI.EDU."), &first), Ok(true));
         assert_eq!(
-            held.zone(&apex(), &path, Some(kept(&state)))
+            held.zone(&apex(), &path, kept(&state))
                 .unwrap()
                 .soa()
                 .serial,
@@ -735,7 +732,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let zone = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let zone = held.zone(&apex(), &path, kept(&state)).unwrap();
         // The name must not be in use: it is (RFC 2136 §2.4.5).
         let none = Record::from_wire(&[0, 0, 255, 0, 254, 0, 0, 0, 0, 0, 0])
             .unwrap()
@@ -799,12 +796,12 @@ pub(crate) mod tests {
         // A file where the directory should be.
         fs::write(&state, "").unwrap();
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(
             held.update(&adding("NEW.ISI.EDU."), &first),
             Err(Rcode::SERVFAIL)
         );
-        let again = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let again = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "held unchanged");
         assert_eq!(again.soa().serial, 20);
     }
@@ -816,12 +813,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
         let torn = state.join("zone.k3Ux9f.part");
         fs::write(&torn, "NEW2.ISI.EDU. 3600 IN A 10.0.0.2\nISI.EDU. 3600 IN").unwrap();
         let mut restarted = Held::default();
-        let restored = restarted.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let restored = restarted.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(restored.soa().serial, 21);
         assert!(restored.node(&"NEW.ISI.EDU.".parse().unwrap()).is_some());
         assert_eq!(
@@ -829,7 +826,7 @@ pub(crate) mod tests {
             Ok(true)
         );
         let again = Held::default()
-            .zone(&apex(), &path, Some(kept(&state)))
+            .zone(&apex(), &path, kept(&state))
             .unwrap();
         assert_eq!(again.soa().serial, 22);
     }
@@ -841,15 +838,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
         held.updating(true);
-        let kept_version = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let kept_version = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(kept_version.soa().serial, 21, "the update");
         held.updating(false);
-        let read = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        let read = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(read.soa().serial, 30, "the file");
     }
 
@@ -880,7 +877,7 @@ pub(crate) mod tests {
         metrics::with_local_recorder(&recorder, || {
             describe();
             held.begin();
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             held.end();
         });
         let metric = |name: &str, value: &str| (name.to_owned(), true, value.to_owned());
@@ -892,7 +889,7 @@ pub(crate) mod tests {
         // of the recorder resets its gauges, so the zone is named again, and the next reading, the one read, drops it.
         metrics::with_local_recorder(&recorder, || {
             held.begin();
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             held.end();
             held.begin();
             held.end();
@@ -902,7 +899,7 @@ pub(crate) mod tests {
         assert!(held.zones.is_empty());
 
         // A secondary zone's version the same (D215).
-        let zone = Held::default().zone(&apex(), &path, None).unwrap();
+        let zone = Held::default().zone(&apex(), &path, plain(&path)).unwrap();
         metrics::with_local_recorder(&recorder, || {
             held.transferred(apex(), Some(zone));
             held.begin();
@@ -978,15 +975,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = isi(dir.path());
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, None).unwrap();
+        let first = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert_eq!(first.soa().serial, 20);
-        let again = held.zone(&apex(), &path, None).unwrap();
+        let again = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "kept");
         // The included file changes, longer: its stamp shows it.
         let mut mailboxes = fs::read_to_string(dir.path().join("mailboxes.zone")).unwrap();
         mailboxes.push_str("ADDED MB F.ISI.ARPA.\n");
         fs::write(dir.path().join("mailboxes.zone"), mailboxes).unwrap();
-        let changed = held.zone(&apex(), &path, None).unwrap();
+        let changed = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert!(!Arc::ptr_eq(&first, &changed), "loaded again");
         assert_eq!(changed.record_count(), first.record_count() + 1);
     }
@@ -1036,19 +1033,19 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = isi(dir.path());
             let mut held = Held::default();
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             assert_eq!(changes_held(&held, &path), 0);
             rewrite(dir.path(), &path, 21, "ADDED MB F.ISI.ARPA.\n");
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             assert_eq!(changes_held(&held, &path), 1);
             // Only a comment more: the zone is the same, the files are not.
             rewrite(dir.path(), &path, 21, "; nothing more\n");
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             assert_eq!(changes_held(&held, &path), 1, "kept");
             assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains("WARN"));
             // A record more, the serial the same.
             rewrite(dir.path(), &path, 21, "ADDED2 MB F.ISI.ARPA.\n");
-            held.zone(&apex(), &path, None).unwrap();
+            held.zone(&apex(), &path, plain(&path)).unwrap();
             assert_eq!(changes_held(&held, &path), 0, "reset");
         });
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
@@ -1061,22 +1058,22 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = isi(dir.path());
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, None).unwrap();
+        let first = held.zone(&apex(), &path, plain(&path)).unwrap();
         fs::write(&path, "this is not a zone\n").unwrap();
-        let error = held.zone(&apex(), &path, None).unwrap_err();
+        let error = held.zone(&apex(), &path, plain(&path)).unwrap_err();
         assert!(
             format!("{error:#}").contains("loading zone `ISI.EDU.`"),
             "{error:#}"
         );
         held.serve();
         held.begin();
-        let kept = held.zone(&apex(), &path, None).unwrap();
+        let kept = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert!(Arc::ptr_eq(&first, &kept));
         held.end();
         assert_eq!(held.zones.len(), 1);
         // A zone new to the configuration has no version to keep.
         let other: Name<'static> = "other.example.".parse().unwrap();
-        assert!(held.zone(&other, &path, None).is_err());
+        assert!(held.zone(&other, &path, plain(&path)).is_err());
     }
 
     #[test]
@@ -1096,7 +1093,7 @@ pub(crate) mod tests {
             &dir.path().join("mailboxes.zone").display().to_string(),
         ] {
             fs::write(&path, text.replace("mailboxes.zone", name)).unwrap();
-            let error = Held::default().zone(&apex(), &path, None).unwrap_err();
+            let error = Held::default().zone(&apex(), &path, plain(&path)).unwrap_err();
             assert!(
                 format!("{error:#}").contains("the directory of the zone file"),
                 "{error:#}"
@@ -1108,7 +1105,7 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(dir.path().join("mailboxes.zone"), zones.join("link.zone"))
                 .unwrap();
             fs::write(&path, text.replace("mailboxes.zone", "link.zone")).unwrap();
-            let error = Held::default().zone(&apex(), &path, None).unwrap_err();
+            let error = Held::default().zone(&apex(), &path, plain(&path)).unwrap_err();
             assert!(
                 format!("{error:#}").contains("the directory of the zone file"),
                 "{error:#}"
@@ -1133,12 +1130,12 @@ pub(crate) mod tests {
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace("mailboxes.zone", link)).unwrap();
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, None).unwrap();
+        let first = held.zone(&apex(), &path, plain(&path)).unwrap();
         // The files the link and its target are both stamped.
         assert!(held.zones.values().next().unwrap().files.len() >= 3);
         fs::remove_file(dir.path().join(link)).unwrap();
         std::os::unix::fs::symlink(two, dir.path().join(link)).unwrap();
-        let again = held.zone(&apex(), &path, None).unwrap();
+        let again = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert_eq!(again.record_count(), first.record_count() + 1);
     }
 
@@ -1193,7 +1190,7 @@ pub(crate) mod tests {
                 .count()
         };
         let mut held = Held::default();
-        let first = held.zone(&apex(), &path, None).unwrap();
+        let first = held.zone(&apex(), &path, plain(&path)).unwrap();
         held.serve();
         // The included file goes: a failure, recorded with the state of the file that is not there.
         let mailboxes = dir.path().join("mailboxes.zone");
@@ -1203,14 +1200,14 @@ pub(crate) mod tests {
             for _ in 0..3 {
                 assert!(Arc::ptr_eq(
                     &first,
-                    &held.zone(&apex(), &path, None).unwrap()
+                    &held.zone(&apex(), &path, plain(&path)).unwrap()
                 ));
             }
         });
         assert_eq!(errors(), 1, "tried once, the others skipped");
         // The file is back: its state is not the one that failed, the zone loads.
         fs::write(&mailboxes, text).unwrap();
-        let again = held.zone(&apex(), &path, None).unwrap();
+        let again = held.zone(&apex(), &path, plain(&path)).unwrap();
         assert!(!Arc::ptr_eq(&first, &again), "loaded again");
         assert!(held.zones.values().next().unwrap().failed.is_none());
     }
