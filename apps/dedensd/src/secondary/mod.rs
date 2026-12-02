@@ -33,7 +33,7 @@ use dedens_proto::{Name, Serial};
 use dedens_tsig::Key;
 use dedens_zone::{Changeset, Loaded, Report, Zone};
 use futures_util::FutureExt as _;
-use futures_util::future::{Either, select};
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Aborted, Either, select};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
 use self::disk::{Disk, Kept};
@@ -99,8 +99,10 @@ enum Command {
 /// The secondaries' thread, started with the first secondary zone configured.
 #[derive(Debug)]
 pub(crate) struct Secondaries {
-    /// The directory of the zones' files.
-    zones: PathBuf,
+    /// The `state_dir` of the zones' files: that of the configuration until the thread starts, then its own.
+    state_dir: PathBuf,
+    /// The `state_dir` last warned of, once the thread runs: a reload that keeps the same one warns once.
+    warned: Option<PathBuf>,
     /// Where new versions go.
     wakes: mpsc::Sender<Wake>,
     /// The thread's commands, once started.
@@ -111,32 +113,34 @@ impl Secondaries {
     /// The thread of the secondary zones kept in `state_dir`, giving its versions to `wakes`; not started yet.
     pub(crate) fn new(state_dir: &Path, wakes: mpsc::Sender<Wake>) -> Self {
         Self {
-            zones: dir(state_dir),
+            state_dir: state_dir.to_path_buf(),
+            warned: None,
             wakes,
             commands: None,
         }
     }
 
-    /// Whether the thread runs on the files of another `state_dir` than `state_dir`.
-    fn moved(&self, state_dir: &Path) -> bool {
-        self.commands.is_some() && dir(state_dir) != self.zones
-    }
-
     /// The secondary zones are now `secondaries`, of a configuration whose `state_dir` is `state_dir`: those new to
-    /// the thread are read from their files, those no longer there dropped. The thread starts with the first; one
-    /// that cannot start is logged, and tried again at the next call. Once it runs, the files stay in the
-    /// `state_dir` of the start.
+    /// the thread are read from their files, those no longer there dropped. The thread starts with the first, on
+    /// the `state_dir` of this call; one that cannot start is logged, and tried again at the next call. Once it
+    /// runs, the files stay in the `state_dir` of the start, and each other one a call brings is warned of, once.
     pub(crate) fn configure(&mut self, state_dir: &Path, secondaries: Vec<Secondary>) {
-        if self.moved(state_dir) {
-            tracing::warn!("changes to `state_dir` take a restart for the secondary zones");
+        if self.commands.is_none() {
+            self.state_dir = state_dir.to_path_buf();
+        } else if state_dir != self.state_dir && self.warned.as_deref() != Some(state_dir) {
+            tracing::warn!(
+                state_dir = %state_dir.display(),
+                "changes to `state_dir` take a restart for the secondary zones"
+            );
+            self.warned = Some(state_dir.to_path_buf());
         }
         if self.commands.is_none() && !secondaries.is_empty() {
             let (commands, received) = flume::unbounded();
-            let (zones, wakes) = (self.zones.clone(), self.wakes.clone());
+            let (state_dir, wakes) = (self.state_dir.clone(), self.wakes.clone());
             let started = thread::Builder::new()
                 .name("dedensd-secondaries".to_owned())
                 .spawn(move || match crate::serve::runtime() {
-                    Ok(runtime) => runtime.block_on(run(Compio, zones, received, wakes)),
+                    Ok(runtime) => runtime.block_on(run(Compio, state_dir, received, wakes)),
                     Err(error) => tracing::error!(%error, "secondary zones not served: no runtime"),
                 });
             match started {
@@ -165,9 +169,17 @@ impl Secondaries {
     }
 }
 
-/// The directory of the secondary zones' files in `state_dir`.
+/// The directory of the zones' files in `state_dir`, which the process drops privileges to write whatever the
+/// zones (D122): one for every kind of zone that keeps files, `<zone>/` in it per zone ([`zone_dir`]).
 pub(crate) fn dir(state_dir: &Path) -> PathBuf {
     state_dir.join("zones")
+}
+
+/// The directory of the files of the zone of `apex` in `state_dir`: one layout for every zone that keeps files. A
+/// directory holds either a secondary's text, journal and timers (D215), known by its `timers`, or an updated
+/// primary's; a zone may change from one to the other between runs, so what reads a directory checks whose it is.
+pub(crate) fn zone_dir(state_dir: &Path, apex: &Name<'_>) -> PathBuf {
+    disk::dir_of(&dir(state_dir), apex)
 }
 
 /// A secondary zone, as the thread holds it.
@@ -181,29 +193,61 @@ struct Held {
     next: u64,
     /// The tries that failed in a row while it has no version.
     tries: u32,
-    /// The number of the refresh under way, if any: the result of another is dropped.
-    refreshing: Option<u64>,
+    /// The refresh under way, if any.
+    refreshing: Option<Refreshing>,
 }
 
-/// A refresh to start: the zone's apex and primaries, our serial, and the refresh's number.
-type Start = (Name<'static>, Vec<Primary>, Option<Serial>, u64);
+/// A refresh under way: its number, as the result of another is dropped; aborted when dropped, so that a zone
+/// dropped by a configuration frees its slot of [`IN_FLIGHT`] at once, not at the end of its transfer (up to
+/// D210's two hours).
+#[derive(Debug)]
+struct Refreshing {
+    number: u64,
+    abort: AbortHandle,
+}
 
-/// The refreshes of the zones of `held` due at `now` to start, at most `room`, each zone marked under way with the
-/// next of `numbers`.
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+/// A refresh to start: the zone's apex and primaries, our serial, the refresh's number, and what aborts it.
+struct Start {
+    apex: Name<'static>,
+    primaries: Vec<Primary>,
+    ours: Option<Serial>,
+    number: u64,
+    registration: AbortRegistration,
+}
+
+/// The refreshes of the zones of `held` due at `now` to start, at most `room`, the zone whose refresh has waited the
+/// longest first (at a start every zone is due, and those that waited for a retry go before the new), each zone marked under way with the next of
+/// `numbers`.
 fn start(
     held: &mut BTreeMap<Name<'static>, Held>,
     now: u64,
     room: usize,
     numbers: &mut RangeFrom<u64>,
 ) -> Vec<Start> {
-    let due = (held.iter_mut()).filter(|(_, zone)| zone.refreshing.is_none() && zone.next <= now);
-    (due.take(room))
+    let mut due: Vec<_> = (held.iter_mut())
+        .filter(|(_, zone)| zone.refreshing.is_none() && zone.next <= now)
+        .collect();
+    due.sort_by_key(|(_, zone)| zone.next);
+    (due.into_iter().take(room))
         .map(|(apex, zone)| {
             let number = numbers.next().unwrap_or_default();
-            zone.refreshing = Some(number);
+            let (abort, registration) = AbortHandle::new_pair();
+            zone.refreshing = Some(Refreshing { number, abort });
             let ours =
                 (zone.version.as_ref()).map(|(version, _)| Serial::new(version.soa().serial));
-            (apex.clone(), zone.primaries.clone(), ours, number)
+            Start {
+                apex: apex.clone(),
+                primaries: zone.primaries.clone(),
+                ours,
+                number,
+                registration,
+            }
         })
         .collect()
 }
@@ -247,17 +291,20 @@ enum Outcome {
     },
     /// The primary's serial is ours.
     UpToDate,
-    /// The primary's serial is behind ours, or 2³¹ away (RFC 1982 §3.2): it is not followed.
+    /// The primary's serial is behind ours, which NSD ignores too (`xfrd.c`, `compare_serial` of `util.c` under
+    /// 0), or 2³¹ away (RFC 1982 §3.2, undefined): not followed. Knot (`serial_is_current`) and NSD
+    /// (`compare_serial` over 0) take the latter as ahead and transfer, which D210 refuses as going round the serial
+    /// space; here it stops before.
     Behind { primary: SocketAddr, serial: Serial },
     /// No primary answered.
     Failed,
 }
 
-/// The secondaries' task: the zones of the commands received, their files in `zones`, their versions sent to
+/// The secondaries' task: the zones of the commands received, their files in `state_dir`, their versions sent to
 /// `wakes`. Ends when the commands' sender drops.
 async fn run<N: Io>(
     io: N,
-    zones: PathBuf,
+    state_dir: PathBuf,
     commands: flume::Receiver<Command>,
     wakes: mpsc::Sender<Wake>,
 ) {
@@ -268,21 +315,31 @@ async fn run<N: Io>(
         let now = io.unix_time();
         expire(&mut held, now, &wakes);
         let room = IN_FLIGHT.saturating_sub(refreshing.len());
-        for (apex, primaries, ours, number) in start(&mut held, now, room, &mut numbers) {
-            refreshing.push(refresh(&io, apex, primaries, ours, number));
+        for started in start(&mut held, now, room, &mut numbers) {
+            let Start {
+                apex,
+                primaries,
+                ours,
+                number,
+                registration,
+            } = started;
+            let refresh = refresh(&io, apex, primaries, ours, number);
+            refreshing.push(Abortable::new(refresh, registration));
         }
         let soonest = soonest(&held, refreshing.len());
         let event = {
             let command = pin!(commands.recv_async());
             let refreshed = pin!(async {
                 match refreshing.next().await {
-                    Some(refreshed) => refreshed,
+                    Some(Ok(refreshed)) => Event::Refreshed(refreshed),
+                    // The slot is free: the top of the loop starts another.
+                    Some(Err(Aborted)) => Event::Due,
                     None => future::pending().await,
                 }
             });
             let either = select(command, refreshed).map(|either| match either {
                 Either::Left((command, _)) => Event::Command(command.ok()),
-                Either::Right((refreshed, _)) => Event::Refreshed(refreshed),
+                Either::Right((event, _)) => event,
             });
             let deadline = soonest
                 .and_then(|at| (io.now()).checked_add(Duration::from_secs(at.saturating_sub(now))));
@@ -294,7 +351,7 @@ async fn run<N: Io>(
         match event {
             Event::Due => {}
             Event::Command(Some(Command::Configure(secondaries))) => {
-                held = configure(held, secondaries, &zones, (&io, &wakes));
+                held = configure(held, secondaries, &state_dir, (&io, &wakes));
             }
             Event::Command(Some(Command::Refresh(apex))) => {
                 if let Some(zone) = held.get_mut(&apex) {
@@ -303,9 +360,10 @@ async fn run<N: Io>(
             }
             Event::Command(None) => return,
             Event::Refreshed(refreshed) => {
-                let Some(zone) = (held.get_mut(&refreshed.apex))
-                    .filter(|zone| zone.refreshing == Some(refreshed.number))
-                else {
+                let Some(zone) = (held.get_mut(&refreshed.apex)).filter(|zone| {
+                    (zone.refreshing.as_ref())
+                        .is_some_and(|under_way| under_way.number == refreshed.number)
+                }) else {
                     continue;
                 };
                 zone.refreshing = None;
@@ -321,20 +379,24 @@ async fn run<N: Io>(
 }
 
 /// `held` with the zones of `secondaries`: each kept, with its primaries now; new ones read from their files in
-/// `zones`, a version found sent to `wakes`; the others dropped, their refresh under way with them.
+/// `state_dir`, a version found sent to `wakes`; the others dropped, their refresh under way with them (aborted) and
+/// their files left, logged: the directory is shared with other kinds of zone ([`zone_dir`]), so none is deleted.
+///
+/// Synchronous on the thread, which no refresh runs through meanwhile: a new zone's text is read, parsed and its
+/// journal replayed here (the root's, 1 s, D215).
 fn configure<N: Io>(
     mut held: BTreeMap<Name<'static>, Held>,
     secondaries: Vec<Secondary>,
-    zones: &Path,
+    state_dir: &Path,
     (io, wakes): (&N, &mpsc::Sender<Wake>),
 ) -> BTreeMap<Name<'static>, Held> {
-    secondaries
+    let kept = secondaries
         .into_iter()
         .map(|Secondary { apex, primaries }| {
             let zone = if let Some(zone) = held.remove(&apex) {
                 Held { primaries, ..zone }
             } else {
-                let zone = adopt(&apex, primaries, zones, (io.unix_time(), draw(io)));
+                let zone = adopt(&apex, primaries, state_dir, (io.unix_time(), draw(io)));
                 if let Some((version, _)) = &zone.version {
                     let _ = wakes.send(Wake::Zone(apex.clone(), Some(Arc::clone(version))));
                 }
@@ -342,18 +404,25 @@ fn configure<N: Io>(
             };
             (apex, zone)
         })
-        .collect()
+        .collect();
+    for apex in held.keys() {
+        let dir = zone_dir(state_dir, apex);
+        if dir.exists() {
+            tracing::info!(zone = %apex, dir = %dir.display(), "secondary zone removed, its files are left in place");
+        }
+    }
+    kept
 }
 
-/// The zone of `apex`, new to the thread, with the version kept in its files below `zones`, unless expired at
+/// The zone of `apex`, new to the thread, with the version kept in its files below `state_dir`, unless expired at
 /// `now`; refreshed when its SOA says, at once without a version.
 fn adopt(
     apex: &Name<'static>,
     primaries: Vec<Primary>,
-    zones: &Path,
+    state_dir: &Path,
     (now, draw): (u64, u64),
 ) -> Held {
-    let mut disk = Disk::new(disk::dir_of(zones, apex));
+    let mut disk = Disk::new(zone_dir(state_dir, apex));
     let version = match disk.load(apex) {
         Ok(Some((zone, kept))) if kept.expires > now => {
             tracing::info!(zone = %apex, serial = zone.soa().serial, records = zone.record_count(), "secondary zone read from disk");
@@ -599,11 +668,13 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     use dedens_proto::{Name, Serial};
+    use futures_util::future::AbortHandle;
 
     use super::disk::{Disk, Kept};
     use super::timers::bootstrap_at;
     use super::{
-        BTreeMap, Held, IN_FLIGHT, Outcome, Secondaries, expire, refreshed_zone, soonest, start,
+        BTreeMap, Held, IN_FLIGHT, Outcome, Primary, Refreshing, Secondaries, Secondary, expire,
+        refreshed_zone, soonest, start,
     };
     use crate::rollover::Wake;
 
@@ -627,7 +698,10 @@ mod tests {
             disk: Disk::new(dir.to_path_buf()),
             next: 3600,
             tries: 0,
-            refreshing: Some(0),
+            refreshing: Some(Refreshing {
+                number: 0,
+                abort: AbortHandle::new_pair().0,
+            }),
         }
     }
 
@@ -657,10 +731,25 @@ mod tests {
     fn a_new_state_dir_is_told_only_once_the_thread_runs() {
         let (wakes, _) = mpsc::channel();
         let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
-        assert!(!secondaries.moved(Path::new("/b")));
+        secondaries.configure(Path::new("/b"), Vec::new());
+        assert_eq!(
+            secondaries.state_dir,
+            Path::new("/b"),
+            "adopted before the thread"
+        );
+        assert_eq!(secondaries.warned, None);
         secondaries.commands = Some(flume::unbounded().0);
-        assert!(!secondaries.moved(Path::new("/a")));
-        assert!(secondaries.moved(Path::new("/b")));
+        secondaries.configure(Path::new("/b"), Vec::new());
+        assert_eq!(secondaries.warned, None, "the same one is no news");
+        secondaries.configure(Path::new("/c"), Vec::new());
+        assert_eq!(
+            secondaries.state_dir,
+            Path::new("/b"),
+            "kept once the thread runs"
+        );
+        assert_eq!(secondaries.warned.as_deref(), Some(Path::new("/c")));
+        secondaries.configure(Path::new("/d"), Vec::new());
+        assert_eq!(secondaries.warned.as_deref(), Some(Path::new("/d")));
     }
 
     /// RFC 1034 §4.3.5: a primary that answered sets the refresh, one that did not the retry, each 90 to 100% of
@@ -723,13 +812,12 @@ mod tests {
     /// A zone read from disk with its refresh past its expire is refreshed at the expire.
     #[test]
     fn a_zone_read_from_disk_is_refreshed_no_later_than_its_expire() {
-        use super::adopt;
-        use super::disk::dir_of;
+        use super::{adopt, zone_dir};
 
         let dir = tempfile::tempdir().unwrap();
         let held = held_expiring(dir.path(), 1000);
         let (zone, kept) = held.version.unwrap();
-        Disk::new(dir_of(dir.path(), &apex()))
+        Disk::new(zone_dir(dir.path(), &apex()))
             .full(&zone, kept)
             .unwrap();
         let read = adopt(&apex(), Vec::new(), dir.path(), (500, 0));
@@ -770,13 +858,86 @@ mod tests {
         let mut numbers = 0..;
         let started = start(&mut zones, 3600, IN_FLIGHT, &mut numbers);
         assert_eq!(started.len(), IN_FLIGHT);
-        assert_eq!(started.last().map(|start| start.3), Some(7));
-        let serial = started.first().and_then(|start| start.2);
+        assert_eq!(started.last().map(|start| start.number), Some(7));
+        let serial = started.first().and_then(|start| start.ours);
         assert_eq!(serial.map(Serial::get), Some(1_081_539_377));
         assert_eq!(soonest(&zones, IN_FLIGHT - 1), Some(3600));
         assert_eq!(soonest(&zones, IN_FLIGHT), Some(3_600_000));
         assert_eq!(start(&mut zones, 3600, 1, &mut numbers).len(), 1);
         assert!(start(&mut zones, 3600, 1, &mut numbers).is_empty());
+    }
+
+    /// The zones due are started the one that has waited longest first, the apexes in order among equals, not the
+    /// apexes' order alone: at a start with many zones, the retries overdue do not wait behind the new.
+    #[test]
+    fn the_zone_that_waited_longest_is_started_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zones: BTreeMap<_, _> = [
+            ("a", 3000),
+            ("b", 1000),
+            ("c", 2000),
+            ("d", 1000),
+            ("e", 4000),
+        ]
+        .into_iter()
+        .map(|(label, next)| {
+            let apex: Name<'static> = format!("{label}.example.").parse().unwrap();
+            let zone = Held {
+                refreshing: None,
+                next,
+                ..held(dir.path())
+            };
+            (apex, zone)
+        })
+        .collect();
+        let started = start(&mut zones, 3600, 3, &mut (0..));
+        let apexes: Vec<_> = started.iter().map(|start| start.apex.to_string()).collect();
+        assert_eq!(apexes, ["b.example.", "d.example.", "c.example."]);
+    }
+
+    /// A zone dropped by a configuration aborts its refresh under way, which frees its slot; one that is kept does
+    /// not.
+    #[test]
+    fn a_zone_dropped_aborts_its_refresh() {
+        use dedens_net::io::Compio;
+        use futures_util::FutureExt as _;
+        use futures_util::future::{Abortable, Aborted, pending};
+        use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+        use super::configure;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, gone): (Name<'static>, Name<'static>) = (
+            "kept.example.".parse().unwrap(),
+            "gone.example.".parse().unwrap(),
+        );
+        let mut zones = BTreeMap::new();
+        for apex in [&kept, &gone] {
+            let zone = Held {
+                refreshing: None,
+                ..held(dir.path())
+            };
+            zones.insert(apex.clone(), zone);
+        }
+        let mut under_way = FuturesUnordered::new();
+        for start in start(&mut zones, 3600, IN_FLIGHT, &mut (0..)) {
+            under_way.push(Abortable::new(pending::<()>(), start.registration));
+        }
+        assert_eq!(under_way.len(), 2);
+        let secondaries = vec![Secondary {
+            apex: kept,
+            primaries: Vec::new(),
+        }];
+        let (wakes, _woken) = mpsc::channel();
+        let zones = configure(zones, secondaries, dir.path(), (&Compio, &wakes));
+        assert_eq!(under_way.next().now_or_never(), Some(Some(Err(Aborted))));
+        assert!(
+            under_way.next().now_or_never().is_none(),
+            "the other goes on"
+        );
+        assert_eq!(under_way.len(), 1);
+        drop(zones);
+        assert_eq!(under_way.next().now_or_never(), Some(Some(Err(Aborted))));
     }
 
     /// RFC 1034 §4.3.5: a version is dropped at its expire, and the thread reloading told.
@@ -798,7 +959,7 @@ mod tests {
     fn a_configuration_keeps_its_zones_with_their_new_primaries() {
         use dedens_net::io::Compio;
 
-        use super::{Primary, Secondary, configure};
+        use super::configure;
 
         let dir = tempfile::tempdir().unwrap();
         let gone: Name<'static> = "gone.example.".parse().unwrap();
@@ -822,8 +983,7 @@ mod tests {
     /// refreshed at once.
     #[test]
     fn rfc1034_4_3_5_a_version_on_disk_is_read_before_its_expire() {
-        use super::adopt;
-        use super::disk::dir_of;
+        use super::{adopt, zone_dir};
 
         let dir = tempfile::tempdir().unwrap();
         let zone = held(dir.path()).version.map(|(zone, _)| zone).unwrap();
@@ -831,7 +991,7 @@ mod tests {
             refreshed: 0,
             expires: 3_600_000,
         };
-        Disk::new(dir_of(dir.path(), &apex()))
+        Disk::new(zone_dir(dir.path(), &apex()))
             .full(&zone, kept)
             .unwrap();
         let read = adopt(&apex(), Vec::new(), dir.path(), (3_599_999, 0));
