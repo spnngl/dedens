@@ -3009,18 +3009,27 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - One thread, `dedensd-secondaries`, owns every secondary zone: files, timers and transfers, on a compio runtime,
     its task generic over `Io` so that the simulator drives its clock (D182). The thread reloading sends it the zones
     after each configuration built (`Secondaries::configure`; a zone kept keeps its version and timers, a new one is
-    read from disk, a zone gone is dropped with its refresh); it sends back each new version, or the end of one
+    read from disk, a zone gone is dropped with its refresh, aborted, which frees its slot, its files left and
+    logged: none is deleted, the directory being shared, see below); it sends back each new version, or the end of one
     (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
     the last text read, as a rollover does (D200): a version costs a rebuild, a query nothing. `Secondaries::refresh`
     makes a zone due now: NOTIFY's entry point (step 15). At most `IN_FLIGHT`, 8, refreshes at once (a refresh holds
     a connection and an AXFR its zone; Knot runs them on `background-workers`, as many as CPUs, NSD up to
-    `xfrd-tcp-max` 128, `options.c`, BIND `transfers-in` 10).
+    `xfrd-tcp-max` 128, `options.c`, BIND `transfers-in` 10); the zones due start the oldest `next` first, so that
+    the retries overdue at a start go before the new zones. The work on files is synchronous on this thread, no
+    refresh going on meanwhile: a new zone's text read, parsed and its journal replayed in `configure` (the root's
+    takes about a second), the files written after each transfer in `refreshed_zone`; a transfer under way waits,
+    its idle timeout (D210, 120 s) not met by a write of that size. Not moved to `spawn_blocking`: a refresh is
+    rare per zone, and one thread owning the files needs no lock.
   - A refresh queries each primary's SOA (D210's `soa`). Ahead of ours (RFC 1982): a transfer from our serial (IXFR,
-    D210's fallback to AXFR), or an AXFR without a version; equal: up to date, refresh and expire renewed; behind or
-    2^31 away: not followed, logged, the expire running on, as Knot (`soa_query_consume` and
-    `finalize_timers_noexpire`, `src/knot/events/handlers/refresh.c`); no primary answering or a transfer failing: the
-    retry. A transfer is checked as a load (D204): warnings logged, an error, or an IXFR that does not `apply` to our
-    version, refuses it and keeps the version. Next refresh at refresh (after an answer) or retry (after a failure)
+    D210's fallback to AXFR), or an AXFR without a version; equal: up to date, refresh and expire renewed; behind:
+    not followed, logged, the expire running on, as Knot (`soa_query_consume` and `finalize_timers_noexpire`,
+    `src/knot/events/handlers/refresh.c`) and NSD (`xfrd.c`, `compare_serial` under 0 ignored); 2^31 away (RFC 1982
+    §3.2: undefined) also not followed, where Knot (`serial_is_current`) and NSD (`compare_serial` over 0) take it as
+    ahead and transfer, which D210 then refuses as going round the serial space; no primary answering or a transfer
+    failing: the retry. A transfer is checked as a load (D204): warnings logged, an error, or an IXFR that does not
+    `apply` to our version, refuses it and keeps the version, and the next primary is not tried: the first that
+    answered decides, as for a version behind. Next refresh at refresh (after an answer) or retry (after a failure)
     from the SOA, each clamped (`secondary/timers.rs`, D115): refresh 2 s (Knot `refresh-min-interval`, `schema.c`)
     to 28 days (NSD `max-refresh-time`, `options.c`), retry 1 s (Knot) to 14 days (NSD), expire at least 3 s (Knot);
     jittered down to 90 %, when over 10 s, as NSD's `xfrd_set_timer` (`xfrd.c`), so that zones loaded together do not
@@ -3035,7 +3044,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (`NS_NEED_ZONE_CONTENTS`, `src/knot/nameserver/internet.h`) and NSD one not loaded (`query.c`), not left to the
     next stage. It stays tried as above.
   - Persistence (`secondary/disk.rs`), `state_dir/zones/<zone>/`, `<zone>` the apex lowercased, bytes outside
-    `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives):
+    `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives; the
+    one layout, `secondary::zone_dir`, of every zone that keeps files, a directory holding either a secondary's
+    files, known by `timers`, or an updated primary's: a zone may change from one to the other between runs, so the
+    code that reads a directory checks whose it is):
     `zone`, the zone's text (SOA first, `Record`'s presentation), written whole after each full transfer and
     whenever the journal no longer reaches it, through a `.part` file, `fsync` and rename; `journal`, D207's, each
     IXFR's changesets appended once applied; `timers`, the last refresh and the expire's deadline, Unix seconds,
@@ -3045,10 +3057,16 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     kept all the same: the journal is derived data), served until its expire, refreshed at
     its refresh; past its expire, or a file that does not read, the zone is transferred again. A `.part` file a
     killed write left is removed at that read, text or not. The directory is `0700` made or found (a new one synced
-    into its parent), and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122), only when
-    a secondary is configured; a changed `state_dir` takes a restart for them.
+    into its parent), and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122)
+    whenever privileges are dropped, whatever the zones, so that a secondary added by a reload finds it (the
+    one entry `secondary::dir`, which `privileges::prepare` shares with the downloads' directory: made when missing,
+    left as is, whoever owns it, when it exists); the `state_dir` of the first configuration with a secondary is
+    taken, a changed one after that takes a restart for them, warned once per directory.
   - Transfer limits (closes the TODECIDE of D210, amends D210): every secondary uses `transfer::Limits::default()`.
-    The primaries are the operator's, trusted with one transfer's memory; `IN_FLIGHT` bounds how many at once.
+    The primaries are the operator's, trusted with one transfer's memory; `IN_FLIGHT` bounds how many at once. The
+    product, `IN_FLIGHT` × what D210's bounds let one transfer hold (some 16 GB at 2^24 records), is some 128 GB,
+    never reached by zones of the size of the root's or a TLD's: a user who runs larger ones sets per zone limits
+    (TODECIDE, settings per secondary zone).
   - Metrics: `dedensd_authoritative_refreshes_total` by `result` (`full`, `incremental`, `uptodate`, `behind`,
     `refused`, `failed`), `dedensd_authoritative_expired_total`; the serial and zones gauges count secondaries
     (amends D208); `dedensd_authoritative_answers_total` kind `unavailable`.
