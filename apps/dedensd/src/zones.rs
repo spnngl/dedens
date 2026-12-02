@@ -18,7 +18,7 @@ use anyhow::{Context as _, anyhow, ensure};
 use dedens_proto::{Name, Rcode, Ttl, Update};
 use dedens_server::History;
 use dedens_zone::journal::Journal;
-use dedens_zone::{Include, Limits, Source, Zone};
+use dedens_zone::{Include, Limits, Rejection, Source, Zone};
 
 use crate::lists::Stamp;
 use crate::updates;
@@ -42,8 +42,9 @@ const LOADS: &str = "dedensd_authoritative_loads_total";
 const SERIAL: &str = "dedensd_authoritative_serial";
 /// The zones served.
 const ZONES: &str = "dedensd_authoritative_zones";
-/// Updates counted by result: `changed`, `unchanged` (none to make, RFC 2136 §3.4.2.7), `rejected` (a
-/// prerequisite not met, §3.2, or a change refused) or `failed` (not saved, §3.4.2.1).
+/// Updates counted by result: `changed`, `unchanged` (none to make, RFC 2136 §3.4.2.7), `prerequisite` (one not
+/// met, §3.2: the check of a client that uses them, traffic as usual), `refused` (a change the zone cannot
+/// take) or `failed` (not saved, §3.4.2.1).
 const UPDATES: &str = "dedensd_authoritative_updates_total";
 
 /// Describes the metrics of the zones.
@@ -59,8 +60,8 @@ pub(crate) fn describe() {
     metrics::describe_gauge!(ZONES, "The zones the authoritative stage serves (D208).");
     metrics::describe_counter!(
         UPDATES,
-        "Updates of the zones of the authoritative stage, by result: changed, unchanged, rejected (a \
-         prerequisite not met or a change refused), or failed (not saved) (D216)."
+        "Updates of the zones of the authoritative stage, by result: changed, unchanged, prerequisite (one not met), \
+         refused (a change the zone cannot take), or failed (not saved) (D216)."
     );
 }
 
@@ -323,7 +324,13 @@ impl Held {
                 return Ok(false);
             }
             Err(rejection) => {
-                result("rejected");
+                result(match rejection {
+                    Rejection::NameInUse(_)
+                    | Rejection::NameNotInUse(_)
+                    | Rejection::RrsetExists(..)
+                    | Rejection::RrsetAbsent(..) => "prerequisite",
+                    _ => "refused",
+                });
                 tracing::debug!(zone = %apex, %rejection, "update rejected");
                 return Err(rejection.rcode());
             }
@@ -506,6 +513,9 @@ fn read(path: &Path, max: u64, files: &mut Files) -> anyhow::Result<Vec<u8>> {
 pub(crate) mod tests {
     use std::fs;
 
+    use dedens_proto::{Message, Opcode, Question, Record, RecordType};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
     use super::*;
     use crate::updates::tests::adding;
 
@@ -638,6 +648,68 @@ pub(crate) mod tests {
                 .soa()
                 .serial,
             22
+        );
+    }
+
+    /// D216: the updates are counted by result, a prerequisite not met apart from a change refused, as the first is
+    /// a client's check and the second a request the zone cannot take.
+    #[test]
+    fn the_updates_are_counted_by_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let zone = held.zone(&apex(), &path, kept(&state)).unwrap();
+        // The name must not be in use: it is (RFC 2136 §2.4.5).
+        let none = Record::from_wire(&[0, 0, 255, 0, 254, 0, 0, 0, 0, 0, 0])
+            .unwrap()
+            .0
+            .record
+            .into_owned();
+        let mut message = Message::query(1, Question::new(apex(), RecordType::SOA));
+        message.header.opcode = Opcode::UPDATE;
+        message.answer.push(Record {
+            name: apex(),
+            ..none
+        });
+        let prerequisite = Update::read(message).unwrap();
+        // The update of another zone.
+        let mut message = Message::query(
+            1,
+            Question::new("OTHER.EDU.".parse().unwrap(), RecordType::SOA),
+        );
+        message.header.opcode = Opcode::UPDATE;
+        let other = Update::read(message).unwrap();
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(held.update(&adding("NEW.ISI.EDU."), &zone), Ok(true));
+            assert_eq!(held.update(&adding("NEW.ISI.EDU."), &zone), Ok(false));
+            assert_eq!(held.update(&prerequisite, &zone), Err(Rcode::YXDOMAIN));
+            assert_eq!(held.update(&other, &zone), Err(Rcode::NOTAUTH));
+        });
+        let mut counted: Vec<_> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == UPDATES)
+            .map(|(key, _, _, value)| {
+                let label = key.key().labels().next().unwrap();
+                (
+                    label.value().to_owned(),
+                    matches!(value, DebugValue::Counter(1)),
+                )
+            })
+            .collect();
+        counted.sort_by(|a, b| a.0.cmp(&b.0));
+        let once = |result: &str| (result.to_owned(), true);
+        assert_eq!(
+            counted,
+            [
+                once("changed"),
+                once("prerequisite"),
+                once("refused"),
+                once("unchanged")
+            ]
         );
     }
 
