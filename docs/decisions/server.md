@@ -3206,9 +3206,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     is not), then each change in order on a copy of the names it touches (§3.4.2): an SOA added at the apex only,
     replacing the SOA when its serial is ahead (RFC 1982), deleted never; the apex's NS RRset never deleted whole,
     its last NS kept, a deletion of the apex name keeping SOA and NS (§3.4.2.3, §3.4.2.4); a CNAME onto other data
-    and data onto a CNAME ignored (§3.4.2.2, RFC 2181 §10.1), a DNAME as a CNAME there (RFC 6672 §5.2, Knot's
-    `process_add_cname`); a record already present ignored, its TTL becoming its RRset's (Knot's
-    `solve_add_different_ttl`, `src/knot/updates/zone-update.c`, RFC 2181 §5.2). The names touched give a
+    and other data onto a CNAME ignored (§3.4.2.2, RFC 2181 §10.1), a DNAME being other data (RFC 6672 §5.2):
+    a second DNAME is added beside the first, which the checks of the new version refuse (REFUSED), where Knot
+    replaces it (`process_add_cname`, `src/knot/updates/ddns.c:375`), and data added under a DNAME is added, as a
+    zone file would hold it, where Knot ignores it (`adding_to_cname`, `ddns.c:303`); a record already present
+    gives its RRset the update's TTL (§3.4.2.2: "the Zone RR is replaced by Update RR"; RFC 2181 §5.2: one TTL
+    to a set), where Knot ignores it, its TTL with it (`process_add_normal`, `ddns.c:440`), and changes an RRset's
+    TTL only when it adds RDATA with another one (`solve_add_different_ttl`, `src/knot/updates/zone-update.c:433`). The names touched give a
     `Changeset` (D207) whose SOA is the one added, else the serial plus one (§3.6, choice 12), and `Zone::apply`
     builds and checks the new version: a check that fails is REFUSED (Knot's answer to its semantic checks). No
     change is `None`: NOERROR, no new version, the serial kept, as Knot (`update-delete-apex-ns`). RRSIG, NSEC,
@@ -3250,9 +3254,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     frozen, `update_enqueue`, `src/knot/nameserver/update.c`; BIND's `update-quota` is 100,
     `bin/include/defaultconfig.h`): past either, REFUSED with EDE 14 (Not Ready), so a zone whose client floods its updates does not take the
     others' places. An update waits while the thread
-    downloads lists; a reload that fails after the save answers NOERROR all the same: the version is saved, and
-    served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`, `unchanged`,
-    `rejected`, `failed`).
+    downloads lists, 30 s at most (`UPDATE_WAIT`): past it the client has SERVFAIL, the update made or not, which
+    its prerequisites, or the SOA serial, tell. Each update costs the thread a copy of the zone, then its text
+    written, synced and renamed: some 50 ms and 50 ms for a zone of 100 000 records (`docs/benchmarks.md`, `update_dedens`),
+    growing with the zone, so a zone takes some 10 updates a second whatever the client's rate, and the 8 that
+    wait for it are some 0.8 s. A reload that fails after the save answers NOERROR all the same: the version is
+    saved, and served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`,
+    `unchanged`, `prerequisite` for one not met, which clients that use them send as a matter of course,
+    `refused` for the changes the zone cannot take, `failed`).
   - Storage (amends D122): `state_dir/zones/<apex>/`, the apex in lower case (`/` written `\047`, the root `@`):
     `zone`, the version whole as text, replaced (written, synced, renamed) at each update, then `journal`, D207's,
     the changeset appended for IXFR (step 12), bounded by `JournalLimits`' default (100 MiB, 20 changesets); a
