@@ -606,10 +606,9 @@ pub(crate) mod tests {
             serials.sort();
             serials
         };
-        assert_eq!(
-            serials(&held),
-            [(first_file.clone(), 21), (second_file.clone(), 20)]
-        );
+        let mut expected = [(first_file.clone(), 21), (second_file.clone(), 20)];
+        expected.sort();
+        assert_eq!(serials(&held), expected);
         // A reading that did not use the zone, as one that failed leaves it, does not change what it serves.
         held.begin();
         assert_eq!(held.update(&update, &second), Ok(true));
