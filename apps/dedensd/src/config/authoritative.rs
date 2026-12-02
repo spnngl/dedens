@@ -125,9 +125,9 @@ impl TryFrom<String> for Domain {
 /// # Errors
 ///
 /// No zone, or more than [`MAX_ZONES`]; a zone given twice; a zone with both or neither of `file` and `secondary`,
-/// with no primary or more than [`MAX_PRIMARIES`]; a secondary zone with an `update` list; a zone that does not load, at the start or new to the
-/// configuration (a zone served keeps its last version, D55); an access list line without a network or with a key
-/// not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks.
+/// with no primary or more than [`MAX_PRIMARIES`]; a secondary zone with an `update` list; a zone that does not
+/// load, at the start or new to the configuration (a zone served keeps its last version, D55); an access list line
+/// without a network or with a key not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks.
 pub(super) fn authoritative(
     name: &str,
     file: &AuthoritativeFile,

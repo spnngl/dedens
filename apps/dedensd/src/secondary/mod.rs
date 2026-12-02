@@ -154,8 +154,10 @@ impl Secondaries {
         }
         if let Some(commands) = &self.commands
             && self.told != secondaries
+            && commands
+                .send(Command::Configure(secondaries.clone()))
+                .is_ok()
         {
-            let _ = commands.send(Command::Configure(secondaries.clone()));
             self.told = secondaries;
         }
     }
@@ -229,8 +231,8 @@ struct Start {
 }
 
 /// The refreshes of the zones of `held` due at `now` to start, at most `room`, the zone whose refresh has waited the
-/// longest first (at a start every zone is due, and those that waited for a retry go before the new), each zone marked under way with the next of
-/// `numbers`.
+/// longest first (at a start every zone is due, and those that waited for a retry go before the new), each zone
+/// marked under way with the next of `numbers`.
 fn start(
     held: &mut BTreeMap<Name<'static>, Held>,
     now: u64,
@@ -797,6 +799,28 @@ mod tests {
         assert_eq!(secondaries.warned.as_deref(), Some(Path::new("/c")));
         secondaries.configure(Path::new("/d"), Vec::new());
         assert_eq!(secondaries.warned.as_deref(), Some(Path::new("/d")));
+        secondaries.configure(Path::new("/b"), Vec::new());
+        assert_eq!(
+            secondaries.warned.as_deref(),
+            Some(Path::new("/d")),
+            "the one kept is no news after a warning"
+        );
+    }
+
+    /// A thread that is gone is not told: the zones stay to be sent, not marked told.
+    #[test]
+    fn the_zones_are_told_only_when_sent() {
+        let (wakes, _) = mpsc::channel();
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        let (commands, gone) = flume::unbounded();
+        drop(gone);
+        secondaries.commands = Some(commands);
+        let zone = Secondary {
+            apex: "a.example.".parse().unwrap(),
+            primaries: Vec::new(),
+        };
+        secondaries.configure(Path::new("/a"), vec![zone]);
+        assert!(secondaries.told.is_empty());
     }
 
     /// RFC 1034 §4.3.5: a primary that answered sets the refresh, one that did not the retry, each 90 to 100% of
