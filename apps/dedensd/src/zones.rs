@@ -68,12 +68,26 @@ pub(crate) fn describe() {
 /// its target. `None` for a file that could not be read, whatever the cause: it is tried again at each load.
 type Files = Vec<(PathBuf, Option<Stamp>)>;
 
+/// Where a zone's updates are kept (D216), and whether it takes any: what an update saved there is restored at a
+/// load whatever the access lists say now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    /// Its directory in `state_dir`.
+    pub(crate) dir: PathBuf,
+    /// Whether its `update` list permits any client.
+    pub(crate) updatable: bool,
+}
+
 /// A zone loaded, and what tells whether its files changed since.
 #[derive(Debug)]
 struct Kept {
+    /// The last version: the one loaded, or the last update made on it.
     zone: Arc<Zone>,
     /// The changes that led to `zone` while the server ran.
     history: History,
+    /// The version the last reading that succeeded gave the pipeline: what an UPDATE is made on is the zone its
+    /// client was admitted by, which is this one while that pipeline serves (D216).
+    served: Arc<Zone>,
     /// The files read.
     files: Files,
     /// The files a later load that failed read: while they are unchanged, loading again would fail the same, and the
@@ -81,8 +95,8 @@ struct Kept {
     failed: Option<Files>,
     /// Whether the reading under way used it: what is not is dropped at its end.
     used: bool,
-    /// Its directory in `state_dir` when it takes updates, and its journal there once opened (D216).
-    state: Option<(PathBuf, Option<Journal>)>,
+    /// Where it is kept, and its journal there once opened (D216).
+    state: Option<(State, Option<Journal>)>,
 }
 
 /// The version of a secondary zone the secondaries' thread gave last (D215).
@@ -101,6 +115,8 @@ pub(crate) struct Held {
     secondaries: HashMap<Name<'static>, Version>,
     /// Whether the server serves: a zone failing to load keeps its last version then.
     serving: bool,
+    /// Whether the readings that follow are asked by an update: the zones held keep their version (D216).
+    updating: bool,
 }
 
 impl Held {
@@ -129,6 +145,9 @@ impl Held {
         }
         self.zones.retain(|_, kept| kept.used);
         self.secondaries.retain(|_, version| version.used);
+        for kept in self.zones.values_mut() {
+            kept.served = Arc::clone(&kept.zone);
+        }
         let served = (self
             .zones
             .iter()
@@ -171,9 +190,16 @@ impl Held {
         self.serving = true;
     }
 
+    /// Sets whether the readings that follow are asked by an update (D216): each zone held keeps its version then,
+    /// its files not looked at, so that a file edited without a signal (a SIGHUP) is not read for it, nor an update
+    /// dropped by a serial ahead.
+    pub(crate) const fn updating(&mut self, updating: bool) {
+        self.updating = updating;
+    }
+
     /// The zone of apex `apex` in the file at `path`: the one loaded before while none of its files changed, else
-    /// loaded again; when that fails and the server serves, the last version. `state` is its directory when it
-    /// takes updates: a load restores the version saved there, unless the file's serial is ahead (D216).
+    /// loaded again; when that fails and the server serves, the last version. `state` is where it is kept: a load
+    /// restores the version saved there, unless the file's serial is ahead (D216).
     ///
     /// # Errors
     ///
@@ -183,15 +209,15 @@ impl Held {
         &mut self,
         apex: &Name<'static>,
         path: &Path,
-        state: Option<PathBuf>,
+        state: Option<State>,
     ) -> anyhow::Result<Arc<Zone>> {
         let key = (apex.clone(), path.to_owned());
         if let Some(kept) = self.zones.get_mut(&key) {
-            let kept_state = kept.state.as_ref().map(|(dir, _)| dir);
+            let kept_state = kept.state.as_ref().map(|(state, _)| state);
             if kept_state != state.as_ref() {
-                kept.state = state.clone().map(|dir| (dir, None));
+                kept.state = state.clone().map(|state| (state, None));
             }
-            if unchanged(&kept.files) {
+            if self.updating || unchanged(&kept.files) {
                 kept.used = true;
                 return Ok(Arc::clone(&kept.zone));
             }
@@ -206,7 +232,10 @@ impl Held {
         let mut files = Files::new();
         let loaded = load(apex, path, MAX_ZONE_FILE_BYTES, &mut files);
         match loaded.map(|zone| match &state {
-            Some(dir) => updates::restore(zone, dir),
+            Some(state) => {
+                let read = files.iter().map(|(path, _)| path.as_path());
+                updates::restore(zone, read, &state.dir)
+            }
             None => zone,
         }) {
             Ok(zone) => {
@@ -225,10 +254,11 @@ impl Held {
                 let kept = Kept {
                     zone: Arc::clone(&zone),
                     history,
+                    served: Arc::clone(&zone),
                     files,
                     failed: None,
                     used: true,
-                    state: state.map(|dir| (dir, None)),
+                    state: state.map(|state| (state, None)),
                 };
                 self.zones.insert(key, kept);
                 Ok(zone)
@@ -260,23 +290,30 @@ impl Held {
             .map_or_else(History::default, |kept| kept.history.clone())
     }
 
-    /// Makes `update` on the version held of its zone (RFC 2136 §3), and saves the new one in the zone's
-    /// directory before it is held (§3.5): served from the next reading. Whether it changed the zone, else the
-    /// RCODE of the reply: NOTAUTH for a zone held without a directory, which takes no UPDATE; the RCODE of a
-    /// prerequisite not met or a change refused; SERVFAIL when the new version is not saved (§3.4.2.1).
+    /// Makes `update` on the version held of the zone `served`, the one the pipeline that admitted it serves (RFC
+    /// 2136 §3), and saves the new one in the zone's directory before it is held (§3.5): served from the next
+    /// reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no longer served, or
+    /// held without a directory; REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not
+    /// met or a change refused; SERVFAIL when the new version is not saved (§3.4.2.1).
     ///
     /// # Errors
     ///
     /// The RCODE of a reply other than NOERROR.
-    pub(crate) fn update(&mut self, update: &Update<'_>) -> Result<bool, Rcode> {
-        let found =
-            (self.zones.iter_mut()).find(|((apex, _), kept)| apex == update.zone() && kept.used);
+    pub(crate) fn update(
+        &mut self,
+        update: &Update<'_>,
+        served: &Arc<Zone>,
+    ) -> Result<bool, Rcode> {
+        let found = (self.zones.iter_mut()).find(|(_, kept)| Arc::ptr_eq(&kept.served, served));
         let Some(((apex, _), kept)) = found else {
             return Err(Rcode::NOTAUTH);
         };
-        let Some((dir, journal)) = &mut kept.state else {
+        let Some((State { dir, updatable }, journal)) = &mut kept.state else {
             return Err(Rcode::NOTAUTH);
         };
+        if !*updatable {
+            return Err(Rcode::REFUSED);
+        }
         let result =
             |result: &'static str| metrics::counter!(UPDATES, "result" => result).increment(1);
         let updated = match kept.zone.update(update, &Limits::default()) {
@@ -466,13 +503,14 @@ fn read(path: &Path, max: u64, files: &mut Files) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::*;
+    use crate::updates::tests::adding;
 
     /// The zone of RFC 1035 §5.3, its mailboxes in the file it includes, both from `testdata/zones/`.
-    fn isi(dir: &Path) -> PathBuf {
+    pub(crate) fn isi(dir: &Path) -> PathBuf {
         let zones = dedens_testkit::path("zones");
         let text = fs::read_to_string(zones.join("rfc1035_isi.zone")).unwrap();
         let text = text.replace("<SUBSYS>ISI-MAILBOXES.TXT", "mailboxes.zone");
@@ -486,49 +524,183 @@ mod tests {
         path
     }
 
-    fn apex() -> Name<'static> {
+    pub(crate) fn apex() -> Name<'static> {
         "ISI.EDU.".parse().unwrap()
     }
 
+    /// Where the zone is kept in `dir`, taking updates.
+    pub(crate) fn kept(dir: &Path) -> Option<State> {
+        Some(State {
+            dir: dir.to_owned(),
+            updatable: true,
+        })
+    }
+
     /// D216: an update is saved in the zone's directory and held, a load restores it, even beside a zone file of the
-    /// same serial, and the zone file with its serial ahead replaces it; a zone held without a directory takes none.
+    /// same serial and whether the zone takes updates now, and the zone file with its serial ahead replaces it, and
+    /// what was saved with it.
     #[test]
     fn an_update_is_restored_until_the_zone_file_is_ahead() {
-        use dedens_proto::rdata::RData;
-        use dedens_proto::{Class, Message, Opcode, Question, Record, RecordType};
-
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let name: Name<'static> = "NEW.ISI.EDU.".parse().unwrap();
-        let mut message = Message::query(1, Question::new(apex(), RecordType::SOA));
-        message.header.opcode = Opcode::UPDATE;
-        let data = RData::A([10, 0, 0, 1].into());
-        let ttl = Ttl::from_wire(3600);
-        message
-            .authority
-            .push(Record::new(name.clone(), Class::IN, ttl, &data));
-        let update = Update::read(message).unwrap();
+        let update = adding("NEW.ISI.EDU.");
         let mut held = Held::default();
-        assert_eq!(held.update(&update), Err(Rcode::NOTAUTH), "no zone");
-        held.zone(&apex(), &path, None).unwrap();
-        assert_eq!(held.update(&update), Err(Rcode::NOTAUTH), "no directory");
-        let first = held.zone(&apex(), &path, Some(state.clone())).unwrap();
-        assert_eq!(held.update(&update), Ok(true));
-        assert_eq!(held.update(&update), Ok(false), "made already");
-        let updated = held.zone(&apex(), &path, Some(state.clone())).unwrap();
+        let none = held.zone(&apex(), &path, None).unwrap();
+        assert_eq!(
+            held.update(&update, &none),
+            Err(Rcode::NOTAUTH),
+            "no directory"
+        );
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(held.update(&update, &first), Ok(true));
+        assert_eq!(held.update(&update, &first), Ok(false), "made already");
+        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(updated.soa().serial, first.soa().serial + 1);
         assert!(updated.node(&name).is_some());
         assert!(state.join("journal").exists());
-        let restored = Held::default().zone(&apex(), &path, Some(state.clone()));
+        let restored = Held::default().zone(&apex(), &path, kept(&state));
         assert!(restored.unwrap() == updated, "restored");
+        // A zone whose list does not permit updates serves what they made all the same, and takes no more.
+        let closed = State {
+            dir: state.clone(),
+            updatable: false,
+        };
+        let mut held = Held::default();
+        let restored = held.zone(&apex(), &path, Some(closed)).unwrap();
+        assert!(restored == updated, "restored without the list");
+        assert_eq!(held.update(&update, &restored), Err(Rcode::REFUSED));
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.replace(" 20 ", " 21 ")).unwrap();
-        let level = Held::default().zone(&apex(), &path, Some(state.clone()));
+        let level = Held::default().zone(&apex(), &path, kept(&state));
         assert!(level.unwrap() == updated, "the zone file level");
+        assert!(state.join("zone").exists() && state.join("journal").exists());
         fs::write(&path, text.replace(" 20 ", " 22 ")).unwrap();
-        let edited = Held::default().zone(&apex(), &path, Some(state)).unwrap();
+        let edited = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(edited.soa().serial, 22);
         assert!(edited.node(&name).is_none(), "the update dropped");
+        assert!(!state.join("zone").exists(), "what it saved too");
+        assert!(!state.join("journal").exists());
+    }
+
+    /// D216: an update is made on the zone the pipeline that admitted it serves, whatever else is held under the
+    /// same apex, and whatever the reading under way used.
+    #[test]
+    fn an_update_goes_to_the_zone_the_pipeline_serves() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (state, update) = (one.path().join("state"), adding("NEW.ISI.EDU."));
+        let (first_file, second_file) = (isi(one.path()), isi(two.path()));
+        let mut held = Held::default();
+        held.begin();
+        let first = held.zone(&apex(), &first_file, kept(&state)).unwrap();
+        held.end();
+        // A reading that failed after it read the zone from another file: both are held, both used.
+        held.begin();
+        let second = held.zone(&apex(), &second_file, kept(&state)).unwrap();
+        held.zone(&apex(), &first_file, kept(&state)).unwrap();
+        assert_eq!(held.update(&update, &first), Ok(true));
+        let serials = |held: &Held| {
+            let mut serials: Vec<_> = (held.zones.iter())
+                .map(|((_, file), kept)| (file.clone(), kept.zone.soa().serial))
+                .collect();
+            serials.sort();
+            serials
+        };
+        assert_eq!(
+            serials(&held),
+            [(first_file.clone(), 21), (second_file.clone(), 20)]
+        );
+        // A reading that did not use the zone, as one that failed leaves it, does not change what it serves.
+        held.begin();
+        assert_eq!(held.update(&update, &second), Ok(true));
+        held.end();
+        assert_eq!(held.update(&update, &first), Err(Rcode::NOTAUTH), "dropped");
+    }
+
+    /// D216: the zone saved is the commit point: a journal that cannot be written, here a directory, is dropped, and
+    /// the update is made, the reply and the version a restart serves agreeing.
+    #[test]
+    fn a_journal_that_fails_does_not_fail_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        fs::create_dir_all(state.join("journal")).unwrap();
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
+        let updated = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(updated.soa().serial, 21);
+        assert!(Held::default().zone(&apex(), &path, kept(&state)).unwrap() == updated);
+        // Nothing to clear it with: the journal is what it was, and the next update is made as well.
+        assert!(state.join("journal").is_dir());
+        assert_eq!(held.update(&adding("NEW2.ISI.EDU."), &first), Ok(true));
+        assert_eq!(
+            held.zone(&apex(), &path, kept(&state))
+                .unwrap()
+                .soa()
+                .serial,
+            22
+        );
+    }
+
+    /// D216 (RFC 2136 §3.4.2.1): an update not saved is not made: SERVFAIL, the version held and served the one
+    /// before.
+    #[test]
+    fn an_update_not_saved_is_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        // A file where the directory should be.
+        fs::write(&state, "").unwrap();
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(
+            held.update(&adding("NEW.ISI.EDU."), &first),
+            Err(Rcode::SERVFAIL)
+        );
+        let again = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "held unchanged");
+        assert_eq!(again.soa().serial, 20);
+    }
+
+    /// A save the process died in the middle of leaves a `.part` file beside the zone, which a load never reads: the
+    /// version before serves, and the next update goes through.
+    #[test]
+    fn a_torn_save_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
+        let torn = state.join("zone.k3Ux9f.part");
+        fs::write(&torn, "NEW2.ISI.EDU. 3600 IN A 10.0.0.2\nISI.EDU. 3600 IN").unwrap();
+        let mut restarted = Held::default();
+        let restored = restarted.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(restored.soa().serial, 21);
+        assert!(restored.node(&"NEW.ISI.EDU.".parse().unwrap()).is_some());
+        assert_eq!(
+            restarted.update(&adding("NEW2.ISI.EDU."), &restored),
+            Ok(true)
+        );
+        let again = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(again.soa().serial, 22);
+    }
+
+    /// D216: a reload an update caused keeps the versions held, and reads no zone file: a file edited since, its
+    /// serial ahead, does not drop an update answered; the next reading that is not one does read it.
+    #[test]
+    fn a_reading_an_update_asked_keeps_the_zones_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(held.update(&adding("NEW.ISI.EDU."), &first), Ok(true));
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
+        held.updating(true);
+        let kept_version = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(kept_version.soa().serial, 21, "the update");
+        held.updating(false);
+        let read = held.zone(&apex(), &path, kept(&state)).unwrap();
+        assert_eq!(read.soa().serial, 30, "the file");
     }
 
     #[test]

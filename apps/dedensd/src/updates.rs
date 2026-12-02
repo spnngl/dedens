@@ -4,9 +4,10 @@
 //! serves it, then answers.
 //!
 //! A zone updated is kept in `state_dir/zones/<zone>/`: `zone`, the version served, written whole after each
-//! update, and `journal`, its changesets (D207), the history a transfer by IXFR reads. At a load, the version
-//! saved serves unless the zone file's serial is ahead of it ([`restore`]): an operator's edit with a higher
-//! serial replaces the updates, as BIND's and Knot's `zonefile-load: difference` do not.
+//! update, and `journal`, its changesets (D207), the history a transfer by IXFR reads. The `zone` is the commit
+//! point ([`save`]). At a load, the version saved serves, whatever the zone's `update` list is, unless the zone
+//! file's serial is ahead of it ([`restore`]): an operator's edit with a higher serial replaces the updates, as
+//! BIND's and Knot's `zonefile-load: difference` do not.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,11 +41,12 @@ impl Updates {
         let _ = self.reload.set(reload);
     }
 
-    /// Hands `update` to the thread reloading: what it made of it comes on the channel returned, the RCODE of the
+    /// Hands `update`, of the zone `zone` as the pipeline that admitted it serves it, to the thread reloading: what it made of it comes on the channel returned, the RCODE of the
     /// reply; nothing when the thread panicked. Else the RCODE and EDE of the reply: SERVFAIL with no thread
     /// reloading (§3.4.2.1), REFUSED with EDE 14 past [`MAX_PENDING`].
     pub(crate) fn ask(
         &self,
+        zone: Arc<Zone>,
         update: Update<'static>,
     ) -> Result<flume::Receiver<Rcode>, (Rcode, Option<InfoCode>)> {
         let reload = self.reload.get().ok_or((Rcode::SERVFAIL, None))?;
@@ -56,6 +58,7 @@ impl Updates {
         let (made, answer) = flume::bounded(1);
         let asked = Asked {
             update,
+            zone,
             made,
             pending: Arc::clone(&self.pending),
         };
@@ -70,6 +73,8 @@ impl Updates {
 #[derive(Debug)]
 pub(crate) struct Asked {
     pub(crate) update: Update<'static>,
+    /// The zone the pipeline that admitted it serves ([`Held::update`](crate::zones::Held::update)).
+    pub(crate) zone: Arc<Zone>,
     made: flume::Sender<Rcode>,
     pending: Arc<AtomicUsize>,
 }
@@ -98,9 +103,18 @@ pub(crate) fn dir(state_dir: &Path, apex: &Name<'_>) -> PathBuf {
     state_dir.join("zones").join(name)
 }
 
-/// The zone the file loaded, `file`, or the version of it saved in `dir` when there is one and the file's serial is
-/// not ahead of it (RFC 1982).
-pub(crate) fn restore(file: Zone, dir: &Path) -> Zone {
+/// The zone the file loaded, `file`, from the files `read`, or the version of it saved in `dir` when there is one and
+/// the file's serial is not ahead of it (RFC 1982). It does not matter whether the zone takes updates now: what an
+/// update made stays served, as a zone file reverted would take the serial back below what secondaries hold.
+///
+/// A zone file that wins drops what was saved ([`discard`]): the version and the changesets that end at it are
+/// not those served any more. A zone file that does not win, though edited since the last update, is warned of:
+/// its edit is ignored until the serial is raised.
+pub(crate) fn restore<'a>(
+    file: Zone,
+    read: impl IntoIterator<Item = &'a Path>,
+    dir: &Path,
+) -> Zone {
     let apex = file.apex().clone();
     let path = dir.join("zone");
     let saved = match saved(&apex, &path) {
@@ -114,10 +128,42 @@ pub(crate) fn restore(file: Zone, dir: &Path) -> Zone {
     let (ours, theirs) = (saved.soa().serial, file.soa().serial);
     if Serial::new(theirs) > Serial::new(ours) {
         tracing::warn!(zone = %apex, serial = theirs, updated = ours, "zone file ahead of the updates: they are dropped");
+        discard(&apex, dir);
         return file;
+    }
+    if edited_since(read, &path) {
+        tracing::warn!(zone = %apex, serial = theirs, updated = ours, "zone file edited since the last update, its serial not ahead of it: the edit is ignored until the serial is raised");
     }
     tracing::info!(zone = %apex, serial = ours, "zone updated before: its last version serves");
     saved
+}
+
+/// Removes the zone saved in `dir` and its journal, which the zone file replaces.
+fn discard(apex: &Name<'_>, dir: &Path) {
+    for name in ["zone", "journal"] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(zone = %apex, file = %path.display(), %error, "saved file not removed");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether one of the files `read` was modified after the file `saved` was.
+fn edited_since<'a>(read: impl IntoIterator<Item = &'a Path>, saved: &Path) -> bool {
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let Some(saved) = modified(saved) else {
+        return false;
+    };
+    read.into_iter()
+        .filter_map(modified)
+        .any(|modified| modified > saved)
 }
 
 /// The zone saved at `path`, `None` when there is none.
@@ -138,13 +184,16 @@ fn saved(apex: &Name<'static>, path: &Path) -> anyhow::Result<Option<Zone>> {
     Ok(Some(loaded.zone))
 }
 
-/// Saves `updated` in `dir`, made if missing: the zone whole first, so that it never falls behind the journal, then
-/// its changeset appended to `journal`, opened at the first. A journal whose last serial is not where the
-/// changeset starts, after a crash between the two, is cleared first: what it held cannot serve IXFR.
+/// Saves `updated` in `dir`, made if missing: the zone whole, which is the commit point, then its changeset appended
+/// to `journal`, opened at the first. The zone written is the version a restart serves, so the update is made once
+/// it is: a journal that fails after it is dropped and its file removed, logged, and the transfers by IXFR of the
+/// versions before fall back to AXFR (RFC 1995 §4), rather than the client being told the update failed (RFC 2136
+/// §3.4.2.1) of one a restart would serve. A journal whose last serial is not where the changeset starts, after a
+/// crash between the two, is cleared first: what it held cannot serve IXFR.
 ///
 /// # Errors
 ///
-/// The directory, the zone or the journal not written: the update is not made.
+/// The directory or the zone not written: the update is not made.
 pub(crate) fn save(
     dir: &Path,
     updated: &Updated,
@@ -155,19 +204,37 @@ pub(crate) fn save(
     crate::download::replace(&path, text(&updated.loaded.zone))
         .with_context(|| format!("writing `{}`", path.display()))?;
     let path = dir.join("journal");
+    if let Err(error) = append(&path, updated, journal) {
+        let apex = updated.loaded.zone.apex();
+        tracing::error!(zone = %apex, file = %path.display(), %error, "journal not written, dropped: IXFR falls back to AXFR");
+        *journal = None;
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(zone = %apex, file = %path.display(), %error, "journal not removed");
+        }
+    }
+    Ok(())
+}
+
+/// Appends the changeset of `updated` to the journal at `path`, opened in `journal` if it is not.
+fn append(
+    path: &Path,
+    updated: &Updated,
+    journal: &mut Option<Journal>,
+) -> Result<(), JournalError> {
     let journal = match journal {
         Some(journal) => journal,
-        None => journal.insert(Journal::open(&path, JournalLimits::default())?),
+        None => journal.insert(Journal::open(path, JournalLimits::default())?),
     };
-    let appended = match journal.append(&updated.changeset) {
+    match journal.append(&updated.changeset) {
         Err(JournalError::NotConsecutive { .. }) => {
             journal.clear()?;
             journal.append(&updated.changeset)
         }
         appended => appended,
-    };
-    appended.with_context(|| format!("appending to `{}`", path.display()))?;
-    Ok(())
+    }
+    .map(|_| ())
 }
 
 /// The text of `zone`: a record a line, its signatures after each node's `RRsets`.
@@ -194,11 +261,95 @@ fn text(zone: &Zone) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use dedens_proto::{Message, Opcode, Question, RecordType};
+pub(crate) mod tests {
+    use dedens_proto::rdata::RData;
+    use dedens_proto::{Class, Message, Opcode, Question, RecordType, Ttl};
     use dedens_testkit::dns;
 
     use super::*;
+
+    /// The zone of RFC 1035 §5.3, from `testdata/zones/`.
+    pub(crate) fn isi() -> Zone {
+        let zones = dedens_testkit::path("zones");
+        let text = std::fs::read_to_string(zones.join("rfc1035_isi.zone")).unwrap();
+        let text = text.replace("<SUBSYS>ISI-MAILBOXES.TXT", "mailboxes.zone");
+        let mailboxes = std::fs::read(zones.join("rfc1035_isi_mailboxes.zone")).unwrap();
+        let source = Source {
+            name: "isi.zone",
+            text: text.as_bytes(),
+            default_ttl: Some(Ttl::from_wire(3600)),
+        };
+        let mut include = |_: &str| Ok(mailboxes.clone());
+        let loaded = Zone::load(dns("ISI.EDU."), source, &mut include, &Limits::default());
+        loaded.unwrap().zone
+    }
+
+    /// An UPDATE of `ISI.EDU.` adding an A record at `owner`.
+    pub(crate) fn adding(owner: &str) -> Update<'static> {
+        let mut message = Message::query(1, Question::new(dns("ISI.EDU."), RecordType::SOA));
+        message.header.opcode = Opcode::UPDATE;
+        let data = RData::A([10, 0, 0, 1].into());
+        let record = Record::new(dns(owner), Class::IN, Ttl::from_wire(3600), &data);
+        message.authority.push(record);
+        Update::read(message).unwrap()
+    }
+
+    /// What `adding` each of `owners` makes of `zone`, one after the other.
+    fn made(zone: &Zone, owners: &[&str]) -> Vec<Updated> {
+        let mut made: Vec<Updated> = Vec::new();
+        for owner in owners {
+            let from = made.last().map_or(zone, |last| &last.loaded.zone);
+            let updated = from.update(&adding(owner), &Limits::default());
+            made.push(updated.unwrap().unwrap());
+        }
+        made
+    }
+
+    /// D216: a journal that does not end where the changeset starts, as a crash between the two writes leaves it, is
+    /// cleared and holds the changeset alone, on disk as in memory.
+    #[test]
+    fn a_journal_with_a_hole_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let updated = made(&isi(), &["A.ISI.EDU.", "B.ISI.EDU.", "C.ISI.EDU."]);
+        let mut journal = None;
+        save(dir.path(), &updated[0], &mut journal).unwrap();
+        // The second never reached the journal.
+        save(dir.path(), &updated[2], &mut journal).unwrap();
+        let journal = journal.unwrap();
+        assert_eq!((journal.len(), journal.tip()), (1, Some(Serial::new(23))));
+        let read = Journal::open(dir.path().join("journal"), JournalLimits::default()).unwrap();
+        assert_eq!((read.len(), read.tip()), (1, Some(Serial::new(23))));
+    }
+
+    /// A zone file edited after the zone saved is told by its modification time, and each file read counts.
+    #[test]
+    fn a_file_edited_after_the_saved_zone_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saved, file, included) = ("saved", "file", "included");
+        let at = |name: &str, seconds: u64| {
+            let path = dir.path().join(name);
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            path
+        };
+        let (saved, file, included) = (at(saved, 100), at(file, 100), at(included, 99));
+        assert!(
+            !edited_since([file.as_path(), included.as_path()], &saved),
+            "level"
+        );
+        let later = at("file", 101);
+        assert!(
+            edited_since([included.as_path(), later.as_path()], &saved),
+            "later"
+        );
+        assert!(
+            !edited_since([later.as_path()], &dir.path().join("none")),
+            "nothing saved"
+        );
+    }
 
     #[test]
     fn a_zone_has_a_directory_of_its_own() {
@@ -231,18 +382,19 @@ mod tests {
     #[test]
     fn the_updates_waiting_are_bounded() {
         let updates = Updates::default();
+        let zone = Arc::new(isi());
         assert_eq!(
-            updates.ask(update()).err(),
+            updates.ask(Arc::clone(&zone), update()).err(),
             Some((Rcode::SERVFAIL, None)),
             "no thread reloading"
         );
         let (reload, wakes) = mpsc::channel();
         updates.connect(reload);
         let answers: Vec<_> = (0..MAX_PENDING)
-            .map(|_| updates.ask(update()).unwrap())
+            .map(|_| updates.ask(Arc::clone(&zone), update()).unwrap())
             .collect();
         let refused = Some((Rcode::REFUSED, Some(InfoCode::NOT_READY)));
-        assert_eq!(updates.ask(update()).err(), refused);
+        assert_eq!(updates.ask(Arc::clone(&zone), update()).err(), refused);
         // One answered and dropped makes room for one.
         let Ok(Wake::Update(asked)) = wakes.try_recv() else {
             unreachable!("an update");
@@ -250,8 +402,8 @@ mod tests {
         asked.answer(Rcode::NOERROR);
         drop(asked);
         assert_eq!(answers[0].try_recv(), Ok(Rcode::NOERROR));
-        assert!(updates.ask(update()).is_ok());
-        assert_eq!(updates.ask(update()).err(), refused);
+        assert!(updates.ask(Arc::clone(&zone), update()).is_ok());
+        assert_eq!(updates.ask(Arc::clone(&zone), update()).err(), refused);
         // One the thread drops unanswered: the serving thread hears nothing.
         drop(wakes);
         assert!(answers[1].try_recv().is_err());

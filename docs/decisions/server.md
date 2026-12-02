@@ -3217,7 +3217,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (without one it is, as before). The request is read whole (`Message::decode`, `Update::read`), its zone
     found among the zones by its exact apex, else NOTAUTH (§3.1.1); the client is asked of the zone's `update`
     list, else REFUSED with EDE 18 (§3.3, D211). It leaves as `Step::Update(Box<Updating>)`: the request's bytes
-    and what its reply needs, owned. `Pipeline::updated(&Updating, rcode, ede, out)` writes the reply once the
+    and what its reply needs, owned, and the zone (`Arc<Zone>`) the stage serves. `Pipeline::updated(&Updating, rcode, ede, out)` writes the reply once the
     update is made: the request read and its TSIG verified again (a request past its fudge then is BADTIME), the
     header and the zone section copied, the other sections empty (§3.8), signed as the request (D211). The replies
     are Knot's to the byte on the 20 captured requests that reach it. A secondary's zone (step 13) has no `update`
@@ -3226,8 +3226,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (`Held`, D55's `Store`), through `Current`'s `Updates`, and waits for its RCODE in an upstream query's place.
     That thread makes the updates as they come, those queued behind one taken with it, one at a time on the
     version held (§3.7; Knot's event handler takes its queue whole, `src/knot/events/handlers/update.c`), saves
-    each new version (§3.5), builds the pipeline again from the text it last read (D55's reload, no file read) so
-    the next query is answered from it, then answers. At most `MAX_PENDING` 100 wait (BIND's `update-quota`,
+    each new version (§3.5), builds the pipeline again from the text it last read (D55's reload, no file read, and
+    the zones held as they are: no file is looked at, so a file edited without a SIGHUP is not read, nor an
+    update just answered dropped by its serial) so the next query is answered from it, then answers. The update
+    is made on the zone the request's pipeline serves, found by `Arc::ptr_eq` against the version the last reading
+    that succeeded gave a pipeline, not by its apex: a reading that failed, or a zone read from another file, or
+    two stages with one apex, make no ambiguity; a zone no longer served is NOTAUTH. At most `MAX_PENDING` 100 wait (BIND's `update-quota`,
     `bin/include/defaultconfig.h`; Knot refuses past 8 only while frozen, `update_process_query`,
     `src/knot/nameserver/update.c`): past it, REFUSED with EDE 14 (Not Ready). An update waits while the thread
     downloads lists; a reload that fails after the save answers NOERROR all the same: the version is saved, and
@@ -3236,10 +3240,16 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Storage (amends D122): `state_dir/zones/<apex>/`, the apex in lower case (`/` written `\047`, the root `@`):
     `zone`, the version whole as text, replaced (written, synced, renamed) at each update, then `journal`, D207's,
     the changeset appended for IXFR (step 12), bounded by `JournalLimits`' default (100 MiB, 20 changesets); a
-    journal whose tip is not the changeset's start, after a crash between the two writes, is cleared. A failed
-    write is SERVFAIL (§3.4.2.1), the version held unchanged. At a load the saved zone serves unless the zone
-    file's serial is ahead of it (RFC 1982): an operator's edit with a higher serial replaces the updates, warned
-    of. The directory is made for the user when root is dropped, as the root files' (D128). A record count per
+    journal whose tip is not the changeset's start, after a crash between the two writes, is cleared. The `zone`
+    written is the commit point: a restart serves it, so an update whose `zone` is not written is SERVFAIL
+    (§3.4.2.1), the version held unchanged, and one whose `zone` is written is NOERROR whatever the journal does:
+    a journal that fails is dropped and its file removed, logged, and IXFR of the versions before is AXFR (RFC
+    1995 §4). At a load the saved zone serves, whether the zone's `update` list permits any now (a zone whose list
+    was removed keeps its serial, which secondaries hold, RFC 1982; it takes no more: REFUSED), unless the zone
+    file's serial is ahead of it: an operator's edit with a higher serial replaces the updates, warned of, and the
+    `zone` and `journal` saved are removed, as they end at a version no longer served. A file edited since the
+    last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). The
+    directory is made for the user when root is dropped, as the root files' (D128). A record count per
     UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
   - Replay (amends D205): no last Time Signed per key, §5.2.3's SHOULD, decided against: an UPDATE replayed as is
     carries the same Time Signed, which that check passes (it refuses an earlier one only), so it would stop only
