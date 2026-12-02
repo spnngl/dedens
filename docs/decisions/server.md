@@ -3006,8 +3006,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     BIND's `xfrout.c` FORMERR, Knot's `axfr_process_query` NOTIMP), and either over QUIC, HTTPS, ODoH, CoAP or
     DNSCrypt over TCP (a sealed reply holds one packet, `Codec::STREAMS`): REFUSED, EDE 21 Not Supported (RFC 9103
     §7.8's answer to traffic a server will not take there).
-  - IXFR (RFC 1995): the client's serial from the SOA in the authority section (FORMERR without one, §3). Not
-    behind the zone's (§2), or over UDP whatever the serial: the SOA alone, which tells the client to ask over TCP
+  - IXFR (RFC 1995): the client's serial from the SOA in the authority section (FORMERR without one, or one
+    not owned by the question's name, §3; Knot's `ixfr_query_check`). Not behind the zone's (§2; a serial RFC 1982
+    cannot order with it, 2^31 apart, counts as behind, as Knot's and NSD's compare), or over UDP whatever the serial: the SOA alone, which tells the client to ask over TCP
     (§4; Knot's `ixfr_process_query`, BIND's `xfrout.c` always, not only when the changes would not fit as §4
     allows). Behind: the changes since its serial condensed into one difference sequence (§6, D207's
     `Changeset::condense`) when the zone's `History` has them, else the zone whole in AXFR form (§4).

@@ -525,3 +525,40 @@ fn s3_an_ixfr_without_the_clients_soa_is_formerr() {
     let step = ask(&pipeline, &wire(&message), Transport::Tcp, &mut out);
     assert_eq!(reply(&step, &out).rcode(), Rcode::FORMERR);
 }
+
+#[test]
+fn s3_an_ixfr_whose_soa_is_not_the_zones_is_formerr() {
+    let pipeline = server(load(FILES[2]), History::default());
+    let asked = Asked::Ixfr(Serial::new(1));
+    // Knot's `ixfr_query_check`: the SOA of the authority section is owned by the question's name.
+    let (request, _) = request(&dns("example."), asked, false, None);
+    let mut message = decode(&request);
+    message.authority[0].name = dns("a.example.");
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    let step = ask(&pipeline, &wire(&message), Transport::Tcp, &mut out);
+    assert_eq!(reply(&step, &out).rcode(), Rcode::FORMERR);
+    // The same name in another case is the zone's.
+    message.authority[0].name = dns("EXAMPLE.");
+    let step = ask(&pipeline, &wire(&message), Transport::Tcp, &mut out);
+    assert!(matches!(step, Step::Transfer(_)), "{step:?}");
+}
+
+#[test]
+fn s3_2_a_serial_rfc_1982_cannot_order_is_behind_and_gets_the_zone() {
+    let (_, current, history) = root_history();
+    let pipeline = server(Arc::clone(&current), history);
+    // 2026112201 + 2^31: neither before nor after the zone's (RFC 1982 §3.2), as Knot's and NSD's `serial_compare`.
+    assert_eq!(current.soa().serial, 2_026_112_201);
+    let asked = Asked::Ixfr(Serial::new(4_173_595_849));
+    let (request, _) = request(&dns("."), asked, false, None);
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    let step = ask(&pipeline, &request, Transport::Tcp, &mut out);
+    assert!(matches!(&step, Step::Transfer(transfer) if !transfer.incremental()));
+    // The client's own checks refuse a zone not newer than its: the messages are counted, not read.
+    let answers: Vec<_> = (messages(&pipeline, step).iter())
+        .flat_map(|message| decode(message).answer.into_iter().map(Record::into_owned))
+        .collect();
+    assert_eq!(answers.len(), current.record_count() + 1);
+    assert_eq!(answers[0], current.soa_record());
+    assert_eq!(answers[answers.len() - 1], current.soa_record());
+}

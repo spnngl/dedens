@@ -1,6 +1,7 @@
 //! The authoritative stage (D208): the zones this server is the authority for, each answered from its
 //! [`Zone`] (D206), with its access lists (D211), and those it holds no version of (D215).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -293,7 +294,8 @@ impl Authoritative {
     /// Over TCP and TLS the transfer is a [`Step::Transfer`]. An IXFR from a client whose serial is not behind
     /// the zone's, or over UDP, gets the SOA alone (RFC 1995 §2, §4; Knot's `ixfr_process_query`, BIND's
     /// `xfrout.c`); the changes since the client's serial, condensed (§6), when the history has them, else the
-    /// zone whole. An IXFR without the client's SOA in its authority section is FORMERR (§3). An AXFR over UDP
+    /// zone whole; a serial that cannot be ordered with the zone's (RFC 1982 §3.2) counts as behind. An IXFR without
+    /// the client's SOA for the zone in its authority section is FORMERR (§3). An AXFR over UDP
     /// (RFC 5936 §4.2), and either over a transport other than TCP and TLS (RFC 9103 §7.8, D214), is REFUSED
     /// with EDE 21 (Not Supported).
     pub(crate) fn transfer(
@@ -323,11 +325,14 @@ impl Authoritative {
             return replied(client.reply(Message::default(), Rcode::REFUSED, Some(error), out));
         }
         let changes = if ixfr {
-            let Some(serial) = client_serial(query) else {
+            let Some(serial) = client_serial(query, &question.name) else {
                 return replied(client.reply(Message::default(), Rcode::FORMERR, None, out));
             };
             let current = Serial::new(zone.soa().serial);
-            let behind = serial < current;
+            // A serial RFC 1982 cannot order with the zone's (2^31 apart) is not ahead of it: the client is
+            // taken to be behind, and gets the zone whole (Knot's and NSD's answer).
+            let behind =
+                serial != current && serial.partial_cmp(&current) != Some(Ordering::Greater);
             if !stream || !behind {
                 let message = Message {
                     answer: vec![zone.soa_record()],
@@ -345,15 +350,16 @@ impl Authoritative {
     }
 }
 
-/// The serial of the client's SOA in the authority section of `query`, an IXFR (RFC 1995 §3).
-fn client_serial(query: &Query<'_>) -> Option<Serial> {
+/// The serial of the client's SOA in the authority section of `query`, an IXFR of `zone` (RFC 1995 §3). A SOA
+/// owned by another name is none: Knot's `ixfr_query_check` refuses it too.
+fn client_serial(query: &Query<'_>, zone: &Name<'_>) -> Option<Serial> {
     let decoded = Message::decode(query.wire()).ok()?;
     decoded
         .message
         .authority
         .iter()
         .find_map(|record| match record.data() {
-            RData::Soa(soa) => Some(Serial::new(soa.serial)),
+            RData::Soa(soa) if record.name == *zone => Some(Serial::new(soa.serial)),
             _ => None,
         })
 }
