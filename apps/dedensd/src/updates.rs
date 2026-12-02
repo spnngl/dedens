@@ -405,6 +405,21 @@ pub(crate) mod tests {
         Update::read(message).unwrap()
     }
 
+    /// D216: the count of a zone with no update waiting is dropped, so that the zones asked of do not pile up.
+    #[test]
+    fn a_zone_with_no_update_waiting_is_forgotten() {
+        let updates = Updates::default();
+        let (reload, wakes) = mpsc::channel();
+        updates.connect(reload);
+        let _made = updates.ask(Arc::new(isi()), update("a.example.")).unwrap();
+        assert_eq!(updates.pending.lock().unwrap().zones.len(), 1);
+        let Ok(Wake::Update(asked)) = wakes.try_recv() else {
+            unreachable!("an update");
+        };
+        drop(asked);
+        assert!(updates.pending.lock().unwrap().zones.is_empty());
+    }
+
     /// Eight updates of a zone wait, a ninth is refused though the others have room; a hundred of all the zones
     /// wait, whatever the zone of the next; one answered makes room for its zone alone; one the thread drops
     /// unanswered is not answered.

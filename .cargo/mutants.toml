@@ -295,6 +295,10 @@ exclude_re = [
   # journal's (D207); and the empty path of a relative `dir`, whose sync fails, which no test of the working
   # directory could cover under threads.
   'disk\.rs:\d+:\d+: delete ! in Disk::made$',
+  # The removal of the saved zone and of a journal dropped (D216) warns of a failure other than "not found": the
+  # guard decides a log line, and a test would need a file it cannot remove, which running as root (CI containers)
+  # removes all the same.
+  'updates\.rs:\d+:\d+: replace (match guard error\.kind\(\) != std::io::ErrorKind::NotFound with (true|false)|!= with ==) in (discard|save)$',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never
