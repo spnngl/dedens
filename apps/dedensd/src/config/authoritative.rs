@@ -163,7 +163,7 @@ pub(super) fn authoritative(
                 });
                 match store.zones.secondary(apex) {
                     Some(version) => zones.push((version, access)),
-                    None => unavailable.push(apex.clone()),
+                    None => unavailable.push((apex.clone(), access)),
                 }
             }
             _ => bail!("{}: give one of `file` and `secondary`", context()),
@@ -270,7 +270,7 @@ mod tests {
     use std::sync::Arc;
 
     use dedens_proto::Message;
-    use dedens_server::{Pipeline, VerifiedKey};
+    use dedens_server::{Authority, Pipeline, VerifiedKey};
     use dedens_tsig::Keyring;
 
     use super::super::tests::env;
@@ -418,6 +418,19 @@ mod tests {
             ]
         );
         assert_eq!(config.zones, ["example."]);
+        // Without a version the zone keeps its lists: a NOTIFY for it finds its `notify` line.
+        let notified = format!("{both}, notify: [{{networks: ['192.0.2.0/24']}}]");
+        let config = read(&text(&notified)).unwrap();
+        let [Stage::Authoritative(stage)] = config.pipeline.stages() else {
+            panic!("{:?}", config.pipeline.stages());
+        };
+        let Some(Authority::Unavailable(access)) = stage.access(&"www.example.".parse().unwrap())
+        else {
+            panic!("without a version");
+        };
+        let from = |address: &str| address.parse().unwrap();
+        assert!(access.permits(Action::Notify, from("192.0.2.7"), None));
+        assert!(!access.permits(Action::Notify, from("198.51.100.7"), None));
 
         let error = |primaries: &str| format!("{:#}", read(&text(primaries)).unwrap_err());
         let cases = [
@@ -522,7 +535,10 @@ mod tests {
         let [Stage::Authoritative(stage)] = pipeline.stages() else {
             panic!("{:?}", pipeline.stages());
         };
-        let (_, access) = stage.access(&"www.example.".parse().unwrap()).unwrap();
+        let Some(Authority::Zone(_, access)) = stage.access(&"www.example.".parse().unwrap())
+        else {
+            panic!("in the zone");
+        };
         let other = Pipeline::default().with_keys(
             Keyring::new([key("other", "hmac-sha256")]).unwrap(),
             Arc::new(unix_seconds),

@@ -8,7 +8,7 @@ use dedens_proto::edns::{Cookie, Edns, EdnsOption};
 use dedens_proto::{Flags, RecordType, Transport};
 use dedens_server::{
     Access, Allowance, Authoritative, Budget, Budgets, Clock, Cookies, Denial, Network, Pipeline,
-    Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step, Validating,
+    Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step, Validating, ZoneAccess,
 };
 use dedens_testkit::dnssec::Captures;
 use dedens_testkit::{dns, query};
@@ -89,7 +89,7 @@ fn authoritative_answers_are_counted_by_kind() {
     let snapshotter = recorder.snapshotter();
     let pipeline = metrics::with_local_recorder(&recorder, || {
         let stage = Authoritative::new([crate::authoritative::example()])
-            .and_then(|stage| stage.with_unavailable([dns("net")]))
+            .and_then(|stage| stage.with_unavailable([(dns("net"), ZoneAccess::default())]))
             .expect("two apexes");
         Pipeline::new(vec![Stage::Authoritative(stage)])
     });
