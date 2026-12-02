@@ -115,7 +115,14 @@ impl Disk {
         };
         let mut zone = crate::zones::stored(apex, &path)?;
         self.text = Some(Serial::new(zone.soa().serial));
-        let journal = self.journal()?;
+        let journal = match self.journal() {
+            Ok(journal) => journal,
+            Err(error) => {
+                // Derived data: the text and the timers are kept, the journal made again at the next IXFR.
+                tracing::warn!(zone = %apex, error = format!("{error:#}"), "journal not opened, loading without it");
+                return Ok(Some((zone, kept)));
+            }
+        };
         let empty = journal.is_empty();
         let applied = (journal.changes_since(Serial::new(zone.soa().serial))).map(|changes| {
             let mut newer = None::<Zone>;
@@ -240,7 +247,12 @@ impl Disk {
     }
 
     /// Makes the directory, readable by its owner only, as the zone may be a private one: a new one is synced into
-    /// its parent, one that exists is tightened to `0700` (a zone's files are the primary's, private or not).
+    /// its parent, as is each parent made with it (`state_dir/zones` into `state_dir`), one that exists is tightened
+    /// to `0700` (a zone's files are the primary's, private or not).
+    ///
+    /// # Errors
+    ///
+    /// A directory that cannot be made, tightened or synced.
     fn made(&self) -> anyhow::Result<()> {
         let make = || -> io::Result<()> {
             if self.dir.is_dir() {
@@ -255,8 +267,11 @@ impl Disk {
             builder.recursive(true);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            let missing: Vec<_> = (self.dir.ancestors())
+                .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+                .collect();
             builder.create(&self.dir)?;
-            self.dir.parent().map_or(Ok(()), download::sync_dir)
+            (missing.iter().filter_map(|path| path.parent())).try_for_each(download::sync_dir)
         };
         make().with_context(|| format!("making `{}`", self.dir.display()))
     }
@@ -479,7 +494,9 @@ mod tests {
         let (new, old) = (dir.path().join("new"), dir.path().join("old"));
         fs::create_dir(&old).unwrap();
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
-        for files in [&new, &old] {
+        // The parents made with it are as private.
+        let deep = dir.path().join("deep/er");
+        for files in [&new, &old, &deep] {
             Disk::new(files.clone())
                 .timers(Kept {
                     refreshed: 1,
@@ -489,6 +506,32 @@ mod tests {
             let mode = fs::metadata(files).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700, "{}", files.display());
         }
+        let parent = fs::metadata(dir.path().join("deep")).unwrap();
+        assert_eq!(parent.permissions().mode() & 0o777, 0o700);
+    }
+
+    /// A journal that cannot be opened at all (a directory in its place, as EACCES would) does not throw away the
+    /// text and the timers at a load: a new transfer for every start would follow.
+    #[test]
+    fn a_journal_that_cannot_be_opened_is_loaded_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let zone = example(dir.path(), 1);
+        let files = tempfile::tempdir().unwrap();
+        let kept = Kept {
+            refreshed: 7,
+            expires: 8,
+        };
+        Disk::new(files.path().to_path_buf())
+            .full(&zone, kept)
+            .unwrap();
+        fs::remove_file(files.path().join(JOURNAL)).unwrap();
+        fs::create_dir(files.path().join(JOURNAL)).unwrap();
+        let apex: Name<'static> = "example.".parse().unwrap();
+        let (read, timers) = Disk::new(files.path().to_path_buf())
+            .load(&apex)
+            .unwrap()
+            .unwrap();
+        assert_eq!((read, timers), (zone, kept));
     }
 
     /// A journal that cannot be emptied does not stop the text and the timers from being kept.
