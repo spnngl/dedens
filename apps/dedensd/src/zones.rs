@@ -367,7 +367,10 @@ impl Held {
         metrics::gauge!(SERIAL, "zone" => apex.to_string()).set(f64::from(zone.soa().serial));
         // The reading that follows finds the files unchanged and keeps this history: it ends at the new version,
         // so that an IXFR from the one before is answered with the update's changes (RFC 1995 §4, D216).
-        kept.history = kept.history.clone().with(updated.changeset, zone.record_count());
+        kept.history = kept
+            .history
+            .clone()
+            .with(updated.changeset, zone.record_count());
         kept.zone = Arc::new(zone);
         Ok(true)
     }

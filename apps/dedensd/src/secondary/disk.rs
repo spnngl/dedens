@@ -269,7 +269,6 @@ impl Disk {
         self.text = Some(Serial::new(zone.soa().serial));
         Ok(())
     }
-
 }
 
 /// Makes `dir`, readable by its owner only, as the zone may be a private one: a new one is synced into its parent,
