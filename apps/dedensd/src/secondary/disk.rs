@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use dedens_proto::{Name, Record, RecordType, Serial};
-use dedens_zone::journal::{Journal, JournalLimits};
+use dedens_zone::journal::{Journal, JournalError, JournalLimits};
 use dedens_zone::{Changeset, Limits, Report, Zone};
 
 use crate::download;
@@ -115,6 +115,7 @@ impl Disk {
         let mut zone = crate::zones::stored(apex, &path)?;
         self.text = Some(Serial::new(zone.soa().serial));
         let journal = self.journal()?;
+        let empty = journal.is_empty();
         let applied = (journal.changes_since(Serial::new(zone.soa().serial))).map(|changes| {
             let mut newer = None::<Zone>;
             for changeset in changes {
@@ -127,12 +128,12 @@ impl Disk {
             Some(Ok(newer)) => zone = newer.unwrap_or(zone),
             Some(Err(report)) => {
                 tracing::warn!(zone = %apex, %report, "journal does not apply, emptied");
-                journal.clear()?;
+                self.clear_journal();
             }
-            None if journal.is_empty() => {}
+            None if empty => {}
             None => {
                 tracing::warn!(zone = %apex, "journal does not start at the zone file, emptied");
-                journal.clear()?;
+                self.clear_journal();
             }
         }
         Ok(Some((zone, kept)))
@@ -142,10 +143,11 @@ impl Disk {
     ///
     /// # Errors
     ///
-    /// A directory or a file that cannot be written.
+    /// A directory or a file that cannot be written, but the journal: it is derived data, left as it is when it
+    /// cannot be emptied (see [`Disk::clear_journal`]).
     pub(super) fn full(&mut self, zone: &Zone, kept: Kept) -> anyhow::Result<()> {
         self.write_text(zone)?;
-        self.journal()?.clear()?;
+        self.clear_journal();
         self.timers(kept)
     }
 
@@ -175,7 +177,7 @@ impl Disk {
             tracing::warn!(dir = %self.dir.display(), error = format!("{error:#}"), "journal not written, writing the zone file");
             self.journal = None;
             self.write_text(zone)?;
-            self.journal()?.clear()?;
+            self.clear_journal();
         }
         self.timers(kept)
     }
@@ -192,16 +194,38 @@ impl Disk {
             .with_context(|| format!("writing `{}`", path.display()))
     }
 
-    /// The journal, opened if it is not.
+    /// The journal, opened if it is not. A file that is not a journal, or is too large, is removed and made again
+    /// (warned): it is derived from the text and the primary's transfers, and `Journal::open` leaves it as it is.
     fn journal(&mut self) -> anyhow::Result<&mut Journal> {
         if self.journal.is_none() {
             self.made()?;
             let path = self.dir.join(JOURNAL);
-            let journal = Journal::open(&path, JournalLimits::default())
-                .with_context(|| format!("opening `{}`", path.display()))?;
+            let limits = JournalLimits::default();
+            let journal = match Journal::open(&path, limits) {
+                Err(error @ (JournalError::NotAJournal | JournalError::TooLarge { .. })) => {
+                    tracing::warn!(path = %path.display(), %error, "journal removed, made again");
+                    fs::remove_file(&path)
+                        .with_context(|| format!("removing `{}`", path.display()))?;
+                    Journal::open(&path, limits)
+                }
+                opened => opened,
+            }
+            .with_context(|| format!("opening `{}`", path.display()))?;
             self.journal = Some(journal);
         }
         self.journal.as_mut().context("the journal was just opened")
+    }
+
+    /// Empties the journal. One that cannot be is warned of and left: it is derived data, and [`Disk::load`] empties
+    /// a journal that does not start at the text, so the zone and its timers are kept all the same.
+    fn clear_journal(&mut self) {
+        let cleared = self
+            .journal()
+            .and_then(|journal| journal.clear().map_err(Into::into));
+        if let Err(error) = cleared {
+            tracing::warn!(dir = %self.dir.display(), error = format!("{error:#}"), "journal not emptied");
+            self.journal = None;
+        }
     }
 
     /// Writes `zone` as text, whole or not at all.
@@ -370,5 +394,59 @@ mod tests {
             journal().is_empty(),
             "a journal not starting at the text is emptied"
         );
+    }
+
+    /// A journal file that is not one, or is over 2^30 bytes, is derived data: removed and made again, the zone and
+    /// its timers kept, not an error that blocks them for good.
+    #[test]
+    fn a_journal_that_is_not_one_is_removed_and_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let zone = example(dir.path(), 1);
+        let kept = Kept {
+            refreshed: 7,
+            expires: 8,
+        };
+        let apex: Name<'static> = "example.".parse().unwrap();
+        let spoilt: [&dyn Fn(&Path); 2] = [
+            &|path| fs::write(path, "not a journal\n").unwrap(),
+            &|path| fs::File::create(path).unwrap().set_len((1 << 30) + 1).unwrap(),
+        ];
+        for spoil in spoilt {
+            let files = tempfile::tempdir().unwrap();
+            spoil(&files.path().join(JOURNAL));
+            Disk::new(files.path().to_path_buf())
+                .full(&zone, kept)
+                .unwrap();
+            let journal = Journal::open(files.path().join(JOURNAL), JournalLimits::default());
+            assert!(journal.unwrap().is_empty(), "made again, empty");
+            spoil(&files.path().join(JOURNAL));
+            let (read, timers) = Disk::new(files.path().to_path_buf())
+                .load(&apex)
+                .unwrap()
+                .unwrap();
+            assert!(read == zone);
+            assert_eq!(timers, kept);
+            let journal = Journal::open(files.path().join(JOURNAL), JournalLimits::default());
+            assert!(journal.unwrap().is_empty(), "made again at the load");
+        }
+    }
+
+    /// A journal that cannot be emptied does not stop the text and the timers from being kept.
+    #[test]
+    fn the_timers_are_written_when_the_journal_cannot_be_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let zone = example(dir.path(), 1);
+        let files = tempfile::tempdir().unwrap();
+        fs::create_dir(files.path().join(JOURNAL)).unwrap();
+        let kept = Kept {
+            refreshed: 7,
+            expires: 8,
+        };
+        Disk::new(files.path().to_path_buf())
+            .full(&zone, kept)
+            .unwrap();
+        let timers = fs::read_to_string(files.path().join(TIMERS)).unwrap();
+        assert_eq!(timers, "refreshed 7\nexpires 8\n");
+        assert!(files.path().join(ZONE).exists());
     }
 }

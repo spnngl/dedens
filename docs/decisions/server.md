@@ -3037,7 +3037,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     whenever the journal no longer reaches it, through a `.part` file, `fsync` and rename; `journal`, D207's, each
     IXFR's changesets appended once applied; `timers`, the last refresh and the expire's deadline, Unix seconds,
     written after each answer. Read when a zone is first configured: the text loaded (no `$INCLUDE`), the journal
-    replayed from its serial (one that does not apply is cleared, warned), served until its expire, refreshed at
+    replayed from its serial (one that does not apply is cleared, warned; a file that is not a journal or is over
+    D207's size is removed and made again, warned, and one that cannot be emptied is left, the text and the timers
+    kept all the same: the journal is derived data), served until its expire, refreshed at
     its refresh; past its expire, or a file that does not read, the zone is transferred again. The directory is
     `0700`, and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122), only when
     a secondary is configured; a changed `state_dir` takes a restart for them.
