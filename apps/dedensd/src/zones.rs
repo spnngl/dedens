@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context as _, anyhow, ensure};
 use dedens_proto::{Name, Rcode, Ttl, Update};
@@ -86,9 +86,10 @@ struct Kept {
     zone: Arc<Zone>,
     /// The changes that led to `zone` while the server ran.
     history: History,
-    /// The version the last reading that succeeded gave the pipeline: what an UPDATE is made on is the zone its
-    /// client was admitted by, which is this one while that pipeline serves (D216).
-    served: Arc<Zone>,
+    /// Every version of the zone [`Held::zone`] handed out, while a pipeline or an update waiting holds it: an
+    /// UPDATE is made on the last version, whichever of them its client was admitted by (D216). Those nothing holds
+    /// any more are dropped at the end of a reading.
+    served: Vec<Weak<Zone>>,
     /// The files read.
     files: Files,
     /// The files a later load that failed read: while they are unchanged, loading again would fail the same, and the
@@ -122,6 +123,23 @@ pub(crate) struct Held {
     updating: bool,
 }
 
+impl Kept {
+    /// The last version, handed out: it is of the lineage updates are routed by ([`Kept::served`]).
+    fn hand_out(&mut self) -> Arc<Zone> {
+        let last = Arc::downgrade(&self.zone);
+        if !self.served.iter().any(|version| Weak::ptr_eq(version, &last)) {
+            self.served.push(last);
+        }
+        Arc::clone(&self.zone)
+    }
+
+    /// Whether `zone` is a version of this zone handed out.
+    fn served(&self, zone: &Arc<Zone>) -> bool {
+        let zone = Arc::downgrade(zone);
+        self.served.iter().any(|version| Weak::ptr_eq(version, &zone))
+    }
+}
+
 impl Held {
     /// Starts a reading of the configuration: no zone is used yet.
     pub(crate) fn begin(&mut self) {
@@ -149,7 +167,7 @@ impl Held {
         self.zones.retain(|_, kept| kept.used);
         self.secondaries.retain(|_, version| version.used);
         for kept in self.zones.values_mut() {
-            kept.served = Arc::clone(&kept.zone);
+            kept.served.retain(|version| version.strong_count() > 0);
         }
         let served = (self
             .zones
@@ -222,13 +240,13 @@ impl Held {
             }
             if self.updating || unchanged(&kept.files) {
                 kept.used = true;
-                return Ok(Arc::clone(&kept.zone));
+                return Ok(kept.hand_out());
             }
             // Neither is this load tried again, nor counted or logged: it failed, and nothing changed since.
             if self.serving && kept.failed.as_deref().is_some_and(unchanged) {
                 tracing::debug!(zone = %apex, file = %path.display(), "zone files unchanged since a load failed");
                 kept.used = true;
-                return Ok(Arc::clone(&kept.zone));
+                return Ok(kept.hand_out());
             }
         }
         let file = path.display();
@@ -267,7 +285,7 @@ impl Held {
                 let kept = Kept {
                     zone: Arc::clone(&zone),
                     history,
-                    served: Arc::clone(&zone),
+                    served: vec![Arc::downgrade(&zone)],
                     files,
                     failed: None,
                     used: true,
@@ -291,7 +309,7 @@ impl Held {
                 );
                 kept.failed = Some(files);
                 kept.used = true;
-                Ok(Arc::clone(&kept.zone))
+                Ok(kept.hand_out())
             }
         }
     }
@@ -304,8 +322,8 @@ impl Held {
             .map_or_else(History::default, |kept| kept.history.clone())
     }
 
-    /// Makes `update` on the version held of the zone `served`, the one the pipeline that admitted it serves (RFC
-    /// 2136 §3), and saves the new one in the zone's directory before it is held (§3.5): served from the next
+    /// Makes `update` on the version held of the zone `served`, a version the pipeline that admitted it serves, of
+    /// which the last is held (RFC 2136 §3), and saves the new one in the zone's directory before it is held (§3.5): served from the next
     /// reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no longer served;
     /// REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not
     /// met or a change refused; SERVFAIL when the new version is not saved (§3.4.2.1).
@@ -318,7 +336,7 @@ impl Held {
         update: &Update<'_>,
         served: &Arc<Zone>,
     ) -> Result<bool, Rcode> {
-        let found = (self.zones.iter_mut()).find(|(_, kept)| Arc::ptr_eq(&kept.served, served));
+        let found = (self.zones.iter_mut()).find(|(_, kept)| kept.served(served));
         let Some(((apex, _), kept)) = found else {
             return Err(Rcode::NOTAUTH);
         };
@@ -697,6 +715,37 @@ pub(crate) mod tests {
         assert_eq!(held.update(&update, &second), Ok(true));
         held.end();
         assert_eq!(held.update(&update, &first), Err(Rcode::NOTAUTH), "dropped");
+    }
+
+    /// D216: an update is made on the zone's last version whichever version its client was admitted by: two updates
+    /// of a zone, a reading between them that kept the zone as it was, both of the pipeline that served the first
+    /// version. The versions nothing holds any more are forgotten.
+    #[test]
+    fn an_update_goes_to_the_zone_whatever_version_its_pipeline_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        held.begin();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        held.end();
+        assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
+        // The reading the update caused serves the version it made.
+        held.begin();
+        held.updating(true);
+        let second = held.zone(&apex(), &path, kept(&state)).unwrap();
+        held.end();
+        held.updating(false);
+        assert_eq!(second.soa().serial, 21);
+        // The second update waited for the thread reloading, admitted by the pipeline that serves the first version.
+        assert_eq!(held.update(&adding("B.ISI.EDU."), &first), Ok(true));
+        assert_eq!(held.update(&adding("C.ISI.EDU."), &second), Ok(true));
+        let versions = |held: &Held| held.zones.values().next().unwrap().served.len();
+        assert_eq!(versions(&held), 2);
+        drop((first, second));
+        held.begin();
+        let last = held.zone(&apex(), &path, kept(&state)).unwrap();
+        held.end();
+        assert_eq!((last.soa().serial, versions(&held)), (23, 1));
     }
 
     /// D216: the zone saved is the commit point: a journal that cannot be written, here a directory, is dropped, and

@@ -14,7 +14,8 @@ use crate::Authority;
 use crate::reply::Client;
 
 /// An UPDATE the pipeline admitted (D216): well formed, of a zone a stage serves, from a client its access list
-/// permits. The server makes it against the zone's last version, one update of a zone at a time (RFC 2136 §3.7),
+/// permits. The server makes it on the last version of the zone, whichever version the pipeline that admitted it
+/// serves, one update of a zone at a time (RFC 2136 §3.7),
 /// stores the result before the reply (§3.5), then hands it to [`Pipeline::updated`] with the RCODE.
 #[derive(Debug)]
 #[must_use]
@@ -27,8 +28,8 @@ pub struct Updating {
     /// Whether recursion is available to the client: RA.
     recursion: bool,
     update: Update<'static>,
-    /// The zone as the stage that admitted the request serves it: what the update is made on, while that version is
-    /// the one served, and none if the zone is not served any more.
+    /// The zone as the stage that admitted the request serves it: the server finds the zone to make the update on by
+    /// it, among the versions of one zone, and none if the zone is not served any more.
     zone: Arc<Zone>,
     /// The time the request's TSIG was verified at, if it has one: the reply verifies it again at that time.
     verified_at: Option<u64>,
@@ -58,8 +59,8 @@ impl Updating {
         &self.update
     }
 
-    /// The zone the stage that admitted the update serves: the server makes the update only while it is the
-    /// version it holds as served, so that a reload that dropped the zone, or replaced its files, takes none.
+    /// The zone the stage that admitted the update serves: the server makes the update on the zone it is a version
+    /// of, so that a reload that dropped the zone, or read it from another file, takes none.
     #[must_use]
     pub const fn zone(&self) -> &Arc<Zone> {
         &self.zone
