@@ -3197,7 +3197,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `src/knot/updates/ddns.c`), so a malformed update behind a prerequisite not met is FORMERR here, that
     prerequisite's code there. The `Equals` records of a name and type gather into one set (§3.2.4). A record of
     class ANY or NONE with no RDATA decodes (§2.4, §2.5: `Record::from_raw` and `Query::read` accepted none
-    before). Fuzz target `update_message`, seeded with the captured requests.
+    before) in a message of opcode UPDATE alone: in any other it is RDATA invalid for its type, as before, and a
+    record read alone (`Record::from_wire`) is read as an UPDATE's. An EDNS version past 0 is
+    BADVERS (RFC 6891 §6.1.3) whatever the opcode, before it is NOTIMP: an UPDATE with one is BADVERS with zones
+    as without. Fuzz target `update_message`, seeded with the captured requests.
   - Zone (`Zone::update(&Update, &Limits) -> Result<Option<Updated>, Rejection>`, `dedens-zone`): the
     prerequisites against the version held (§3.2; a name is in use when it owns a record, an empty non-terminal
     is not), then each change in order on a copy of the names it touches (§3.4.2): an SOA added at the apex only,
@@ -3216,7 +3219,17 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Pipeline (amends D41, D211): UPDATE is no longer NOTIMP once an authoritative stage opens the pipeline
     (without one it is, as before). The request is read whole (`Message::decode`, `Update::read`), its zone
     found among the zones by its exact apex, else NOTAUTH (§3.1.1); the client is asked of the zone's `update`
-    list, else REFUSED with EDE 18 (§3.3, D211). It leaves as `Step::Update(Box<Updating>)`: the request's bytes
+    list, else REFUSED with EDE 18 (§3.3, D211). A line of that list names a key (a keyless line is refused at the
+    configuration's load: an UPDATE is signed, RFC 3007 §3) and may limit what it permits, RFC 3007 §3.1's SHOULD,
+    as Knot's ACL does (`update_match`, `src/knot/updates/acl.c`): `types`, the types of the records changed (a
+    deletion of a name is ANY), each of the update's changes in the list, none listed none limited
+    (`update-type`); `owner` `key` (the key's name), `zone` (the apex) or `name` with `owner_names` (absolute, or
+    relative to the apex, as Knot appends the zone), each change's owner standing to it as `owner_match` says,
+    `sub-or-equal` by default, `equal`, `sub` or `pattern` (a `*` label for any one label, the other labels and
+    their count the name's: Knot's `match_pattern`) (`update-owner`, `update-owner-match`, `update-owner-name`).
+    The lines are tried in order, the first whose client and limits hold permits; one that holds for the client
+    only does not refuse the update to a line below it (Knot's `acl_allowed` goes on to the next ACL when
+    `update_match` fails). It leaves as `Step::Update(Box<Updating>)`: the request's bytes
     and what its reply needs, owned, and the zone (`Arc<Zone>`) the stage serves. `Pipeline::updated(&Updating, rcode, ede, out)` writes the reply once the
     update is made: the request read and its TSIG verified again (a request past its fudge then is BADTIME), the
     header and the zone section copied, the other sections empty (§3.8), signed as the request (D211). The replies
@@ -3231,9 +3244,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     update just answered dropped by its serial) so the next query is answered from it, then answers. The update
     is made on the zone the request's pipeline serves, found by `Arc::ptr_eq` against the version the last reading
     that succeeded gave a pipeline, not by its apex: a reading that failed, or a zone read from another file, or
-    two stages with one apex, make no ambiguity; a zone no longer served is NOTAUTH. At most `MAX_PENDING` 100 wait (BIND's `update-quota`,
-    `bin/include/defaultconfig.h`; Knot refuses past 8 only while frozen, `update_process_query`,
-    `src/knot/nameserver/update.c`): past it, REFUSED with EDE 14 (Not Ready). An update waits while the thread
+    two stages with one apex, make no ambiguity; a zone no longer served is NOTAUTH. At most `MAX_PENDING_PER_ZONE` 8
+    wait for a zone, and `MAX_PENDING` 100 together (Knot's queue of a zone is 8, but only while its updates are
+    frozen, `update_enqueue`, `src/knot/nameserver/update.c`; BIND's `update-quota` is 100,
+    `bin/include/defaultconfig.h`): past either, REFUSED with EDE 14 (Not Ready), so a zone whose client floods its updates does not take the
+    others' places. An update waits while the thread
     downloads lists; a reload that fails after the save answers NOERROR all the same: the version is saved, and
     served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`, `unchanged`,
     `rejected`, `failed`).
@@ -3257,14 +3272,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     UDP (knsupdate does not retry); Knot and NSD keep none (`src/libknot/tsig-op.c`, `tsig.c`); a client's
     prerequisites make its replayed update a no-op; the window is the fudge, 300 s, and needs a capture on the
     path, which a transport with TLS closes.
-  - Not yet: per-name and per-type limits on a line (RFC 3007 §3.1's SHOULD, Knot's `update-owner` and
-    `update-type`; `docs/TODECIDE.md`); UPDATE of a signed zone (online signing); forwarding (§6); GSS-TSIG and
+  - Not yet: UPDATE of a signed zone (online signing); forwarding (§6); GSS-TSIG and
     SIG(0); an UPDATE from `dedens` (TODECIDE, D212).
   - Tests: `dedens-proto`'s `tests/update.rs` the captured requests (D203) as `Update`s (snapshot), each FORMERR
     and NOTZONE of §3.1.1, §3.2.5 and §3.4.1.3; `dedens-zone`'s `tests/update.rs` every captured UPDATE of
     `example.` against Knot's RCODE and Knot's zone after it (its AXFR, signatures stripped from both), the SOA,
     TTL, apex and signing rules; `dedens-server`'s `tests/update.rs` Knot's reply bytes, a signed reply verified,
-    REFUSED with EDE 18, NOTAUTH, NOTIMP without zones; `dedensd`'s the bound on waiting updates, the order with
+    REFUSED with EDE 18, an update beyond its line's limits REFUSED, NOTAUTH, NOTIMP without zones, and the
+    limits' matching (`zone_access.rs`); `dedensd`'s the limits read from the configuration, the bounds on waiting updates, the order with
     the other wakes, a load restoring the saved version unless the file is ahead, and `tests/authoritative.rs` a
     signed UPDATE over TCP to the binary served and kept across a restart, the unsigned one REFUSED. `just
     update-interop` (outside the gate) runs Knot's `knsupdate` and `kdig` against `dedensd`.

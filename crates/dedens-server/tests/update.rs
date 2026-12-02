@@ -7,9 +7,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use dedens_proto::edns::{EdnsOption, InfoCode};
-use dedens_proto::{Message, Opcode, Rcode, Transport};
+use dedens_proto::{Message, Opcode, Rcode, RecordType, Transport};
 use dedens_server::{
-    Action, Authoritative, Grant, Network, Pipeline, Stage, Step, Updating, ZoneAccess,
+    Action, Authoritative, Grant, Network, Owner, OwnerMatch, Pipeline, Scope, Stage, Step,
+    Updating, ZoneAccess,
 };
 use dedens_testkit::authoritative::{Peer, Recording};
 use dedens_testkit::dns;
@@ -173,6 +174,42 @@ fn rfc2136_s3_3_a_client_not_permitted_is_refused() {
         matches!(&options[..], [EdnsOption::Ede(e)] if e.code == InfoCode::PROHIBITED),
         "{options:?}"
     );
+}
+
+/// D216: a line of the access list that limits the names or the types of the changes refuses an update that goes
+/// beyond them, as REFUSED (RFC 2136 §3.3) with EDE 18; one within them is handed on. The request is Knot's
+/// capture of an add of a name, `update-add-name`.
+#[test]
+fn d216_an_update_beyond_the_limits_of_its_line_is_refused() {
+    let (request, transport) = captured("update-add-name");
+    let message = Message::decode(&request).expect("a message").message;
+    let types: Vec<_> = message.authority.iter().map(|r| r.rdata.rtype()).collect();
+    let owners: Vec<_> = (message.authority.iter())
+        .map(|r| r.name.clone().into_owned())
+        .collect();
+    assert!(!owners.is_empty(), "a change");
+    let any: [Network; 1] = ["0.0.0.0/0".parse().expect("a network")];
+    let limited = |scope: Scope| {
+        let access =
+            ZoneAccess::default().with(Action::Update, [Grant::new(any, None).within(scope)]);
+        let stage = Authoritative::guarded([(example(), access)]).expect("one zone");
+        let pipeline = Pipeline::new(vec![Stage::Authoritative(stage)]);
+        step(&pipeline, &request, transport)
+    };
+    let within = Scope::new(
+        Some((Owner::Names(owners.into()), OwnerMatch::Equal)),
+        types,
+    );
+    assert!(matches!(limited(within).0, Step::Update(_)));
+    let elsewhere = Owner::Names([dns("elsewhere.example.")].into());
+    for scope in [
+        Scope::new(Some((elsewhere, OwnerMatch::SubOrEqual)), []),
+        Scope::new(None, [RecordType::NS]),
+    ] {
+        let (step, reply) = limited(scope);
+        assert!(matches!(step, Step::Reply(_)), "{step:?}");
+        assert_eq!(decode(&reply).rcode(), Rcode::REFUSED);
+    }
 }
 
 /// RFC 2136 §3.1.1: an update of a zone the server does not serve is NOTAUTH, one of a name below a zone it does
