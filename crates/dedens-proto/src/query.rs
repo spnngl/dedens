@@ -1,7 +1,7 @@
 //! A query read in place, for a server (D21): the header, the question and the EDNS settings it answers by,
 //! checked as [`Message::decode`](crate::Message::decode) checks them, without allocating.
 
-use crate::codes::{Rcode, RecordType};
+use crate::codes::{Opcode, Rcode, RecordType};
 use crate::edns::{EdnsView, read_options};
 use crate::error::DecodeError;
 use crate::header::Header;
@@ -64,7 +64,7 @@ impl<'a> Query<'a> {
                 Entry::Record(section, raw) => {
                     tsig |= raw.rtype == RecordType::TSIG;
                     let index = &mut records[section.position()];
-                    if !raw.names_only()
+                    if !raw.names_only(header.opcode == Opcode::UPDATE)
                         && let (_, Some(error)) = decode_rdata(raw.rtype, raw.rdata)?
                     {
                         violations.push(Violation::InvalidRdata {

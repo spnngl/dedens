@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use dedens_proto::{
-    Change, Class, Fault, Message, Name, Prerequisite, Rcode, Record, RecordType, Section, Ttl,
-    Update, UpdateError, WireRdata,
+    Change, Class, Fault, Message, Name, Opcode, Prerequisite, Query, Rcode, Record, RecordType,
+    Section, Ttl, Update, UpdateError, WireRdata,
 };
 use dedens_testkit::authoritative::{Peer, Recording};
 
@@ -249,5 +249,26 @@ fn rfc2136_s3_4_1_3_prescan() {
             fault(Section::Authority, Fault::Type),
             "{meta}"
         );
+    }
+}
+
+/// RFC 2136 §2.5: a record of class ANY with no RDATA is valid in an UPDATE alone: in a query, with the same bytes,
+/// it is RDATA invalid for its type, reported as any (D9), and `Query::read` reports it as well.
+#[test]
+fn rfc2136_s2_5_no_rdata_is_valid_in_an_update_alone() {
+    let mut message = Message::decode(&request("update-add-name"))
+        .expect("a message")
+        .message
+        .into_owned();
+    message.authority[0].rdata = empty(RecordType::A);
+    message.authority[0].class = Class::ANY;
+    message.authority[0].ttl = Ttl::ZERO;
+    for (opcode, valid) in [(Opcode::UPDATE, true), (Opcode::QUERY, false)] {
+        message.header.opcode = opcode;
+        let wire = message.to_vec().expect("a message");
+        let decoded = Message::decode(&wire).expect("a message");
+        assert_eq!(decoded.violations.is_empty(), valid, "{opcode:?}");
+        let query = Query::read(&wire).expect("a query");
+        assert_eq!(query.violations().is_empty(), valid, "{opcode:?}");
     }
 }

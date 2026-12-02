@@ -593,7 +593,8 @@ proptest! {
 // --- RFC 2136 ---
 
 /// An UPDATE names an `RRset` or a name with a record of class ANY or NONE without RDATA (§2.4, §2.5), whatever
-/// its type: valid, empty, written back as read. Of class IN, the same record is invalid.
+/// its type: valid, empty, written back as read. Of class IN, or in a message of another opcode, the same record
+/// is invalid for the types that have RDATA.
 #[test]
 fn rfc2136_s2_4_a_record_of_class_any_or_none_may_have_no_rdata() {
     for class in [Class::ANY, Class::NONE] {
@@ -610,15 +611,32 @@ fn rfc2136_s2_4_a_record_of_class_any_or_none_may_have_no_rdata() {
                 &[0; 6],
             ]
             .concat();
-            let decoded = decode_record(&wire).unwrap();
+            let update = [&[0, 0, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 0][..], &wire].concat();
+            let decoded = decode_answer(&update).unwrap();
             assert_eq!(decoded.invalid_rdata, None, "{class} {rtype}");
             assert!(decoded.record.rdata.wire().is_empty(), "{class} {rtype}");
             assert_eq!(encode_record(&decoded.record), wire, "{class} {rtype}");
-            // An UPDATE with the record in its prerequisite section, read in place as `Message::decode` reads it.
+            // The same in the prerequisite section, read in place as `Message::decode` reads it.
             let update = [&[0, 0, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 0][..], &wire].concat();
             assert_eq!(Query::read(&update).unwrap().violations(), []);
         }
     }
+    // In a query, class ANY makes no difference: NS has names in its RDATA, an error, A is reported.
+    let any = |rtype: RecordType| {
+        [
+            &[0][..],
+            &rtype.0.to_be_bytes(),
+            &[0, 255, 0, 0, 0, 0, 0, 0],
+        ]
+        .concat()
+    };
+    assert!(decode_record(&any(RecordType::NS)).is_err());
+    assert!(
+        decode_record(&any(RecordType::A))
+            .unwrap()
+            .invalid_rdata
+            .is_some()
+    );
     assert!(decode_record(&record_wire(RecordType::NS, &[])).is_err());
     assert!(
         (decode_record(&record_wire(RecordType::A, &[])).unwrap())
