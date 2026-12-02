@@ -3040,8 +3040,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     replayed from its serial (one that does not apply is cleared, warned; a file that is not a journal or is over
     D207's size is removed and made again, warned, and one that cannot be emptied is left, the text and the timers
     kept all the same: the journal is derived data), served until its expire, refreshed at
-    its refresh; past its expire, or a file that does not read, the zone is transferred again. The directory is
-    `0700`, and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122), only when
+    its refresh; past its expire, or a file that does not read, the zone is transferred again. A `.part` file a
+    killed write left is removed at that read, text or not. The directory is `0700` made or found (a new one synced
+    into its parent), and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122), only when
     a secondary is configured; a changed `state_dir` takes a restart for them.
   - Transfer limits (closes the TODECIDE of D210, amends D210): every secondary uses `transfer::Limits::default()`.
     The primaries are the operator's, trusted with one transfer's memory; `IN_FLIGHT` bounds how many at once.

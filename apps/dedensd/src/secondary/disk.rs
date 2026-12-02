@@ -102,10 +102,11 @@ impl Disk {
     /// A text that does not load, or timers that do not read: the zone is then transferred again.
     pub(super) fn load(&mut self, apex: &Name<'static>) -> anyhow::Result<Option<(Zone, Kept)>> {
         let path = self.dir.join(ZONE);
+        // Before the text is looked for: a first transfer killed mid-write leaves a `.part` of up to 1 GiB and no text.
+        download::sweep(&[path.clone(), self.dir.join(TIMERS)], &self.dir);
         if !path.try_exists()? {
             return Ok(None);
         }
-        download::sweep(&[path.clone(), self.dir.join(TIMERS)], &self.dir);
         let timers = self.dir.join(TIMERS);
         let text = fs::read_to_string(&timers)
             .with_context(|| format!("reading `{}`", timers.display()))?;
@@ -238,15 +239,29 @@ impl Disk {
         Ok(())
     }
 
-    /// Makes the directory, readable by its owner only, as the zone may be a private one.
+    /// Makes the directory, readable by its owner only, as the zone may be a private one: a new one is synced into
+    /// its parent, one that exists is tightened to `0700` (a zone's files are the primary's, private or not).
     fn made(&self) -> anyhow::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&self.dir)
-            .with_context(|| format!("making `{}`", self.dir.display()))
+        let make = || -> io::Result<()> {
+            if self.dir.is_dir() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = fs::metadata(&self.dir)?.permissions().mode() & 0o777;
+                    if mode != 0o700 {
+                        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+                    }
+                }
+                return Ok(());
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(&self.dir)?;
+            self.dir.parent().map_or(Ok(()), download::sync_dir)
+        };
+        make().with_context(|| format!("making `{}`", self.dir.display()))
     }
 }
 
@@ -409,7 +424,12 @@ mod tests {
         let apex: Name<'static> = "example.".parse().unwrap();
         let spoilt: [&dyn Fn(&Path); 2] = [
             &|path| fs::write(path, "not a journal\n").unwrap(),
-            &|path| fs::File::create(path).unwrap().set_len((1 << 30) + 1).unwrap(),
+            &|path| {
+                fs::File::create(path)
+                    .unwrap()
+                    .set_len((1 << 30) + 1)
+                    .unwrap()
+            },
         ];
         for spoil in spoilt {
             let files = tempfile::tempdir().unwrap();
@@ -428,6 +448,49 @@ mod tests {
             assert_eq!(timers, kept);
             let journal = Journal::open(files.path().join(JOURNAL), JournalLimits::default());
             assert!(journal.unwrap().is_empty(), "made again at the load");
+        }
+    }
+
+    /// A first transfer killed mid-write leaves a `.part` and no text: the load removes it, and nothing else.
+    #[test]
+    fn a_part_file_of_a_first_transfer_is_swept_before_the_text_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, other) = (
+            dir.path().join("zone.AbC123.part"),
+            dir.path().join("keep.part"),
+        );
+        fs::write(&part, "half").unwrap();
+        fs::write(&other, "other").unwrap();
+        let apex: Name<'static> = "example.".parse().unwrap();
+        assert!(
+            Disk::new(dir.path().to_path_buf())
+                .load(&apex)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!part.exists());
+        assert!(other.exists());
+    }
+
+    /// A zone's directory is `0700` made or found, whatever the mode it had.
+    #[cfg(unix)]
+    #[test]
+    fn a_zones_directory_is_private_made_or_found() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (made, found) = (dir.path().join("made"), dir.path().join("found"));
+        fs::create_dir(&found).unwrap();
+        fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
+        for files in [&made, &found] {
+            Disk::new(files.clone())
+                .timers(Kept {
+                    refreshed: 1,
+                    expires: 2,
+                })
+                .unwrap();
+            let mode = fs::metadata(files).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", files.display());
         }
     }
 
