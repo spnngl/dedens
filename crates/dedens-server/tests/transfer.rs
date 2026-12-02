@@ -56,9 +56,14 @@ const FILES: [File; 8] = [
 /// The zone of `file`, its `$INCLUDE` the mailboxes of RFC 1035 §5.3.
 fn load((dir, file, apex, ttl): File) -> Arc<Zone> {
     let text = std::fs::read(dedens_testkit::path(dir).join(file)).expect("the zone file");
+    parse(file, &text, (apex, ttl))
+}
+
+/// The zone of `text`, named `name`, its `$INCLUDE` the mailboxes of RFC 1035 §5.3.
+fn parse(name: &str, text: &[u8], (apex, ttl): (&str, Option<u32>)) -> Arc<Zone> {
     let source = Source {
-        name: file,
-        text: &text,
+        name,
+        text,
         default_ttl: ttl.map(Ttl::from_wire),
     };
     let mut include = |_: &str| {
@@ -66,7 +71,7 @@ fn load((dir, file, apex, ttl): File) -> Arc<Zone> {
             .map_err(|e| e.to_string())
     };
     let loaded = Zone::load(dns(apex), source, &mut include, &ZoneLimits::default());
-    Arc::new(loaded.expect(file).zone)
+    Arc::new(loaded.expect(name).zone)
 }
 
 /// The captured root zone at serial 2026111401, then 2026112201, loaded once (a debug build takes seconds).
@@ -256,6 +261,35 @@ fn s2_2_each_message_is_filled_to_16383_bytes_its_header_as_the_rfc_says() {
         assert_eq!(message.authority, []);
         assert!(message.edns.is_some());
     }
+}
+
+#[test]
+fn s2_2_1_a_record_longer_than_a_message_goes_alone_in_one() {
+    // RDATA is up to 65535 bytes: a TXT of 70 strings of 255 bytes (17920 bytes) is longer than 16383, and the
+    // records around it fill messages of their own.
+    let mut text = std::fs::read(dedens_testkit::path("zones/rfc1035_isi.zone")).expect("the file");
+    let strings = ["\"", &"a".repeat(255), "\" "].concat().repeat(70);
+    text.extend_from_slice(format!("\nbig.isi.edu. 3600 IN TXT {strings}\n").as_bytes());
+    let zone = parse("big_txt.zone", &text, ("isi.edu.", Some(3600)));
+    let apex = zone.apex().clone();
+    let pipeline = server(Arc::clone(&zone), History::default());
+    let (request, _) = request(&apex, Asked::Axfr(None), false, None);
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    let step = ask(&pipeline, &request, Transport::Tcp, &mut out);
+    let messages = messages(&pipeline, step);
+    let alone: Vec<_> = (messages.iter())
+        .filter(|message| message.len() > MESSAGE_LEN)
+        .collect();
+    assert_eq!(
+        alone.len(),
+        1,
+        "{:?}",
+        messages.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert_eq!(decode(alone[0]).answer.len(), 1);
+    assert!(alone[0].len() > 17_920);
+    let received = full(read(&apex, Asked::Axfr(None), None, &messages));
+    assert_eq!(records(&received), records(&zone));
 }
 
 #[test]

@@ -220,12 +220,12 @@ impl Transfer {
             None => None,
         };
         let tsig = self.signer.as_ref().map_or(0, |s| s.key().record_len());
-        for limit in [MESSAGE_LEN, MAX_MESSAGE_LEN] {
+        for (alone, limit) in [(false, MESSAGE_LEN), (true, MAX_MESSAGE_LEN)] {
             let limit = limit.min(out.len());
             let Some(room) = limit.checked_sub(tsig) else {
                 return Next::Cut;
             };
-            let Some((len, cursor)) = self.fill(&mut out[..room]) else {
+            let Some((len, cursor)) = self.fill(&mut out[..room], alone) else {
                 continue;
             };
             let len = match (&mut self.signer, now) {
@@ -243,21 +243,16 @@ impl Transfer {
     }
 
     /// Writes into `out` the message of the records from the cursor that fit it, and returns its length and the
-    /// cursor past them; `None` when not one fits.
-    fn fill(&self, out: &mut [u8]) -> Option<(usize, Cursor)> {
+    /// cursor past them; `None` when not one fits. `alone`: the first record only, which does not fit
+    /// a message of [`MESSAGE_LEN`]: the records after it go in the next.
+    fn fill(&self, out: &mut [u8], alone: bool) -> Option<(usize, Cursor)> {
         let mut message = self.message(Rcode::NOERROR, None);
-        // The records that may fit: those whose least length adds up to the room, which is the length but for
-        // names in RDATA compressed; the encoding keeps those that fit.
-        let mut cursors = Vec::new();
-        let mut least = HEADER_LEN + message.edns.as_ref().map_or(0, Edns::wire_len);
-        for (record, cursor) in self.records() {
-            least += RECORD_HEAD + record.rdata.wire().len();
-            if least > out.len() && !cursors.is_empty() {
-                break;
-            }
-            message.answer.push(record);
-            cursors.push(cursor);
-        }
+        let start = HEADER_LEN + message.edns.as_ref().map_or(0, Edns::wire_len);
+        let (records, cursors): (Vec<_>, Vec<_>) =
+            gather(self.records(), start, if alone { 0 } else { out.len() })
+                .into_iter()
+                .unzip();
+        message.answer = records;
         let encoded = message.encode_truncated(out).ok()?;
         let fitted = message.answer.len() - encoded.dropped;
         let cursor = *cursors.get(fitted.checked_sub(1)?)?;
@@ -362,6 +357,27 @@ impl Transfer {
     }
 }
 
+/// The first of `records` and those after it whose least lengths add up to `limit` at most, from `start`: the
+/// least length of a record is its owner as a pointer and its RDATA as written, which is its length but for names
+/// in RDATA compressed (RFC 1035 §4.1.4); the encoding keeps those that fit. A bound for speed: a transfer's
+/// records are millions. The first is gathered whatever its length, for the caller to see it does not fit.
+fn gather<'r>(
+    records: impl Iterator<Item = (Record<'r>, Cursor)>,
+    start: usize,
+    limit: usize,
+) -> Vec<(Record<'r>, Cursor)> {
+    let mut gathered = Vec::new();
+    let mut least = start;
+    for (record, cursor) in records {
+        least += RECORD_HEAD + record.rdata.wire().len();
+        if least > limit && !gathered.is_empty() {
+            break;
+        }
+        gathered.push((record, cursor));
+    }
+    gathered
+}
+
 /// `record`, borrowed.
 fn borrowed<'r>(record: &'r Record<'_>) -> Record<'r> {
     Record {
@@ -369,5 +385,49 @@ fn borrowed<'r>(record: &'r Record<'_>) -> Record<'r> {
         class: record.class,
         ttl: record.ttl,
         rdata: record.rdata.reborrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use dedens_proto::rdata::RData;
+    use dedens_proto::{Class, Name, Ttl};
+
+    use super::*;
+
+    /// `count` A records of the root, each at least 16 bytes in a message: 12 and its 4 of RDATA.
+    fn addresses(count: u32) -> Vec<(Record<'static>, Cursor)> {
+        (0..count)
+            .map(|n| {
+                let data = RData::A(Ipv4Addr::from(n));
+                let record = Record::new(Name::root(), Class::IN, Ttl::ZERO, &data);
+                (record, Cursor::Change(n as usize))
+            })
+            .collect()
+    }
+
+    fn gathered(count: u32, start: usize, limit: usize) -> usize {
+        gather(addresses(count).into_iter(), start, limit).len()
+    }
+
+    #[test]
+    fn the_records_gathered_for_a_message_add_up_to_its_room_and_no_more() {
+        // 6 records of 16 bytes are 96: they fit 96 bytes, a seventh does not.
+        assert_eq!(gathered(100, 0, 96), 6);
+        assert_eq!(gathered(100, 0, 95), 5);
+        // The start is the header's and the OPT's.
+        assert_eq!(gathered(100, 23, 96), 4);
+        assert_eq!(gathered(100, 0, 160), 10);
+        // Fewer records than the room.
+        assert_eq!(gathered(3, 0, 1000), 3);
+        assert_eq!(gathered(0, 0, 1000), 0);
+    }
+
+    #[test]
+    fn the_first_record_is_gathered_however_long_and_alone_when_the_limit_is_zero() {
+        assert_eq!(gathered(100, 0, 10), 1);
+        assert_eq!(gathered(100, 0, 0), 1);
     }
 }
