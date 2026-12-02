@@ -469,10 +469,12 @@ nothing validates.
   message.
 - `axfr_root` (D214): the AXFR of the captured root zone, 24 899 records in 86 messages of 16383 bytes at most,
   from the read of the query to the last message, unsigned then signed with an HMAC-SHA256 key, into one
-  65535-byte buffer: medians of 100 samples 1.17 ms and 1.59 ms, about 47 ns and 64 ns a record; 519 and 696
-  allocations (6 and 8 a message: the records gathered and their cursors, regrown each message, and the TSIG
-  record). The 0.4 ms of signing are 86 HMACs of 16 KB. `dedensd` paces a transfer by its client's reading
-  (D214), so this is the server's share of a transfer, not its length.
+  65535-byte buffer: medians of 100 samples 1.31 ms and 1.77 ms, about 53 ns and 71 ns a record; 605 and 782
+  allocations (7 and 9 a message: the records gathered and their cursors, regrown each message, and the TSIG
+  record). The 0.5 ms of signing are 86 HMACs of 16 KB. Peak memory, `AllocProfiler`'s `max alloc`: 81.64 KB
+  unsigned and 88.76 KB signed, above the zone (shared) and the caller's buffer: one message's records and their
+  cursors; it does not grow with the zone, the transfer holding a cursor into it. `dedensd` paces a transfer by its client's reading (D214), so this is the server's share of a transfer,
+  not its length.
 
 ## Blocklist (D56, D58, D118, D120)
 

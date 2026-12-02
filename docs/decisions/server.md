@@ -3054,7 +3054,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     when the request is. A client is an IPv4 address or an IPv6 /64, an IPv4-mapped address (`::ffff:a.b.c.d`)
     counting as the IPv4 one: a host owns its /64 (RFC 4291 §2.5.4), and would else take a quota for each address
     it has; `TRANSFER_TIME` 120 minutes (BIND's `max-transfer-time-out`), past which the connection
-    closes. Knot and NSD bound transfers by their TCP clients only (`tcp-max-clients`, `tcp-count`).
+    closes. Knot and NSD bound transfers by their TCP clients only (`tcp-max-clients`, `tcp-count`). There is no
+    bound per connection: a connection runs one transfer at a time (above), so its bound is one, and `TRANSFERS` and
+    `TRANSFERS_PER_CLIENT` bound the connections. A transfer's peak memory, over the zone (shared) and the buffer,
+    is one message's records: 82 KB unsigned and 89 KB signed for the root zone (`axfr_root`, docs/benchmarks.md).
     `dedensd_authoritative_transfers_total{type=axfr|ixfr, outcome=done|limited|refused|cut}`: `limited` is
     SERVFAIL past a bound, `refused` the list's EDE 18 and the transports' EDE 21, `cut` a transfer that stopped
     (key or grant gone, `TRANSFER_TIME`, the client gone).
