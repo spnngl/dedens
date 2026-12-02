@@ -118,7 +118,7 @@ impl Disk {
         let journal = match self.journal() {
             Ok(journal) => journal,
             Err(error) => {
-                // Derived data: the text and the timers are kept, the journal made again at the next IXFR.
+                // Derived data: the text and the timers are kept; each IXFR then writes the text whole.
                 tracing::warn!(zone = %apex, error = format!("{error:#}"), "journal not opened, loading without it");
                 return Ok(Some((zone, kept)));
             }
@@ -172,16 +172,21 @@ impl Disk {
         kept: Kept,
     ) -> anyhow::Result<()> {
         let text = self.text;
-        let journal = self.journal()?;
-        let mut appended = changesets.iter().try_for_each(|changeset| {
-            journal.append(changeset)?;
-            anyhow::Ok(())
+        // Whether the text must be written again: the journal no longer starts at it.
+        let rewrite = self.journal().and_then(|journal| {
+            for changeset in changesets {
+                journal.append(changeset)?;
+            }
+            Ok(text.is_none_or(|text| journal.changes_since(text).is_none()))
         });
-        if appended.is_ok() && text.is_none_or(|text| journal.changes_since(text).is_none()) {
-            appended = self.write_text(zone);
-        }
+        let appended = match rewrite {
+            Ok(true) => self.write_text(zone),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
         if let Err(error) = appended {
-            // The journal is in an unknown state: the text, then an empty journal, keep the version.
+            // The journal cannot be opened or is in an unknown state: the text, then an empty journal, keep the
+            // version.
             tracing::warn!(dir = %self.dir.display(), error = format!("{error:#}"), "journal not written, writing the zone file");
             self.journal = None;
             self.write_text(zone)?;
@@ -537,6 +542,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((read, timers), (zone, kept));
+    }
+
+    /// A journal that cannot be opened at an IXFR does not stop the text and the timers from being kept: the text is
+    /// written whole, with the new serial.
+    #[test]
+    fn the_text_and_the_timers_are_written_when_the_journal_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (example(dir.path(), 1), example(dir.path(), 2));
+        let files = tempfile::tempdir().unwrap();
+        let apex: Name<'static> = "example.".parse().unwrap();
+        let kept = Kept {
+            refreshed: 7,
+            expires: 8,
+        };
+        let mut disk = Disk::new(files.path().to_path_buf());
+        disk.full(&first, kept).unwrap();
+        fs::remove_file(files.path().join(JOURNAL)).unwrap();
+        fs::create_dir(files.path().join(JOURNAL)).unwrap();
+        let kept = Kept {
+            refreshed: 9,
+            expires: 10,
+        };
+        let changeset = Zone::diff(&first, &second).unwrap();
+        // A new `Disk`, as after a restart: its journal is not opened yet.
+        let mut disk = Disk::new(files.path().to_path_buf());
+        disk.incremental(&[changeset], &second, kept).unwrap();
+        let text = crate::zones::stored(&apex, &files.path().join(ZONE)).unwrap();
+        assert_eq!(text.soa().serial, 2, "the text has the new serial");
+        let timers = fs::read_to_string(files.path().join(TIMERS)).unwrap();
+        assert_eq!(timers, kept.text());
     }
 
     /// A journal that cannot be emptied does not stop the text and the timers from being kept.
