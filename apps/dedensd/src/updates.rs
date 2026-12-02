@@ -9,10 +9,10 @@
 //! file's serial is ahead of it ([`restore`]): an operator's edit with a higher serial replaces the updates, as
 //! BIND's and Knot's `zonefile-load: difference` do not.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 use anyhow::{Context as _, anyhow};
 use dedens_proto::edns::InfoCode;
@@ -23,15 +23,26 @@ use dedens_zone::{Limits, Source, Updated, Zone};
 use crate::rollover::Wake;
 
 /// The most updates waiting for the thread reloading, all zones together: 100, BIND's `update-quota`
-/// (`bin/include/defaultconfig.h`), past which it drops them. Knot refuses those past 8 to a zone only while its
-/// updates are frozen (`update_process_query`, `src/knot/nameserver/update.c`), and queues the others without
-/// bound. One past it is REFUSED with EDE 14, Not Ready (RFC 8914 §4.15), Knot's reply.
+/// (`bin/include/defaultconfig.h`), past which it drops them. One past it is REFUSED with EDE 14, Not Ready (RFC
+/// 8914 §4.15), Knot's reply.
 pub(crate) const MAX_PENDING: usize = 100;
+
+/// The most updates of one zone waiting: 8, the figure Knot refuses past while a zone's updates are frozen
+/// (`update_process_query`, `src/knot/nameserver/update.c`), so that the clients of one zone cannot fill
+/// [`MAX_PENDING`] and starve the others.
+pub(crate) const MAX_PENDING_PER_ZONE: usize = 8;
+
+/// The updates waiting, all and by zone.
+#[derive(Debug, Default)]
+struct Pending {
+    total: usize,
+    zones: HashMap<Name<'static>, usize>,
+}
 
 /// Where the serving threads hand updates: the thread reloading, once started, and the count waiting for it.
 #[derive(Debug, Default)]
 pub(crate) struct Updates {
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Mutex<Pending>>,
     reload: OnceLock<mpsc::Sender<Wake>>,
 }
 
@@ -41,26 +52,33 @@ impl Updates {
         let _ = self.reload.set(reload);
     }
 
-    /// Hands `update`, of the zone `zone` as the pipeline that admitted it serves it, to the thread reloading: what it made of it comes on the channel returned, the RCODE of the
-    /// reply; nothing when the thread panicked. Else the RCODE and EDE of the reply: SERVFAIL with no thread
-    /// reloading (§3.4.2.1), REFUSED with EDE 14 past [`MAX_PENDING`].
+    /// Hands `update`, of the zone `zone` as the pipeline that admitted it serves it, to the thread reloading: what
+    /// it made of it comes on the channel returned, the RCODE of the reply; nothing when the thread panicked. Else
+    /// the RCODE and EDE of the reply: SERVFAIL with no thread reloading (§3.4.2.1), REFUSED with EDE 14 past
+    /// [`MAX_PENDING`] or, for the zone, [`MAX_PENDING_PER_ZONE`].
     pub(crate) fn ask(
         &self,
         zone: Arc<Zone>,
         update: Update<'static>,
     ) -> Result<flume::Receiver<Rcode>, (Rcode, Option<InfoCode>)> {
         let reload = self.reload.get().ok_or((Rcode::SERVFAIL, None))?;
-        self.pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                (pending < MAX_PENDING).then_some(pending + 1)
-            })
-            .map_err(|_| (Rcode::REFUSED, Some(InfoCode::NOT_READY)))?;
+        let apex = update.zone().clone();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let waiting = pending.zones.get(&apex).copied().unwrap_or(0);
+            if pending.total >= MAX_PENDING || waiting >= MAX_PENDING_PER_ZONE {
+                return Err((Rcode::REFUSED, Some(InfoCode::NOT_READY)));
+            }
+            pending.total += 1;
+            pending.zones.insert(apex.clone(), waiting + 1);
+        }
         let (made, answer) = flume::bounded(1);
         let asked = Asked {
             update,
             zone,
             made,
             pending: Arc::clone(&self.pending),
+            apex,
         };
         reload
             .send(Wake::Update(Box::new(asked)))
@@ -76,7 +94,8 @@ pub(crate) struct Asked {
     /// The zone the pipeline that admitted it serves ([`Held::update`](crate::zones::Held::update)).
     pub(crate) zone: Arc<Zone>,
     made: flume::Sender<Rcode>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Mutex<Pending>>,
+    apex: Name<'static>,
 }
 
 impl Asked {
@@ -88,7 +107,14 @@ impl Asked {
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.pending.fetch_sub(1, Ordering::AcqRel);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.total = pending.total.saturating_sub(1);
+        if let Some(waiting) = pending.zones.get_mut(&self.apex) {
+            *waiting = waiting.saturating_sub(1);
+            if *waiting == 0 {
+                pending.zones.remove(&self.apex);
+            }
+        }
     }
 }
 
@@ -372,40 +398,45 @@ pub(crate) mod tests {
         assert!(saved(&apex, dir.path()).is_err(), "a directory");
     }
 
-    /// An UPDATE of `example.` with no change.
-    fn update() -> Update<'static> {
-        let mut message = Message::query(1, Question::new(dns("example."), RecordType::SOA));
+    /// An UPDATE of the zone `apex` with no change.
+    fn update(apex: &str) -> Update<'static> {
+        let mut message = Message::query(1, Question::new(dns(apex), RecordType::SOA));
         message.header.opcode = Opcode::UPDATE;
         Update::read(message).unwrap()
     }
 
+    /// Eight updates of a zone wait, a ninth is refused though the others have room; a hundred of all the zones
+    /// wait, whatever the zone of the next; one answered makes room for its zone alone; one the thread drops
+    /// unanswered is not answered.
     #[test]
-    fn the_updates_waiting_are_bounded() {
+    fn the_updates_waiting_are_bounded_by_zone_and_together() {
         let updates = Updates::default();
         let zone = Arc::new(isi());
         assert_eq!(
-            updates.ask(Arc::clone(&zone), update()).err(),
+            updates.ask(Arc::clone(&zone), update("example.")).err(),
             Some((Rcode::SERVFAIL, None)),
             "no thread reloading"
         );
         let (reload, wakes) = mpsc::channel();
         updates.connect(reload);
-        let answers: Vec<_> = (0..MAX_PENDING)
-            .map(|_| updates.ask(Arc::clone(&zone), update()).unwrap())
-            .collect();
         let refused = Some((Rcode::REFUSED, Some(InfoCode::NOT_READY)));
-        assert_eq!(updates.ask(Arc::clone(&zone), update()).err(), refused);
-        // One answered and dropped makes room for one.
+        let ask = |apex: &str| updates.ask(Arc::clone(&zone), update(apex));
+        let first: Vec<_> = (0..8).map(|_| ask("a.example.").unwrap()).collect();
+        assert_eq!(ask("a.example.").err(), refused, "a ninth of a zone");
+        assert_eq!(ask("A.EXAMPLE.").err(), refused, "whatever the case");
+        let _others: Vec<_> = (0..92)
+            .map(|at| ask(&format!("z{}.example.", at / 8)).unwrap())
+            .collect();
+        assert_eq!(ask("other.example.").err(), refused, "a hundred and first");
         let Ok(Wake::Update(asked)) = wakes.try_recv() else {
             unreachable!("an update");
         };
         asked.answer(Rcode::NOERROR);
         drop(asked);
-        assert_eq!(answers[0].try_recv(), Ok(Rcode::NOERROR));
-        assert!(updates.ask(Arc::clone(&zone), update()).is_ok());
-        assert_eq!(updates.ask(Arc::clone(&zone), update()).err(), refused);
-        // One the thread drops unanswered: the serving thread hears nothing.
+        assert_eq!(first[0].try_recv(), Ok(Rcode::NOERROR));
+        assert!(ask("a.example.").is_ok());
+        assert_eq!(ask("a.example.").err(), refused);
         drop(wakes);
-        assert!(answers[1].try_recv().is_err());
+        assert!(first[1].try_recv().is_err());
     }
 }

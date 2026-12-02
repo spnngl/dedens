@@ -11,7 +11,6 @@ use dedens_zone::Zone;
 use super::finish::reply;
 use super::{Pipeline, Signed, Stage, Step};
 use crate::reply::Client;
-use crate::zone_access::Action;
 
 /// An UPDATE the pipeline admitted (D216): well formed, of a zone a stage serves, from a client its access list
 /// permits. The server makes it against the zone's last version, one update of a zone at a time (RFC 2136 §3.7),
@@ -77,7 +76,7 @@ impl Pipeline {
         let Some((zone, access)) = held else {
             return reply(client, Message::default(), Rcode::NOTAUTH, out);
         };
-        if !access.permits(Action::Update, from, client.key()) {
+        if !access.permits_update(from, client.key(), &update) {
             return client
                 .reply(
                     Message::default(),

@@ -6,9 +6,11 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use dedens_proto::{Name, Question, RecordType};
-use dedens_server::{Action, Authoritative, Grant, Network, Stage, ZoneAccess};
+use dedens_server::{
+    Action, Authoritative, Grant, Network, Owner, OwnerMatch, Scope, Stage, ZoneAccess,
+};
 use dedens_tsig::Key;
 use dedens_zone::End;
 use serde::Deserialize;
@@ -51,9 +53,9 @@ struct ZoneFile {
     /// Who may notify the server of a change to the zone.
     #[serde(default)]
     notify: Vec<GrantFile>,
-    /// Who may update the zone.
+    /// Who may update the zone, and what.
     #[serde(default)]
-    update: Vec<GrantFile>,
+    update: Vec<UpdateFile>,
 }
 
 /// A line of an access list, as written: the clients in one of `networks` whose requests are signed with `key`,
@@ -104,6 +106,49 @@ impl TryFrom<String> for Address {
         }
         Ok(Self(address))
     }
+}
+
+/// A line of the `update` list, as written (D216): a [`GrantFile`] whose `key` is required, an UPDATE being signed
+/// (RFC 3007 §3.1), and the limits of Knot's `update-type`, `update-owner`, `update-owner-match` and
+/// `update-owner-name` (`src/knot/updates/acl.c`): without them the line permits every change of the zone.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateFile {
+    networks: Vec<Network>,
+    key: Option<Domain>,
+    /// The types of the records the update may change, each as written (`TXT`); a deletion of a name, whose type
+    /// is ANY, needs `ANY` listed.
+    #[serde(default)]
+    types: Vec<String>,
+    /// Whose names the records changed are at.
+    owner: Option<OwnerFile>,
+    /// How a record's owner stands to the names of `owner`; `sub-or-equal` unless written.
+    owner_match: Option<MatchFile>,
+    /// The names of `owner: name`: absolute (a trailing dot), or relative to the zone.
+    #[serde(default)]
+    owner_names: Vec<String>,
+}
+
+/// What `owner` names, as written.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum OwnerFile {
+    /// The name of the TSIG key.
+    Key,
+    /// The zone's apex.
+    Zone,
+    /// The names of `owner_names`.
+    Name,
+}
+
+/// How the owner stands to the names, as written.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum MatchFile {
+    SubOrEqual,
+    Equal,
+    Sub,
+    Pattern,
 }
 
 /// A domain name in presentation format: a zone's apex, a key's name.
@@ -231,32 +276,101 @@ fn access(zone: &ZoneFile, keys: &Keys) -> anyhow::Result<ZoneAccess> {
     let lists = [
         (Action::Transfer, "transfer", &zone.transfer),
         (Action::Notify, "notify", &zone.notify),
-        (Action::Update, "update", &zone.update),
     ];
-    lists
-        .into_iter()
-        .try_fold(ZoneAccess::default(), |access, (action, setting, list)| {
-            let networks: usize = list.iter().map(|grant| grant.networks.len()).sum();
-            ensure!(
-                networks <= MAX_LIST_NETWORKS,
-                "`{setting}` lists {networks} networks, over {MAX_LIST_NETWORKS}"
-            );
-            let grants = list
-                .iter()
-                .map(|grant| {
-                    ensure!(
-                        !grant.networks.is_empty(),
-                        "`{setting}`: a line has no network"
-                    );
-                    let key = match &grant.key {
-                        None => None,
-                        Some(name) => Some(key(keys, name, setting)?),
-                    };
-                    Ok(Grant::new(grant.networks.iter().copied(), key))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok(access.with(action, grants))
+    let access =
+        lists
+            .into_iter()
+            .try_fold(ZoneAccess::default(), |access, (action, setting, list)| {
+                let lines = list
+                    .iter()
+                    .map(|grant| (&grant.networks, grant.key.as_ref()));
+                let grants = grants(setting, lines, keys)?;
+                Ok::<_, anyhow::Error>(access.with(action, grants))
+            })?;
+    let lines = zone
+        .update
+        .iter()
+        .map(|line| (&line.networks, line.key.as_ref()));
+    let grants = grants("update", lines, keys)?;
+    let limited = zone.update.iter().zip(grants).map(|(line, grant)| {
+        let scope = scope(&zone.name.0, line).context("`update`")?;
+        ensure!(
+            line.key.is_some(),
+            "`update`: a line has no `key`: an UPDATE is signed (D216)"
+        );
+        Ok(grant.within(scope))
+    });
+    Ok(access.with(Action::Update, limited.collect::<anyhow::Result<Vec<_>>>()?))
+}
+
+/// The lines of the list `setting`, each its networks and the name of its key, as grants: the key from `keys`.
+fn grants<'l>(
+    setting: &str,
+    lines: impl Iterator<Item = (&'l Vec<Network>, Option<&'l Domain>)> + Clone,
+    keys: &Keys,
+) -> anyhow::Result<Vec<Grant>> {
+    let networks: usize = lines.clone().map(|(networks, _)| networks.len()).sum();
+    ensure!(
+        networks <= MAX_LIST_NETWORKS,
+        "`{setting}` lists {networks} networks, over {MAX_LIST_NETWORKS}"
+    );
+    lines
+        .map(|(networks, key)| {
+            ensure!(!networks.is_empty(), "`{setting}`: a line has no network");
+            let key = match key {
+                None => None,
+                Some(name) => Some(self::key(keys, name, setting)?),
+            };
+            Ok(Grant::new(networks.iter().copied(), key))
         })
+        .collect()
+}
+
+/// What the line `line` of the `update` list of the zone `apex` lets its clients change.
+fn scope(apex: &Name<'static>, line: &UpdateFile) -> anyhow::Result<Scope> {
+    let types = line.types.iter().map(|text| {
+        (text.parse::<RecordType>()).map_err(|_| anyhow!("`types`: `{text}` is not a record type"))
+    });
+    let owner = match (line.owner, line.owner_names.is_empty()) {
+        (None, true) => {
+            ensure!(line.owner_match.is_none(), "`owner_match` needs an `owner`");
+            None
+        }
+        (None, false) => bail!("`owner_names` needs `owner: name`"),
+        (Some(OwnerFile::Key), true) => Some(Owner::Key),
+        (Some(OwnerFile::Zone), true) => Some(Owner::Zone),
+        (Some(OwnerFile::Name), false) => Some(Owner::Names(
+            (line.owner_names.iter())
+                .map(|text| owner_name(apex, text))
+                .collect::<anyhow::Result<_>>()?,
+        )),
+        (Some(OwnerFile::Name), true) => bail!("`owner: name` needs `owner_names`"),
+        (Some(_), false) => bail!("`owner_names` is for `owner: name`"),
+    };
+    let how = match line.owner_match.unwrap_or(MatchFile::SubOrEqual) {
+        MatchFile::SubOrEqual => OwnerMatch::SubOrEqual,
+        MatchFile::Equal => OwnerMatch::Equal,
+        MatchFile::Sub => OwnerMatch::Sub,
+        MatchFile::Pattern => OwnerMatch::Pattern,
+    };
+    Ok(Scope::new(
+        owner.map(|owner| (owner, how)),
+        types.collect::<anyhow::Result<Vec<_>>>()?,
+    ))
+}
+
+/// The name `text` of `owner_names`: absolute with a trailing dot, else below the zone's apex as Knot reads it.
+fn owner_name(apex: &Name<'static>, text: &str) -> anyhow::Result<Name<'static>> {
+    let absolute = if text.ends_with('.') {
+        text.to_owned()
+    } else if apex.is_root() {
+        format!("{text}.")
+    } else {
+        format!("{text}.{apex}")
+    };
+    absolute
+        .parse()
+        .map_err(|error| anyhow!("`owner_names`: `{text}` is not a name: {error}"))
 }
 
 /// Warns of each zone served below another that has no NS at its apex: the parent denies the child's apex, and
@@ -285,7 +399,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use dedens_proto::Message;
+    use dedens_proto::{Message, Opcode, Record, Update};
     use dedens_server::{Authority, Pipeline, VerifiedKey};
     use dedens_tsig::Keyring;
 
@@ -600,6 +714,59 @@ mod tests {
         assert_eq!(updated_dir(""), None);
     }
 
+    /// D216: a line of the `update` list limits the names and the types its key may change, as Knot's
+    /// `update-owner` and `update-type` do; the names written without a final dot are below the zone.
+    #[test]
+    fn an_update_line_limits_the_names_and_the_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = example(dir.path());
+        let keys = "keys:\n  - {name: k, algorithm: hmac-sha256, secret_file: SECRET}\n";
+        let lists = "        update:\n          - {networks: ['192.0.2.0/24'], key: k, types: [TXT, a], owner: name, owner_match: pattern, owner_names: ['*.dyn', 'fixed.example.']}\n";
+        let pipeline = read(
+            &guarded(dir.path(), &path, keys, lists),
+            &mut Store::default(),
+        )
+        .unwrap();
+        let [Stage::Authoritative(stage)] = pipeline.stages() else {
+            panic!("{:?}", pipeline.stages());
+        };
+        let (_, access) = stage.access(&"www.example.".parse().unwrap()).unwrap();
+        let from = "192.0.2.7".parse().unwrap();
+        let key = verified(&pipeline, "k");
+        // The change of type `rtype` of the RRset at `owner` deleted (RFC 2136 §2.5.2: class ANY, no data).
+        let permitted = |owner: &str, rtype: u8| {
+            let wire = [0, 0, rtype, 0, 255, 0, 0, 0, 0, 0, 0];
+            let (read, _) = Record::from_wire(&wire).unwrap();
+            let record = Record {
+                name: owner.parse().unwrap(),
+                ..read.record.into_owned()
+            };
+            let mut message = Message::query(
+                1,
+                Question::new("example.".parse().unwrap(), RecordType::SOA),
+            );
+            message.header.opcode = Opcode::UPDATE;
+            message.authority = vec![record];
+            let update = Update::read(message).unwrap();
+            access.permits_update(from, Some(key), &update)
+        };
+        assert!(permitted("a.dyn.example.", 16), "TXT");
+        assert!(
+            permitted("B.DYN.example.", 1),
+            "A: the case of a name is free"
+        );
+        assert!(!permitted("a.dyn.example.", 28), "AAAA is not listed");
+        assert!(
+            !permitted("a.b.dyn.example.", 1),
+            "a pattern has as many labels as the name"
+        );
+        assert!(
+            permitted("fixed.example.", 1),
+            "`fixed.example.` is absolute"
+        );
+        assert!(!permitted("fixed.example.example.", 1));
+    }
+
     /// D211: the access lists and the keys refuse what they cannot honour.
     #[test]
     fn access_list_and_key_mistakes_are_errors() {
@@ -620,6 +787,36 @@ mod tests {
                 key,
                 "        update:\n          - {networks: []}\n",
                 "`update`: a line has no network",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24']}\n",
+                "`update`: a line has no `key`",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, types: [TXTT]}\n",
+                "`TXTT` is not a record type",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner_match: equal}\n",
+                "`owner_match` needs an `owner`",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner: zone, owner_names: [a]}\n",
+                "`owner_names` is for `owner: name`",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner_names: [a]}\n",
+                "`owner_names` needs `owner: name`",
+            ),
+            (
+                key,
+                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner: name}\n",
+                "`owner: name` needs `owner_names`",
             ),
             (
                 key,

@@ -51,4 +51,4 @@ pub use recurse::{NotLocal, Recurse, Resolving, Turn};
 pub use rrl::{Admission, MAX_BURST, Rate, RateLimit, RateLimitConfig, RateLimitError};
 pub use transfer::{History, MESSAGE_LEN, Next, Transfer};
 pub use validate::{Allowance, Clock, DEFAULT_SHARE, Validating};
-pub use zone_access::{Action, Grant, ZoneAccess};
+pub use zone_access::{Action, Grant, Owner, OwnerMatch, Scope, ZoneAccess};
