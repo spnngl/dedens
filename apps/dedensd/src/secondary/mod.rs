@@ -820,7 +820,7 @@ mod tests {
             primaries: Vec::new(),
         };
         secondaries.configure(Path::new("/a"), vec![zone]);
-        assert!(secondaries.told.is_empty());
+        assert_eq!(secondaries.told, Vec::new());
     }
 
     /// RFC 1034 §4.3.5: a primary that answered sets the refresh, one that did not the retry, each 90 to 100% of
