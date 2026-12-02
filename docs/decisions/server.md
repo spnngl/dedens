@@ -3021,12 +3021,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     never more records than the zone (BIND's `max-ixfr-ratio` 100%: past it the zone is the shorter answer). A
     reload whose difference is not a changeset (serial not ahead, D207) starts the history again, with a warning
     when the records changed and the serial did not (secondaries would keep the old zone); one whose zone is equal
-    to the version it replaces (a file touched, a comment) keeps it. A zone replaced without a changeset (an UPDATE,
-    a secondary zone) falls back to AXFR until it records one. A secondary zone records none: D215 swaps in each
+    to the version it replaces (a file touched, a comment) keeps it. A zone replaced without a changeset (a
+    secondary zone) falls back to AXFR until it records one; an UPDATE records its own (D216). A secondary zone
+    records none: D215 swaps in each
     version by a rebuild, and nothing feeds `History` from the changesets of its IXFR, so a client's IXFR of a
     secondary zone gets it whole (an AXFR works as for any served zone; docs/TODECIDE.md, "The IXFR history of
     secondary zones"). A restart loses the
-    history (docs/TODECIDE.md, "The history of a zone across restarts"), and an IXFR then gets the zone whole. `Zone::transfer_records` walks a zone from any
+    history, but for a primary whose zone was updated: its load seeds it from its journal (D216). Another zone's
+    IXFR then gets the zone whole (docs/TODECIDE.md, "The history of a zone across restarts"). `Zone::transfer_records` walks a zone from any
     `At` for the stream to resume, the apex SOA aside and its signatures within; occluded names and glue are
     transferred (RFC 5936 §3.5: MUST).
   - Messages (RFC 5936 §2.2.1): each made by `Transfer::next` when the connection has room for it, from the
@@ -3263,7 +3265,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     others' places. An update waits while the thread
     downloads lists, 30 s at most (`UPDATE_WAIT`): past it the client has SERVFAIL, the update made or not, which
     its prerequisites, or the SOA serial, tell. Each update costs the thread a copy of the zone, then its text
-    written, synced and renamed: some 50 ms and 50 ms for a zone of 100 000 records (`docs/benchmarks.md`, `update_dedens`),
+    written, synced and renamed: some 50 ms and 20-50 ms for a zone of 100 000 records (`docs/benchmarks.md`, `update_dedens`, `update_dedensd`),
     growing with the zone, so a zone takes some 10 updates a second whatever the client's rate, and the 8 that
     wait for it are some 0.8 s. A reload that fails after the save answers NOERROR all the same: the version is
     saved, and served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`,

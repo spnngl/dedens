@@ -425,9 +425,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   version, so a transfer over TLS 1.2 is served. Knot's and NSD's TLS are 1.3 only (`knot_tls_priority`,
   `src/libknot/quic/tls_common.c`; `server_tls_ctx_create`, NSD's `server.c`). Default: DoT TLS 1.3 only, for every
   client, as Knot and NSD; alternative: accept with `rustls` directly and refuse a transfer over 1.2 with EDE 21.
-- The history of a zone across restarts (D214): IXFR is answered from changesets kept in memory since the start, so
-  a secondary's first refresh after a restart gets the zone whole. Default: write each changeset to D207's journal
-  in the state directory once steps 13 and 14 settle who writes there; alternative: in memory, as now.
+- The history of a zone across restarts (D214, D216): IXFR is answered from changesets kept in memory since the
+  start, so a secondary's first refresh after a restart gets the zone whole, but for a primary whose zone was
+  updated: D216 writes each update's changeset to D207's journal, which its load reads back. Open: the same for a
+  reload's changeset of a zone no one updates. Default: in memory, as now; alternative: journal them as D216 does.
 - The IXFR history of secondary zones (D214, D215): a secondary zone is transferred out by AXFR, and an IXFR of it gets
   the zone whole, as `dedensd` records no changeset for it: D215's refresh applies the primary's IXFR to the zone and
   rebuilds it (`Held`), journaling the changesets for its own restarts (D207), but never feeds the `History` of the
