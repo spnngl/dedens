@@ -741,7 +741,8 @@ mod tests {
         let [Stage::Authoritative(stage)] = pipeline.stages() else {
             panic!("{:?}", pipeline.stages());
         };
-        let Some(Authority::Zone(_, access)) = stage.access(&"www.example.".parse().unwrap()) else {
+        let Some(Authority::Zone(_, access)) = stage.access(&"www.example.".parse().unwrap())
+        else {
             panic!("in the zone");
         };
         let from = "192.0.2.7".parse().unwrap();

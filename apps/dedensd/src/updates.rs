@@ -222,8 +222,9 @@ fn replayed(apex: &Name<'_>, path: &Path, saved: &Zone) -> (Option<Journal>, His
         return (Some(journal), History::default());
     }
     let records = saved.record_count();
-    let history = (journal.changesets().cloned())
-        .fold(History::default(), |history, changeset| history.with(changeset, records));
+    let history = (journal.changesets().cloned()).fold(History::default(), |history, changeset| {
+        history.with(changeset, records)
+    });
     (Some(journal), history)
 }
 
@@ -419,7 +420,10 @@ pub(crate) mod tests {
         assert!(restored.zone == isi(), "the zone file serves");
         assert!(restored.journal.is_none() && restored.history.is_empty() && !restored.replaced);
         let error = save(dir.path(), &updated[0], &mut None).unwrap_err();
-        assert!(format!("{error:#}").contains("secondary's files"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("secondary's files"),
+            "{error:#}"
+        );
         assert_eq!(std::fs::read(dir.path().join(ZONE)).unwrap(), zone);
         assert!(dir.path().join(JOURNAL).exists());
     }
@@ -447,7 +451,10 @@ pub(crate) mod tests {
         let restored = restore(isi(), [], dir.path());
         assert!(restored.zone == updated[0].loaded.zone);
         assert!(restored.history.is_empty(), "none that ends at it");
-        assert!(restored.journal.is_some(), "left for the next update to clear");
+        assert!(
+            restored.journal.is_some(),
+            "left for the next update to clear"
+        );
     }
 
     /// D104: the `.part` files a killed update left beside the zone and the journal are removed by a load, and the
