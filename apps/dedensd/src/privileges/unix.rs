@@ -124,10 +124,11 @@ fn effective(uid: [u32; 3], gid: [u32; 3]) -> anyhow::Result<Ids> {
 }
 
 /// Creates a directory `dir` the user writes (the downloads', D104, or the zones' files', D215) if it is missing, and
-/// gives it to `uid` and `gid`: the user that serves writes there. It and the parents made with it are 0755 whatever the umask: a parent
-/// made 0700 (systemd's `UMask=0077`) would shut the user out of `dir`. A directory that exists is left as it is,
-/// whoever owns it: a wrong path would hand the user `/etc`. The ownership is set on the path itself (`lchown`), not
-/// on what a swapped link points to.
+/// gives it to `uid` and `gid`: the user that serves writes there. It and the parents made with it are 0755
+/// whatever the umask: a parent made 0700 (systemd's `UMask=0077`) would shut the user out of `dir`. A parent made
+/// is root's: prepare the one the user writes first. A directory that exists is left as it is, whoever owns it: a
+/// wrong path would hand the user `/etc`. The ownership is set on the path itself (`lchown`), not on what a swapped
+/// link points to.
 pub(super) fn prepare(dir: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
     if let Some(parent) = dir.parent() {
         let missing: Vec<_> = parent
