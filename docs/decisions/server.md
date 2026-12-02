@@ -3050,10 +3050,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     intermingle). A message is made when no more than `TCP_QUEUED` bytes (D47) wait for the writer: a client that
     reads slowly holds one queue's worth and the zone's version, and one that stops is closed by the write timeout
     (D47's `TCP_WRITE`). Bounds (RFC 9103 §6.3.3: MAY limit, SHOULD SERVFAIL): `TRANSFERS` 10 at once and
-    `TRANSFERS_PER_CLIENT` 2 per address (BIND's `transfers-out`, `transfers-per-ns`), past which SERVFAIL, signed
-    when the request is; `TRANSFER_TIME` 120 minutes (BIND's `max-transfer-time-out`), past which the connection
+    `TRANSFERS_PER_CLIENT` 2 per client (BIND's `transfers-out`, `transfers-per-ns`), past which SERVFAIL, signed
+    when the request is. A client is an IPv4 address or an IPv6 /64, an IPv4-mapped address (`::ffff:a.b.c.d`)
+    counting as the IPv4 one: a host owns its /64 (RFC 4291 §2.5.4), and would else take a quota for each address
+    it has; `TRANSFER_TIME` 120 minutes (BIND's `max-transfer-time-out`), past which the connection
     closes. Knot and NSD bound transfers by their TCP clients only (`tcp-max-clients`, `tcp-count`).
-    `dedensd_authoritative_transfers_total{type=axfr|ixfr, outcome=done|refused|cut}`.
+    `dedensd_authoritative_transfers_total{type=axfr|ixfr, outcome=done|limited|refused|cut}`: `limited` is
+    SERVFAIL past a bound, `refused` the list's EDE 18 and the transports' EDE 21, `cut` a transfer that stopped
+    (key or grant gone, `TRANSFER_TIME`, the client gone).
   - XoT: over DoT, as over TCP. RFC 9103 §7.2's TLS 1.3 only is not enforced: the DoT listener takes TLS 1.2 too
     (D66) and compio-tls's stream does not say which version was agreed (docs/TODECIDE.md, "XoT over TLS 1.2").
   - Tests: `dedens-zone`'s `tests/transfer.rs` the walk (the zone again from it, occluded names, any resume point);

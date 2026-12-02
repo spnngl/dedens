@@ -309,6 +309,13 @@ async fn connection<N: Io, C: Codec>(
                     send(thread, *transfer, from, ends, seal, deadline).await
                 } else {
                     let unsupported = (Rcode::REFUSED, Some(InfoCode::NOT_SUPPORTED));
+                    let kind = if transfer.incremental() {
+                        "ixfr"
+                    } else {
+                        "axfr"
+                    };
+                    metrics::counter!(TRANSFERS_TOTAL, "type" => kind, "outcome" => "refused")
+                        .increment(1);
                     refuse(thread, *transfer, unsupported, seal, &replies)
                 };
                 if kept {
@@ -367,7 +374,7 @@ async fn send<N: Io>(
     };
     let Some(_turn) = thread.current.transfers().take(client) else {
         tracing::debug!(%client, "too many transfers: SERVFAIL");
-        count("refused");
+        count("limited");
         return refuse(thread, transfer, (Rcode::SERVFAIL, None), seal, replies);
     };
     loop {

@@ -335,6 +335,7 @@ impl Authoritative {
             None
         };
         if let Some(error) = refusal {
+            self.answers.refused(ixfr);
             return replied(client.reply(Message::default(), Rcode::REFUSED, Some(error), out));
         }
         let changes = if ixfr {

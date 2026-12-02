@@ -18,11 +18,17 @@
 //!   the name asked ends: `data`, `nodata`, `nxdomain`, `referral`, `yxdomain`, `synthesized` (the CNAME of a
 //!   DNAME asked for) or `open` (a chain leaving the zone); `unavailable` is the SERVFAIL of a secondary zone without
 //!   a version (D215).
+//! - [`TRANSFERS_TOTAL`]`{type, outcome}`: zone transfers out (D214). This stage counts the requests it refuses
+//!   (`outcome=refused`: the transfer list denies the client, or the transport carries no stream), by `type`, `axfr` or
+//!   `ixfr`; the daemon counts the others, as it sends them.
 //!
 //! Handles are taken once, when the forward stage's validator, the access lists, the rate limit, the cookies or the
 //! authoritative stage are built, from the recorder installed then.
 
 use dedens_zone::End;
+
+/// The counter of zone transfers out, by `type` and `outcome` (D214).
+pub const TRANSFERS_TOTAL: &str = "dedensd_authoritative_transfers_total";
 
 use crate::access::Denial;
 use crate::cookie::Standing;
@@ -140,6 +146,8 @@ pub(crate) struct Answers {
     synthesized: metrics::Counter,
     open: metrics::Counter,
     unavailable: metrics::Counter,
+    refused_axfr: metrics::Counter,
+    refused_ixfr: metrics::Counter,
 }
 
 /// The counters of the authoritative stage's answers: none without the `metrics` feature.
@@ -165,12 +173,24 @@ impl Answers {
             synthesized: metrics::counter!(ANSWERS, "kind" => "synthesized"),
             open: metrics::counter!(ANSWERS, "kind" => "open"),
             unavailable: metrics::counter!(ANSWERS, "kind" => "unavailable"),
+            refused_axfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "axfr", "outcome" => "refused"),
+            refused_ixfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "ixfr", "outcome" => "refused"),
         }
     }
 
     /// Counts a SERVFAIL for a zone without a version (D215).
     pub(crate) fn unavailable(&self) {
         self.unavailable.increment(1);
+    }
+
+    /// A transfer request refused: an `ixfr` or an AXFR.
+    pub(crate) fn refused(&self, ixfr: bool) {
+        if ixfr {
+            &self.refused_ixfr
+        } else {
+            &self.refused_axfr
+        }
+        .increment(1);
     }
 
     pub(crate) fn count(&self, end: &End<'_>) {
@@ -206,6 +226,12 @@ impl Answers {
         reason = "the same calls with and without the feature"
     )]
     pub(crate) const fn unavailable(&self) {}
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the same calls with and without the feature"
+    )]
+    pub(crate) const fn refused(&self, _: bool) {}
 }
 
 /// The counters of queries by cookie.

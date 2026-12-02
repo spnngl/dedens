@@ -315,6 +315,49 @@ fn s4_2_axfr_over_udp_and_transfers_over_other_transports_are_refused_not_suppor
     }
 }
 
+/// D214: a request the list denies, and one the transport cannot carry, count `refused` by their type; a request
+/// that is answered, as an AXFR the stage lets through, counts nothing here (the daemon counts it as it sends it).
+#[cfg(feature = "metrics")]
+#[test]
+fn d214_refused_transfers_are_counted_by_type() {
+    use metrics_util::debugging::DebuggingRecorder;
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let zone = load(FILES[2]);
+    let pipeline = metrics::with_local_recorder(&recorder, || {
+        let stage = Authoritative::new([Arc::clone(&zone)]).expect("one zone");
+        [
+            Pipeline::new(vec![Stage::Authoritative(stage)]),
+            server(zone, History::default()),
+        ]
+    });
+    let [denying, permitted] = &pipeline;
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    for (pipeline, asked, transport) in [
+        (denying, Asked::Axfr(None), Transport::Tcp),
+        (denying, Asked::Axfr(None), Transport::Tcp),
+        (denying, Asked::Ixfr(Serial::new(0)), Transport::Tcp),
+        (permitted, Asked::Axfr(None), Transport::Udp),
+        (permitted, Asked::Ixfr(Serial::new(0)), Transport::Https),
+        (permitted, Asked::Axfr(None), Transport::Tcp),
+    ] {
+        let (request, _) = request(&dns("example."), asked, true, None);
+        let _ = ask(pipeline, &request, transport, &mut out);
+    }
+    // A snapshot reads the counters and resets them: one series for each type, both `refused`, the IXFRs 2, the
+    // AXFRs 3.
+    let counted = crate::metrics::counted(
+        &snapshotter,
+        "dedensd_authoritative_transfers_total",
+        "outcome",
+    );
+    assert_eq!(
+        counted,
+        [("refused".to_owned(), 2), ("refused".to_owned(), 3)]
+    );
+}
+
 #[test]
 fn s2_2_1_a_name_that_is_no_zones_apex_is_notauth() {
     let pipeline = server(load(FILES[2]), History::default());
