@@ -966,6 +966,7 @@ dependencies = [
  "mimalloc",
  "nix",
  "pin-project-lite",
+ "ring",
  "serde",
  "serde-saphyr",
  "signal-hook",
