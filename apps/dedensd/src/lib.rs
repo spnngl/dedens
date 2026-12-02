@@ -426,13 +426,13 @@ fn read(file: &Path) -> anyhow::Result<String> {
 
 /// The directories made for the user once root is dropped (D122, D215), as [`privileges::apply`] takes them: the
 /// ones it must write, each with the setting naming it, and the ones it may write, made first. The zones' files'
-/// directory is made whatever the zones, so that a secondary a reload adds finds it written already, and is one it
-/// must write only if `secondaries` has one at start: D128 only warns of the others. `state_dir`, its parent, is made
-/// first for the user, not by the zones' directory as root.
+/// directory is made whatever the zones, so that a zone a reload adds finds it written already, and is one it
+/// must write only if the start configuration has a zone that keeps files, `kept` ([`kept`]): D128 only warns of the
+/// others. `state_dir`, its parent, is made first for the user, not by the zones' directory as root.
 fn dirs<'a>(
     downloads: &'a config::Downloads,
     zones: &'a Path,
-    secondaries: &[secondary::Secondary],
+    kept: bool,
 ) -> (Vec<(&'static str, &'a Path)>, Vec<&'a Path>) {
     let mut written: Vec<_> = downloads
         .written_dir()
@@ -443,12 +443,19 @@ fn dirs<'a>(
     if !roots.contains(&downloads.state_dir.as_path()) {
         roots.push(&downloads.state_dir);
     }
-    if secondaries.is_empty() {
+    if !kept {
         roots.push(zones);
     } else {
         written.push(("state_dir", zones));
     }
     (written, roots)
+}
+
+/// Whether the zones of `config` keep files in `state_dir/zones`: a secondary's (D215), or a primary's that takes
+/// updates (D216). The user must write that directory then, as it must write `downloads.dir` for downloads: an
+/// UPDATE that cannot be saved is SERVFAIL, and a secondary that cannot keep its zone is not one.
+fn kept(config: &Config) -> bool {
+    config.updating || !config.secondaries.is_empty()
 }
 
 /// Applies `plan` (D122). After a drop, the configuration `file` is read again as the user, so that a file it cannot
@@ -469,7 +476,7 @@ fn drop_root(
     let dropping = matches!(plan, privileges::Plan::Drop { .. });
     let downloads = &previous.downloads;
     let zones = secondary::dir(&downloads.state_dir);
-    let (written, roots) = dirs(downloads, &zones, &previous.secondaries);
+    let (written, roots) = dirs(downloads, &zones, kept(previous));
     privileges::apply(plan, &written, &roots)?;
     if !dropping {
         return Ok(None);
@@ -514,7 +521,7 @@ mod tests {
         Vec<(&'static str, &'a std::path::Path)>,
         Vec<&'a std::path::Path>,
     ) {
-        super::dirs(&config.downloads, zones, &config.secondaries)
+        super::dirs(&config.downloads, zones, super::kept(config))
     }
 
     /// D122, D128, D215: `state_dir` is made for the user first, then the zones' directory, whatever the zones: one

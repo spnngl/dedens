@@ -37,6 +37,8 @@ getrandom.workspace = true
 http.workspace = true
 metrics.workspace = true
 pin-project-lite.workspace = true
+# The digest that keeps a zone's directory name within a file name's length (D215).
+ring.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 socket2.workspace = true

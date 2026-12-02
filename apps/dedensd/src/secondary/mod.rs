@@ -14,7 +14,7 @@
 //! as Knot does (`finalize_timers_noexpire`, `src/knot/events/handlers/refresh.c`). A transfer is checked as a zone
 //! file is (D204): its warnings are logged, an error refuses it and the last version stays.
 
-mod disk;
+pub(crate) mod disk;
 mod timers;
 
 use std::cmp::Ordering;

@@ -20,16 +20,26 @@ use dedens_zone::{Changeset, Limits, Report, Zone};
 use crate::download;
 
 /// The file of the zone's text.
-const ZONE: &str = "zone";
+pub(crate) const ZONE: &str = "zone";
 /// The file of its journal.
-const JOURNAL: &str = "journal";
-/// The file of its timers.
-const TIMERS: &str = "timers";
+pub(crate) const JOURNAL: &str = "journal";
+/// The file of its timers, which only a secondary's directory holds: a primary's (D216) is told from it by that.
+pub(crate) const TIMERS: &str = "timers";
+
+/// The longest file name, in bytes, that the file systems of the servers we run on take (ext4, XFS, APFS, ZFS).
+const NAME_MAX: usize = 255;
+/// The bytes of a long name kept before its digest, below [`NAME_MAX`] with the digest and the `~`.
+const KEPT: usize = 200;
+/// The bytes of the digest written after a long name.
+const DIGEST: usize = 16;
 
 /// The directory of the zone of `apex` below `zones`: its labels lowercased, each byte outside `[a-z0-9_-]` written
 /// `%xx`, joined by dots and ended by one; the root's is `root`, which no other zone's can be. One file name per
-/// zone, whatever bytes its labels hold, and none that climbs out of `zones` or hides as a dot file.
-pub(super) fn dir_of(zones: &Path, apex: &Name<'_>) -> PathBuf {
+/// zone, whatever bytes its labels hold, and none that climbs out of `zones` or hides as a dot file. A name of over
+/// [`NAME_MAX`] bytes (an apex of 253 octets of `%xx` is three times that) is cut to [`KEPT`], then `~` and the
+/// first [`DIGEST`] bytes of the SHA-256 of the whole in hex: `~` is written by no label, so no other zone's name
+/// is that one.
+pub(crate) fn dir_of(zones: &Path, apex: &Name<'_>) -> PathBuf {
     if apex.is_root() {
         return zones.join("root");
     }
@@ -43,6 +53,15 @@ pub(super) fn dir_of(zones: &Path, apex: &Name<'_>) -> PathBuf {
             }
         }
         name.push('.');
+    }
+    if name.len() > NAME_MAX {
+        let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+        // Only ASCII is in `name`, so the cut is on a character boundary.
+        name.truncate(KEPT);
+        name.push('~');
+        for byte in digest.as_ref().iter().take(DIGEST) {
+            let _ = write!(name, "{byte:02x}");
+        }
     }
     zones.join(name)
 }
@@ -201,7 +220,7 @@ impl Disk {
     ///
     /// A directory or a file that cannot be written.
     pub(super) fn timers(&self, kept: Kept) -> anyhow::Result<()> {
-        self.made()?;
+        made(&self.dir)?;
         let path = self.dir.join(TIMERS);
         download::replace(&path, kept.text())
             .with_context(|| format!("writing `{}`", path.display()))
@@ -211,7 +230,7 @@ impl Disk {
     /// (warned): it is derived from the text and the primary's transfers, and `Journal::open` leaves it as it is.
     fn journal(&mut self) -> anyhow::Result<&mut Journal> {
         if self.journal.is_none() {
-            self.made()?;
+            made(&self.dir)?;
             let path = self.dir.join(JOURNAL);
             let limits = JournalLimits::default();
             let journal = match Journal::open(&path, limits) {
@@ -243,7 +262,7 @@ impl Disk {
 
     /// Writes `zone` as text, whole or not at all.
     fn write_text(&mut self, zone: &Zone) -> anyhow::Result<()> {
-        self.made()?;
+        made(&self.dir)?;
         let path = self.dir.join(ZONE);
         download::replace_with(&path, |out| write_zone(zone, out))
             .with_context(|| format!("writing `{}`", path.display()))?;
@@ -251,45 +270,44 @@ impl Disk {
         Ok(())
     }
 
-    /// Makes the directory, readable by its owner only, as the zone may be a private one: a new one is synced into
-    /// its parent, as is each parent made with it (`state_dir/zones` into `state_dir`), one that exists is tightened
-    /// to `0700` (a zone's files are the primary's, private or not).
-    ///
-    /// # Errors
-    ///
-    /// A directory that cannot be made, tightened or synced.
-    fn made(&self) -> anyhow::Result<()> {
-        let make = || -> io::Result<()> {
-            if self.dir.is_dir() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
-                }
-                return Ok(());
-            }
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
+}
+
+/// Makes `dir`, readable by its owner only, as the zone may be a private one: a new one is synced into its parent,
+/// as is each parent made with it (`state_dir/zones` into `state_dir`), one that exists is tightened to `0700` (a
+/// zone's files are the primary's, private or not). Shared by the secondary's directory and the updated
+/// primary's (D216).
+///
+/// # Errors
+///
+/// A directory that cannot be made, tightened or synced.
+pub(crate) fn made(dir: &Path) -> anyhow::Result<()> {
+    let make = || -> io::Result<()> {
+        if dir.is_dir() {
             #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            let missing: Vec<_> = self
-                .dir
-                .ancestors()
-                .take_while(|path| !path.exists())
-                .collect();
-            builder.create(&self.dir)?;
-            // A relative path's last parent is the empty path, the working directory, which cannot be opened.
-            (missing.iter().filter_map(|path| path.parent()))
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .try_for_each(download::sync_dir)
-        };
-        make().with_context(|| format!("making `{}`", self.dir.display()))
-    }
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            return Ok(());
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let missing: Vec<_> = dir.ancestors().take_while(|path| !path.exists()).collect();
+        builder.create(dir)?;
+        // A relative path's last parent is the empty path, the working directory, which cannot be opened.
+        (missing.iter().filter_map(|path| path.parent()))
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .try_for_each(download::sync_dir)
+    };
+    make().with_context(|| format!("making `{}`", dir.display()))
 }
 
 /// Writes `zone` to `out` in the presentation format (RFC 1035 §5), a record a line, names absolute, the SOA
-/// first, as [`crate::zones::stored`] reads it back.
-fn write_zone(zone: &Zone, out: &mut dyn io::Write) -> io::Result<()> {
+/// first, as [`crate::zones::stored`] reads it back. The one writer of a secondary's text and of an updated
+/// primary's (D216).
+pub(crate) fn write_zone(zone: &Zone, out: &mut dyn io::Write) -> io::Result<()> {
     let mut out = BufWriter::new(out);
     let record = |name: &Name<'static>, ttl, rdata: &_| Record {
         name: name.clone(),
@@ -331,6 +349,38 @@ mod tests {
             let apex: Name<'static> = apex.parse().unwrap();
             assert_eq!(dir_of(zones, &apex), zones.join(dir), "{apex}");
         }
+    }
+
+    /// An apex of four labels of 63 octets, each written `%xx`, is over twice what a file name takes: its
+    /// directory is cut and ended by a digest, one name for each apex still, and never a name another apex has.
+    #[test]
+    fn a_zone_directory_is_within_a_file_name_whatever_its_length() {
+        let zones = Path::new("/state/zones");
+        let label = |byte: u8| format!("\\{byte:03}").repeat(61);
+        let apex = |first: u8| -> Name<'static> {
+            let labels = [label(first), label(2), label(3), label(4)];
+            format!("{}.", labels.join(".")).parse().unwrap()
+        };
+        let name = |apex: &Name<'_>| {
+            let dir = dir_of(zones, apex);
+            assert_eq!(dir.parent(), Some(zones));
+            dir.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        let (one, other) = (name(&apex(1)), name(&apex(5)));
+        assert_eq!(one.len(), KEPT + 1 + 2 * DIGEST, "{one}");
+        assert!(one.starts_with("%01%01"), "{one}");
+        assert_ne!(one, other);
+        assert_eq!(one, name(&apex(1)));
+        // At the limit, a name is kept as it is; one byte over, it is cut.
+        let at = |escapes: usize| -> usize {
+            let last = format!("{}{}", r"\.".repeat(escapes), "a".repeat(60 - escapes));
+            let apex: Name<'static> = format!("{0}.{0}.{0}.{1}.", "a".repeat(63), last)
+                .parse()
+                .unwrap();
+            name(&apex).len()
+        };
+        assert_eq!(at(1), NAME_MAX);
+        assert_eq!(at(2), KEPT + 1 + 2 * DIGEST);
     }
 
     #[test]

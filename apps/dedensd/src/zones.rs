@@ -595,6 +595,27 @@ pub(crate) mod tests {
         assert!(!state.join("journal").exists());
     }
 
+    /// D216, D215: a directory of a secondary the zone was, its `timers` there, serves no copy and is written no
+    /// update: the zone file serves, and an update is SERVFAIL.
+    #[test]
+    fn a_secondarys_copy_is_neither_served_nor_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
+        fs::write(state.join("timers"), "refreshed 1\nexpires 2\n").unwrap();
+        let copy = fs::read(state.join("zone")).unwrap();
+        let mut held = Held::default();
+        let zone = held.zone(&apex(), &path, Some(kept(&state))).unwrap();
+        assert_eq!(zone.soa().serial, 20, "the zone file, not the copy");
+        assert_eq!(
+            held.update(&adding("B.ISI.EDU."), &zone),
+            Err(Rcode::SERVFAIL)
+        );
+        assert_eq!(fs::read(state.join("zone")).unwrap(), copy);
+    }
+
     /// D216: an update is made on the zone the pipeline that admitted it serves, whatever else is held under the
     /// same apex, and whatever the reading under way used.
     #[test]

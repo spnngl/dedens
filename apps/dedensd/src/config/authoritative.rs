@@ -18,8 +18,7 @@ use serde::Deserialize;
 use super::Downloads;
 use super::tsig::Keys;
 use crate::lists::Store;
-use crate::secondary::{Primary, Secondary};
-use crate::updates;
+use crate::secondary::{self, Primary, Secondary};
 use crate::zones::State;
 
 /// The most zones an `authoritative` stage serves: 10 000 (D115). Each is a file read and stamped at every reload
@@ -36,6 +35,13 @@ pub(super) const MAX_LIST_NETWORKS: usize = 1000;
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuthoritativeFile {
     zones: Vec<ZoneFile>,
+}
+
+impl AuthoritativeFile {
+    /// Whether a zone takes updates: its `update` list is not empty (D216).
+    pub(super) fn updates(&self) -> bool {
+        self.zones.iter().any(|zone| !zone.update.is_empty())
+    }
 }
 
 /// A zone, as written: its apex, `name`, and either the `file` it is read from, `$INCLUDE` reading files in the
@@ -204,10 +210,11 @@ pub(super) fn authoritative(
         let apex = &zone.name.0;
         match (&zone.file, &zone.secondary) {
             (Some(path), None) => {
-                let updatable = !zone.update.is_empty();
-                downloads.updated |= updatable;
-                let dir = updates::dir(&downloads.state_dir, apex);
-                let state = State { dir, updatable };
+                let dir = secondary::zone_dir(&downloads.state_dir, apex);
+                let state = State {
+                    dir,
+                    updatable: !zone.update.is_empty(),
+                };
                 let loaded = (store.zones)
                     .zone(apex, path, Some(state))
                     .with_context(context)?;
@@ -690,14 +697,14 @@ mod tests {
         assert!(!access.permits(Action::Update, primary, None));
     }
 
-    /// D216: a zone with an `update` list keeps its versions in `state_dir/zones`, the directory made for the user
-    /// root drops to; without one, no directory is.
+    /// D216: a zone with an `update` list keeps its versions in `state_dir/zones`, the directory the user root
+    /// drops to must write, as for a secondary (D215); without one, it need not.
     #[test]
     fn a_zone_updated_is_kept_in_the_state_directory() {
         let dir = tempfile::tempdir().unwrap();
         let path = example(dir.path());
         let keys = "keys:\n  - {name: k, algorithm: hmac-sha256, secret_file: SECRET}\n";
-        let updated_dir = |lists: &str| {
+        let prepared = |lists: &str| {
             let text = format!(
                 "state_dir: /state\n{}",
                 guarded(dir.path(), &path, keys, lists)
@@ -708,11 +715,14 @@ mod tests {
                 (&Pipeline::default(), None),
                 &mut Store::default(),
             );
-            config.unwrap().downloads.updated_dir()
+            let config = config.unwrap();
+            let zones = crate::secondary::dir(&config.downloads.state_dir);
+            let (written, _) = crate::dirs(&config.downloads, &zones, crate::kept(&config));
+            (config.updating, written.len())
         };
         let update = "        update:\n          - {networks: ['192.0.2.0/24'], key: k}\n";
-        assert_eq!(updated_dir(update), Some(PathBuf::from("/state/zones")));
-        assert_eq!(updated_dir(""), None);
+        assert_eq!(prepared(update), (true, 1));
+        assert_eq!(prepared(""), (false, 0));
     }
 
     /// D216: a line of the `update` list limits the names and the types its key may change, as Knot's

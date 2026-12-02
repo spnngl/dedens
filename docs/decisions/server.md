@@ -3081,7 +3081,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     files of the state directory are steps 13's and 14's, which write them; NOTAUTH for a denied
     client (Knot, D211). Not in this step: XoQ (RFC 9250 §5.7) and the padding of transfers (RFC 9103 §7.9.1,
     §7.10.3: no policy defined).
-- D215 (amends D122, D208, D210) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
+- D215 (amends D122, D208, D210; amended by D216) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
   of the `authoritative` stage is transferred from its primaries, kept up to date by the timers of its SOA (RFC 1034
   §4.3.5) and across restarts in `state_dir`, served as a zone file is (D208).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
@@ -3145,7 +3145,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     D214's, which follows these rules (`Authoritative::transfer`, an apex of the zones without a version after one with
     a version); the sending of NOTIFY is step 15's.
   - Persistence (`secondary/disk.rs`), `state_dir/zones/<zone>/`, `<zone>` the apex lowercased, bytes outside
-    `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives; the
+    `[a-z0-9_-]` as `%xx`, labels joined by dots, trailing dot (`root` for the root, which no other name gives; a name over 255 bytes, which an
+    apex of escaped bytes gives, is cut to 200 and ended by `~` and the first 16 bytes of its SHA-256 in hex, `~` being
+    written by no label; the
     one layout, `secondary::zone_dir`, of every zone that keeps files, a directory holding either a secondary's
     files, known by `timers`, or an updated primary's: a zone may change from one to the other between runs, so the
     code that reads a directory checks whose it is):
@@ -3185,7 +3187,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     add a load per query; a thread per zone (10 000 zones); per-zone timer and limit settings (Knot's
     `refresh-min-interval` and friends), until a user asks; a binary snapshot of the zone (the text is D204's
     load, readable by an operator); dropping a version when a primary goes behind (Knot keeps it).
-- D216 (amends D41, D122, D205, D208, D211) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
+- D216 (amends D41, D122, D205, D208, D211, D215) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
   `update` list (D211) permits the client takes its updates, made one at a time on the version held, saved in
   `state_dir` before the reply, then served.
   - Message (`dedens_proto::Update`): `Update::read` parses a decoded UPDATE into its zone, prerequisites (§2.4:
@@ -3238,8 +3240,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     update is made: the request read and its TSIG verified again, at the time it was verified at first, so that an
     update that waited past its fudge is not BADTIME, the header and the zone section copied, the other sections
     empty (§3.8), signed as the request (D211), at the time of the reply. The replies
-    are Knot's to the byte on the 20 captured requests that reach it. A secondary's zone (step 13) has no `update`
-    list: it refuses, nothing is forwarded (§6).
+    are Knot's to the byte on the 20 captured requests that reach it. A secondary's zone (D215) takes no `update`
+    list (the configuration refuses one, before it reads the lists), and an apex held as a secondary that has no
+    version yet (`Authority::Unavailable`) is refused as well: REFUSED with EDE 18, nothing is forwarded (§6).
+    Tested in `dedens-server`'s `tests/update.rs` and in `config::authoritative`'s.
   - `dedensd` (amends D208): the serving thread hands the update to the thread reloading, which holds the zones
     (`Held`, D55's `Store`), through `Current`'s `Updates`, and waits for its RCODE in an upstream query's place.
     That thread makes the updates as they come, those queued behind one taken with it, one at a time on the
@@ -3262,10 +3266,23 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     saved, and served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`,
     `unchanged`, `prerequisite` for one not met, which clients that use them send as a matter of course,
     `refused` for the changes the zone cannot take, `failed`).
-  - Storage (amends D122): `state_dir/zones/<apex>/`, the apex in lower case (`/` written `\047`, the root `@`):
-    `zone`, the version whole as text, replaced (written, synced, renamed) at each update, then `journal`, D207's,
-    the changeset appended for IXFR (step 12), bounded by `JournalLimits`' default (100 MiB, 20 changesets); a
-    journal whose tip is not the changeset's start, after a crash between the two writes, is cleared. The `zone`
+  - Storage (amends D122, D215): the zone's directory of `state_dir/zones/`, the secondaries' (D215,
+    `secondary::zone_dir`: the apex's labels in lower case, `%xx` for a byte outside `[a-z0-9_-]`, the root `root`,
+    a name over 255 bytes cut and ended by `~` and a SHA-256 digest: the name of a directory is one file name, so
+    a long apex of escaped bytes can be kept), the one layout for every zone that keeps files, written by the one
+    writer (`secondary::disk::write_zone`, the SOA first): `zone`, the version whole as text, replaced (written,
+    synced, renamed) at each update, then `journal`, D207's, the changeset appended for IXFR (step 12), bounded
+    by `JournalLimits`' default (100 MiB, 20 changesets); a
+    journal whose tip is not the changeset's start, after a crash between the two writes, is cleared. A directory
+    holds either a secondary's files, known by its `timers`, or a primary's: a zone that was a secondary and is
+    a primary now has its zone file served, the copy of the directory neither served nor overwritten (an update
+    there is SERVFAIL, logged), the one check being the `timers` file; a load removes the `.part` files a killed
+    update left in the directory (D104). The directory is prepared by D122's `dirs`, as the secondaries' is, for
+    every configuration: the user must be able to write it, and the start fails if not, when the start configuration
+    has a zone that keeps files, a secondary or a primary whose `update` list is not empty (an update that cannot be saved is SERVFAIL, and a
+    zone that takes updates over a directory that cannot be written is one that cannot work); the directory is
+    made whatever the configuration, so that a zone a reload adds finds it, and if the user cannot write it then,
+    D128's warning is all, as for the files of the other stages. The `zone`
     written is the commit point: a restart serves it, so an update whose `zone` is not written is SERVFAIL
     (§3.4.2.1), the version held unchanged, and one whose `zone` is written is NOERROR whatever the journal does:
     a journal that fails is dropped and its file removed, logged, and IXFR of the versions before is AXFR (RFC
@@ -3273,9 +3290,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     was removed keeps its serial, which secondaries hold, RFC 1982; it takes no more: REFUSED), unless the zone
     file's serial is ahead of it: an operator's edit with a higher serial replaces the updates, warned of, and the
     `zone` and `journal` saved are removed, as they end at a version no longer served. A file edited since the
-    last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). The
-    directory is made for the user when root is dropped, as the root files' (D128). A record count per
-    UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
+    last save, its serial not ahead, is warned of too (its edit is ignored until the serial is raised). A record
+    count per UPDATE has no bound but the message's 65 535 bytes (Knot, NSD and BIND none either); the zone's by `Limits`.
   - Replay (amends D205): a signed request verifies within its fudge (300 s) of its Time Signed, so a copy
     captured on the path verifies for up to 600 s of the server's time, and a replayed UPDATE is made again,
     undoing what came after it (a delete replayed once the name was added back). The pipeline keeps, per key, the MAC of
@@ -3297,7 +3313,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     TTL, apex and signing rules; `dedens-server`'s `tests/update.rs` Knot's reply bytes, a signed reply verified,
     REFUSED with EDE 18, an update beyond its line's limits REFUSED, NOTAUTH, NOTIMP without zones, and the
     limits' matching (`zone_access.rs`); `dedensd`'s the limits read from the configuration, the bounds on waiting updates, the order with
-    the other wakes, a load restoring the saved version unless the file is ahead, and `tests/authoritative.rs` a
+    the other wakes, a load restoring the saved version unless the file is ahead, a secondary's directory left alone, the leftovers swept, and `tests/authoritative.rs` a
     signed UPDATE over TCP to the binary served and kept across a restart, the unsigned one REFUSED. `just
     update-interop` (outside the gate) runs Knot's `knsupdate` and `kdig` against `dedensd`.
   - Rejected: a swappable zone in `Authoritative` the serving threads read under a lock (the thread reloading owns
