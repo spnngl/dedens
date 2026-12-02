@@ -231,6 +231,9 @@ fn s2_2_every_test_zone_is_transferred_whole() {
             let mut out = vec![0; MAX_MESSAGE_LEN];
             let step = ask(&pipeline, &request, transport, &mut out);
             let messages = messages(&pipeline, step);
+            // The zone's records, the SOA once, and the SOA again to end the stream (RFC 5936 §2.2).
+            let sent: usize = messages.iter().map(|m| decode(m).answer.len()).sum();
+            assert_eq!(sent, zone.record_count() + 1, "{}", file.1);
             let received = full(read(&apex, Asked::Axfr(None), None, &messages));
             assert_eq!(records(&received), records(&zone), "{}", file.1);
         }
