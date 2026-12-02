@@ -370,7 +370,9 @@ fn adopt(
         }
     };
     let next = version.as_ref().map_or(now, |(zone, kept)| {
-        Intervals::of(zone.soa()).refresh_at(kept.refreshed, draw)
+        Intervals::of(zone.soa())
+            .refresh_at(kept.refreshed, draw)
+            .min(kept.expires)
     });
     Held {
         primaries,
@@ -382,7 +384,9 @@ fn adopt(
     }
 }
 
-/// Drops the versions of `held` expired at `now` (RFC 1034 §4.3.5), each sent to `wakes` as `None`.
+/// Drops the versions of `held` expired at `now` (RFC 1034 §4.3.5), each sent to `wakes` as `None`, and the zone made
+/// due at once with its tries counted from none: the bootstrap, as Knot (`zone_perform_expire`,
+/// `src/knot/zone/zone.c`) and NSD (state `xfrd_zone_expired`, `xfrd_set_timer_retry`) refresh a zone that expired.
 fn expire(held: &mut BTreeMap<Name<'static>, Held>, now: u64, wakes: &mpsc::Sender<Wake>) {
     for (apex, zone) in held {
         if zone
@@ -391,6 +395,7 @@ fn expire(held: &mut BTreeMap<Name<'static>, Held>, now: u64, wakes: &mpsc::Send
             .is_some_and(|(_, kept)| kept.expires <= now)
         {
             zone.version = None;
+            (zone.next, zone.tries) = (now, 0);
             metrics::counter!(EXPIRED).increment(1);
             tracing::error!(zone = %apex, "secondary zone expired, answered SERVFAIL until transferred again");
             let _ = wakes.send(Wake::Zone(apex.clone(), None));
@@ -504,8 +509,10 @@ fn transferred(
 
 /// Takes `outcome`, the end of a refresh of `zone` at `now` (Unix seconds), `draw` a random number for the
 /// jitter: the version transferred, kept on disk, and when the zone is refreshed next. A primary that answered
-/// sets the refresh, a failure the retry, both from the SOA of the version (RFC 1034 §4.3.5); without a version,
-/// tries come sooner ([`bootstrap_at`]). Up to date, the expire starts again; behind, it runs on.
+/// sets the refresh, a failure the retry, both from the SOA of the version (RFC 1034 §4.3.5) and none later than the
+/// version's expire, where the zone is refreshed again as it expires (Knot `zone_perform_expire`; NSD
+/// `xfrd_set_timer_refresh` and `xfrd_set_timer_retry`, "whichever is earlier"); without a version, tries come
+/// sooner ([`bootstrap_at`]). Up to date, the expire starts again; behind, it runs on.
 fn refreshed_zone(
     apex: &Name<'static>,
     zone: &mut Held,
@@ -568,8 +575,15 @@ fn refreshed_zone(
     };
     metrics::counter!(REFRESHES, "result" => result).increment(1);
     zone.next = match &zone.version {
-        Some((version, _)) if answered => Intervals::of(version.soa()).refresh_at(now, draw),
-        Some((version, _)) => Intervals::of(version.soa()).retry_at(now, draw),
+        Some((version, kept)) => {
+            let intervals = Intervals::of(version.soa());
+            let at = if answered {
+                intervals.refresh_at(now, draw)
+            } else {
+                intervals.retry_at(now, draw)
+            };
+            at.min(kept.expires)
+        }
         None => {
             zone.tries = zone.tries.saturating_add(1);
             bootstrap_at(now, zone.tries, draw)
@@ -614,6 +628,22 @@ mod tests {
             next: 3600,
             tries: 0,
             refreshing: Some(0),
+        }
+    }
+
+    /// [`held`] with the SOA's expire `expire` seconds, under its refresh of 3600, its version refreshed at 0.
+    fn held_expiring(dir: &Path, expire: u32) -> Held {
+        let text = std::fs::read_to_string(dedens_testkit::path("zones/rfc4035_appendix_a.zone"));
+        let path = dir.join("expiring.zone");
+        std::fs::write(&path, text.unwrap().replace("3600000", &expire.to_string())).unwrap();
+        let zone = crate::zones::stored(&apex(), &path).unwrap();
+        let kept = Kept {
+            refreshed: 0,
+            expires: u64::from(expire),
+        };
+        Held {
+            version: Some((Arc::new(zone), kept)),
+            ..held(dir)
         }
     }
 
@@ -665,6 +695,45 @@ mod tests {
             renewed,
             "a primary behind leaves the expire running"
         );
+    }
+
+    /// An expire under the refresh and the retry: neither is set past it, and the zone, expired, is tried again
+    /// at once and from its first try (Knot `zone_perform_expire`: next refresh and expire now).
+    #[test]
+    fn a_refresh_is_not_set_past_the_expire_and_an_expired_zone_is_due_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zone = held_expiring(dir.path(), 1000);
+        refreshed_zone(&apex(), &mut zone, Outcome::UpToDate, (10_000, 0));
+        assert_eq!(kept(&zone).expires, 11_000);
+        assert_eq!(zone.next, 11_000, "the refresh, 13 240, is capped");
+        refreshed_zone(&apex(), &mut zone, Outcome::Failed, (10_800, 0));
+        assert_eq!(zone.next, 11_000, "the retry, 11 070, is capped");
+        refreshed_zone(&apex(), &mut zone, Outcome::Failed, (10_000, 0));
+        assert_eq!(zone.next, 10_270, "a retry before the expire is kept");
+
+        let apex = apex();
+        let mut zones = BTreeMap::from([(apex.clone(), Held { tries: 4, ..zone })]);
+        let (wakes, _woken) = mpsc::channel();
+        expire(&mut zones, 11_000, &wakes);
+        let expired = &zones[&apex];
+        assert!(expired.version.is_none());
+        assert_eq!((expired.next, expired.tries), (11_000, 0));
+    }
+
+    /// A zone read from disk with its refresh past its expire is refreshed at the expire.
+    #[test]
+    fn a_zone_read_from_disk_is_refreshed_no_later_than_its_expire() {
+        use super::adopt;
+        use super::disk::dir_of;
+
+        let dir = tempfile::tempdir().unwrap();
+        let held = held_expiring(dir.path(), 1000);
+        let (zone, kept) = held.version.unwrap();
+        Disk::new(dir_of(dir.path(), &apex()))
+            .full(&zone, kept)
+            .unwrap();
+        let read = adopt(&apex(), Vec::new(), dir.path(), (500, 0));
+        assert_eq!((read.version.is_some(), read.next), (true, 1000));
     }
 
     /// Knot `zone_bootstrap_next`: a zone without a version is tried again sooner than its SOA would say, which it
