@@ -44,6 +44,17 @@ fn s5_4_a_round_trip() {
     assert_eq!(verifier.finish(), Ok(()));
 }
 
+/// A message is signed with the room of its TSIG record, not of the longest message: its buffer stays small.
+#[test]
+fn a_signed_message_does_not_grow_its_buffer_to_the_longest_message() {
+    let key = capture_key();
+    let mut request = query(0x1234, "example.org.");
+    let len = request.len();
+    sign_request(&key, &mut request, T).expect("room");
+    assert!(request.len() > len);
+    assert!(request.capacity() < 4096, "{}", request.capacity());
+}
+
 /// The MAC an exchange keeps for the response of a request is the request'"'"'s own (RFC 8945 §5.3.1).
 #[test]
 fn s5_3_1_the_request_mac_is_the_one_signed() {
