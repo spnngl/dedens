@@ -242,8 +242,22 @@ async fn wait<N: Io>(
     }
 }
 
+/// How long an UPDATE waits for the thread reloading to make it (D216): the thread makes the updates one at a
+/// time, between downloads of lists and reloads. Past it the client has SERVFAIL, as when the thread is gone: the
+/// update may still be made, and the client's prerequisites tell (RFC 2136 §3.2).
+const UPDATE_WAIT: Duration = Duration::from_secs(30);
+
+/// The RCODE `made` gives within `wait` of now: SERVFAIL when it does not, or when the thread that makes it is gone.
+async fn made_within<N: Io>(io: &N, made: flume::Receiver<Rcode>, wait: Duration) -> Rcode {
+    match io.timeout_at(io.now() + wait, made.recv_async()).await {
+        Ok(Ok(rcode)) => rcode,
+        Ok(Err(_)) | Err(_) => Rcode::SERVFAIL,
+    }
+}
+
 /// Hands `deliver` the reply to `updating`, from `pipeline`, once the thread reloading made it (D216), copied out
-/// of the thread's buffer: the RCODE it made, SERVFAIL when it is gone, REFUSED with EDE 14 when too many wait.
+/// of the thread's buffer: the RCODE it made, SERVFAIL when it is gone or too late, REFUSED with EDE 14 when too
+/// many wait.
 async fn update<N: Io>(
     thread: &Thread<N>,
     pipeline: &Pipeline,
@@ -254,7 +268,7 @@ async fn update<N: Io>(
     let asked =
         (thread.current.updates()).ask(Arc::clone(updating.zone()), updating.update().clone());
     let (rcode, error) = match asked {
-        Ok(made) => (made.recv_async().await.unwrap_or(Rcode::SERVFAIL), None),
+        Ok(made) => (made_within(&thread.io, made, UPDATE_WAIT).await, None),
         Err(refused) => refused,
     };
     let reply = {
@@ -495,12 +509,40 @@ mod tests {
     use futures_util::future::{join, join_all};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    use super::{Ask, CASE_MISMATCHES, Causes, ClientError, answer, describe, target};
+    use super::{Ask, CASE_MISMATCHES, Causes, ClientError, answer, describe, made_within, target};
     use crate::flights::Key;
     use crate::lists::Store;
     use crate::reload::Current;
     use crate::serve::tests::example_com_a;
     use crate::serve::{PARKED, Thread};
+
+    /// D216: an UPDATE waits for the RCODE made, and no longer than it is told to: SERVFAIL past it, and when the
+    /// thread that makes it is gone.
+    #[test]
+    fn an_update_is_waited_for_a_while() {
+        let wait = Duration::from_millis(50);
+        Runtime::new().expect("a runtime").block_on(async {
+            let (sender, made) = flume::bounded(1);
+            sender.send(Rcode::NXDOMAIN).expect("room");
+            assert_eq!(made_within(&Compio, made, wait).await, Rcode::NXDOMAIN);
+            let (sender, made) = flume::bounded::<Rcode>(1);
+            let before = Instant::now();
+            assert_eq!(made_within(&Compio, made, wait).await, Rcode::SERVFAIL);
+            assert!(before.elapsed() >= wait, "waited {:?}", before.elapsed());
+            drop(sender);
+            let (sender, made) = flume::bounded::<Rcode>(1);
+            drop(sender);
+            let before = Instant::now();
+            assert_eq!(
+                made_within(&Compio, made, Duration::from_secs(60)).await,
+                Rcode::SERVFAIL
+            );
+            assert!(
+                before.elapsed() < Duration::from_secs(5),
+                "gone: not waited for"
+            );
+        });
+    }
 
     /// D42: a server that fails on our side, here a QUIC one at an unspecified address, which QUIC will not dial,
     /// gives the query up with SERVFAIL, the next server not asked; a server that does not answer passes the query

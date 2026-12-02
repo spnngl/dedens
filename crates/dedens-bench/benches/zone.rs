@@ -15,8 +15,8 @@ use dedens_dnssec::denial::hashed_owner;
 use dedens_proto::edns::{Edns, EdnsFlags};
 use dedens_proto::rdata::RData;
 use dedens_proto::{
-    Flags, Header, Message, Name, Nsec3HashAlgorithm, Question, Record, RecordType, ZoneEntry,
-    ZoneReader,
+    Class, Flags, Header, Message, Name, Nsec3HashAlgorithm, Opcode, Question, Record, RecordType,
+    Ttl, Update, ZoneEntry, ZoneReader,
 };
 use dedens_zone::{Changeset, Dnssec, Limits, Source, Zone};
 use divan::Bencher;
@@ -93,6 +93,30 @@ fn apply_nsec3(bencher: Bencher<'_, '_>) {
         black_box(&zone)
             .apply(black_box(&changeset), &limits)
             .expect("applies")
+    });
+}
+
+/// `Zone::update` (D216) of an UPDATE adding an address to `h4000.example.`, on the zone of [`load_dedens`], about
+/// 100 000 records: the prerequisites and changes made, the SOA serial raised, then `Zone::apply` of the changeset,
+/// so a copy of the zone. The cost of each UPDATE of a zone of that size, before the zone is saved (D216).
+#[divan::bench]
+fn update_dedens(bencher: Bencher<'_, '_>) {
+    let origin = Name::from_labels([b"example".as_slice()]).expect("a name");
+    let zone = loaded(origin.clone(), &zone(ZONE_HOSTS));
+    let mut message = Message::query(1, Question::new(origin, RecordType::SOA));
+    message.header.opcode = Opcode::UPDATE;
+    message.authority.push(Record::new(
+        DATA.parse().expect("a name"),
+        Class::IN,
+        Ttl::from_wire(300),
+        &RData::A(Ipv4Addr::new(192, 0, 2, 200)),
+    ));
+    let update = Update::read(message).expect("an update");
+    let limits = Limits::default();
+    bencher.bench_local(|| {
+        black_box(&zone)
+            .update(black_box(&update), &limits)
+            .expect("made")
     });
 }
 
