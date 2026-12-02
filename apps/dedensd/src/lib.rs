@@ -439,7 +439,9 @@ fn dirs<'a>(
         .into_iter()
         .collect();
     let mut roots = downloads.roots_dirs();
-    roots.push(&downloads.state_dir);
+    if !roots.contains(&downloads.state_dir.as_path()) {
+        roots.push(&downloads.state_dir);
+    }
     if secondaries.is_empty() {
         roots.push(zones);
     } else {
@@ -543,6 +545,9 @@ mod tests {
             dirs(&urls, zones),
             (vec![("downloads.dir", lists)], vec![state, zones])
         );
+        // Already among the root files' directories (the followed anchors): not made twice.
+        let followed = build("    type: recurse\n    dnssec: validate\n");
+        assert_eq!(dirs(&followed, zones), (vec![], vec![state, zones]));
         let secondary = build(
             "    type: authoritative\n    zones:\n      - {name: example, secondary: {primaries: [{address: '192.0.2.53'}]}}\n",
         );
