@@ -364,29 +364,30 @@ async fn send<N: Io>(
     seal: impl Fn(&[u8]) -> Option<Vec<u8>>,
     deadline: Instant,
 ) -> bool {
-    let kind = if transfer.incremental() {
-        "ixfr"
-    } else {
-        "axfr"
-    };
-    let count = |outcome: &'static str| {
+    // The kind read at each count: an IXFR whose changes do not condense becomes the zone at its first message.
+    let count = |transfer: &Transfer, outcome: &'static str| {
+        let kind = if transfer.incremental() {
+            "ixfr"
+        } else {
+            "axfr"
+        };
         metrics::counter!(TRANSFERS_TOTAL, "type" => kind, "outcome" => outcome).increment(1);
     };
     let Some(_turn) = thread.current.transfers().take(client) else {
         tracing::debug!(%client, "too many transfers: SERVFAIL");
-        count("limited");
+        count(&transfer, "limited");
         return refuse(thread, transfer, (Rcode::SERVFAIL, None), seal, replies);
     };
     loop {
         while replies.full() {
             if wait_room.recv_async().await.is_err() {
-                count("cut");
+                count(&transfer, "cut");
                 return false;
             }
         }
         if thread.io.now() >= deadline {
             tracing::debug!(%client, "transfer past its time: closed");
-            count("cut");
+            count(&transfer, "cut");
             return false;
         }
         let pipeline = thread.pipeline();
@@ -394,18 +395,18 @@ async fn send<N: Io>(
         let framed = match transfer.next(&pipeline, &mut out) {
             Next::Message(len) => seal(&out[..len]),
             Next::Ended => {
-                count("done");
+                count(&transfer, "done");
                 return true;
             }
             Next::Cut => {
                 tracing::debug!(%client, "transfer cut: closed");
-                count("cut");
+                count(&transfer, "cut");
                 return false;
             }
         };
         drop(out);
         if framed.is_some_and(|framed| !replies.queue(framed)) {
-            count("cut");
+            count(&transfer, "cut");
             return false;
         }
     }
