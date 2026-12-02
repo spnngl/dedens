@@ -239,7 +239,7 @@ impl Pipeline {
         self
     }
 
-    /// This pipeline remembering the signed UPDATEs `previous` made, so that a reload does not let a request be
+    /// This pipeline remembering the signed UPDATE requests `previous` made, so that a reload does not let a request be
     /// replayed (D216).
     #[must_use]
     pub fn with_replays_of(mut self, previous: &Self) -> Self {

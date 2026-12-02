@@ -239,7 +239,7 @@ mod tests {
         Record::new(dns(owner), Class::IN, Ttl::from_wire(60), &data)
     }
 
-    /// The RRset of `rtype` at `owner` deleted (RFC 2136 §2.5.2), or the name when `rtype` is 255 (§2.5.3).
+    /// The `RRset` of `rtype` at `owner` deleted (RFC 2136 §2.5.2), or the name when `rtype` is 255 (§2.5.3).
     fn deleting(owner: &str, rtype: u8) -> Record<'static> {
         let wire = [0, 0, rtype, 0, 255, 0, 0, 0, 0, 0, 0];
         let record = Record::from_wire(&wire)

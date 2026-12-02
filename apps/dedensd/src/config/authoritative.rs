@@ -795,31 +795,6 @@ mod tests {
             ),
             (
                 key,
-                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, types: [TXTT]}\n",
-                "`TXTT` is not a record type",
-            ),
-            (
-                key,
-                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner_match: equal}\n",
-                "`owner_match` needs an `owner`",
-            ),
-            (
-                key,
-                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner: zone, owner_names: [a]}\n",
-                "`owner_names` is for `owner: name`",
-            ),
-            (
-                key,
-                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner_names: [a]}\n",
-                "`owner_names` needs `owner: name`",
-            ),
-            (
-                key,
-                "        update:\n          - {networks: ['192.0.2.0/24'], key: k, owner: name}\n",
-                "`owner: name` needs `owner_names`",
-            ),
-            (
-                key,
                 "        notify:\n          - {networks: ['192.0.2.1/24']}\n",
                 "bits set past",
             ),
@@ -876,6 +851,32 @@ mod tests {
             error.contains("`keys` needs an authoritative stage"),
             "{error}"
         );
+    }
+
+    /// D216: the limits of an `update` line that contradict one another, or name nothing, are errors.
+    #[test]
+    fn the_limits_of_an_update_line_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = example(dir.path());
+        let key = "keys:\n  - {name: k, algorithm: hmac-sha256, secret_file: SECRET}\n";
+        let cases = [
+            ("types: [TXTT]", "`TXTT` is not a record type"),
+            ("owner_match: equal", "`owner_match` needs an `owner`"),
+            (
+                "owner: zone, owner_names: [a]",
+                "`owner_names` is for `owner: name`",
+            ),
+            ("owner_names: [a]", "`owner_names` needs `owner: name`"),
+            ("owner: name", "`owner: name` needs `owner_names`"),
+        ];
+        for (limits, expected) in cases {
+            let line = format!(
+                "        update:\n          - {{networks: ['192.0.2.0/24'], key: k, {limits}}}\n"
+            );
+            let text = guarded(dir.path(), &path, key, &line);
+            let error = format!("{:#}", read(&text, &mut Store::default()).unwrap_err());
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 
     /// D211, D115: at most [`MAX_LIST_NETWORKS`] networks a list, [`super::super::tsig::MAX_KEYS`] keys.

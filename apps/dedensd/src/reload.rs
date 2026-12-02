@@ -601,7 +601,9 @@ mod tests {
         updates.connect(reload);
         let zone = std::sync::Arc::new(crate::updates::tests::isi());
         let (first, second) = (
-            updates.ask(zone.clone(), update.clone()).unwrap(),
+            updates
+                .ask(std::sync::Arc::clone(&zone), update.clone())
+                .unwrap(),
             updates.ask(zone, update).unwrap(),
         );
         let state = tempfile::tempdir().unwrap();
@@ -639,7 +641,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, state) = (isi(dir.path()), dir.path().join("state"));
         let mut store = Store::default();
-        let zone = store.zones.zone(&apex(), &path, kept(&state)).unwrap();
+        let zone = store
+            .zones
+            .zone(&apex(), &path, Some(kept(&state)))
+            .unwrap();
         let updates = Updates::default();
         let (reload, wakes) = mpsc::channel();
         updates.connect(reload);
