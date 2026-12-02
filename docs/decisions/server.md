@@ -2999,7 +2999,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   of the `authoritative` stage is transferred from its primaries, kept up to date by the timers of its SOA (RFC 1034
   §4.3.5) and across restarts in `state_dir`, served as a zone file is (D208).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
-    (`file` becomes optional). `address` an IP address, port 53 unless given, neither port 0 nor the unspecified
+    (`file` becomes optional; the settings keep two `Option`s, `file` and `secondary`, one of them checked when the
+    stage is built: an `untagged` or flattened enum would answer "did not match any variant" for a typo in either,
+    and `flatten` voids `deny_unknown_fields`). `address` an IP address, port 53 unless given, neither port 0 nor the unspecified
     address; `key` a name of `keys:` (D211), the
     queries signed with it; at most `MAX_PRIMARIES`, 16 (D115: each costs up to the SOA query's 10 s when a refresh
     fails; Knot, NSD and BIND bound none). A secondary apex is in one stage. Primaries are asked in order, the first
@@ -3009,12 +3011,14 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - One thread, `dedensd-secondaries`, owns every secondary zone: files, timers and transfers, on a compio runtime,
     its task generic over `Io` so that the simulator drives its clock (D182). The thread reloading sends it the zones
     after each configuration built, when it differs from the last told, as each transfer rebuilds one
-    (`Secondaries::configure`; `Key` compares by name, algorithm and secret, in constant time; a zone kept keeps its version and timers, a new one is
-    read from disk, a zone gone is dropped with its refresh, aborted, which frees its slot, its files left and
-    logged: none is deleted, the directory being shared, see below); it sends back each new version, or the end of one
+    (`Secondaries::configure`; `Key` compares by name, algorithm and secret, in constant time; a zone kept keeps
+    its version and timers, a new one is read from disk, a zone gone is dropped with its refresh, aborted, which
+    frees its slot, its files left and logged: none is deleted, the directory being shared, see below); it sends back each new version, or the end of one
     (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
     the last text read, as a rollover does (D200): a version costs a rebuild, a query nothing. `Secondaries::refresh`
-    makes a zone due now: NOTIFY's entry point (step 15). At most `IN_FLIGHT`, 8, refreshes at once (a refresh holds
+    makes a zone due now: NOTIFY's entry point (step 15), whose NOTIFY during a refresh marks the zone due again at
+    its end, or the change it announces waits for the next refresh (NSD keeps the notified serial while a transfer
+    runs, `soa_notified`, `xfrd.c`). At most `IN_FLIGHT`, 8, refreshes at once (a refresh holds
     a connection and an AXFR its zone; Knot runs them on `background-workers`, as many as CPUs, NSD up to
     `xfrd-tcp-max` 128, `options.c`, BIND `transfers-in` 10); the zones due start the oldest `next` first, so that
     the retries overdue at a start go before the new zones. The work on files is synchronous on this thread, no
@@ -3047,8 +3051,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     tried as above.
   - Requests for a zone without a version (closes the TODECIDE on its access lists): the stage routes them by the
     one holder of a name, `Authoritative::access`, which gives the zone or the unavailable apex with its lists
-    (`Authority`). A transfer (AXFR, IXFR) of such a zone is answered SERVFAIL, as a query, before its `transfer`
-    list: Knot checks the contents first (`NS_NEED_ZONE_CONTENTS`, `axfr.c`, `ixfr.c`), and EDE 24 not 14 (Not
+    (`Authority`). A transfer (AXFR, IXFR) of such a zone is answered SERVFAIL, as a query, after its `transfer`
+    list, as Knot (`NS_NEED_ZONE`, `NS_NEED_AUTH`, then `NS_NEED_ZONE_CONTENTS`, `axfr.c`, `ixfr.c`): a client the
+    list does not permit is refused (D211's EDE 18), not told the zone has no contents. The EDE is 24, not 14 (Not
     Ready), which Knot gives only a transfer held back (`axfr.c:144`, `ixfr.c:187`, a frozen zone); an UPDATE is
     refused as for every secondary (above). A NOTIFY goes through the zone's `notify` list and starts a refresh, not
     SERVFAIL: it is what brings a zone its first version (Knot's `notify.c` asks no contents). The sending of
@@ -3067,10 +3072,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     kept all the same: the journal is derived data), served until its expire, refreshed at
     its refresh; past its expire, or a file that does not read, the zone is transferred again. A `.part` file a
     killed write left is removed at that read, text or not. The directory is `0700` made or found (a new one synced
-    into its parent), and `state_dir/zones` made and checked writable as the user `dedensd` drops to (amends D122)
-    whenever privileges are dropped, whatever the zones, so that a secondary added by a reload finds it (the
-    one entry `secondary::dir`, which `privileges::prepare` shares with the downloads' directory: made when missing,
-    left as is, whoever owns it, when it exists); the `state_dir` of the first configuration with a secondary is
+    into its parent), and `state_dir/zones` made for the user `dedensd` drops to (amends D122) whenever privileges
+    are dropped, whatever the zones, so that a secondary added by a reload finds it (the one entry
+    `secondary::dir`, which `privileges::prepare` shares with the downloads' directory: made when missing, left as
+    is, whoever owns it, when it exists), and checked writable by it, an error at start, only if the start
+    configuration has a secondary; else warned of, as D128 does. `state_dir` is made for the user before it (it is a
+    directory of root files, D128), or `prepare` would make it as root, with the parents it makes, and the user
+    could not write the root anchors' state there; the `state_dir` of the first configuration with a secondary is
     taken, a changed one after that takes a restart for them, warned once per directory.
   - Transfer limits (closes the TODECIDE of D210, amends D210): every secondary uses `transfer::Limits::default()`.
     The primaries are the operator's, trusted with one transfer's memory; `IN_FLIGHT` bounds how many at once. The
