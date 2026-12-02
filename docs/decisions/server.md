@@ -3017,8 +3017,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - History (amends D204): `dedensd` diffs each zone a reload changes against the version it replaces (D207's
     `Zone::diff`) and keeps the changesets in memory, `History::DEPTH` 20 deep (Knot's `journal-max-depth`) and
     never more records than the zone (BIND's `max-ixfr-ratio` 100%: past it the zone is the shorter answer). A
-    reload whose difference is not a changeset (serial not ahead, D207) starts the history again; a restart loses it
-    (docs/TODECIDE.md, "The history of a zone across restarts"), and an IXFR then gets the zone whole. `Zone::transfer_records` walks a zone from any
+    reload whose difference is not a changeset (serial not ahead, D207) starts the history again, with a warning
+    when the records changed and the serial did not (secondaries would keep the old zone); one whose zone is equal
+    to the version it replaces (a file touched, a comment) keeps it. A zone replaced without a changeset (an UPDATE,
+    a secondary zone) falls back to AXFR until it records one. A restart loses the
+    history (docs/TODECIDE.md, "The history of a zone across restarts"), and an IXFR then gets the zone whole. `Zone::transfer_records` walks a zone from any
     `At` for the stream to resume, the apex SOA aside and its signatures within; occluded names and glue are
     transferred (RFC 5936 §3.5: MUST).
   - Messages (RFC 5936 §2.2.1): each made by `Transfer::next` when the connection has room for it, from the

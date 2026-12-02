@@ -233,13 +233,22 @@ impl Held {
     }
 }
 
-/// `history`, the changes that led to `old`, with those from `old` to `new`; none when `new` is no next version
-/// of `old`, its serial not ahead: an IXFR from before then gets the zone whole (RFC 1995 §4).
+/// `history`, the changes that led to `old`, with those from `old` to `new`; `history` as it is when `new` is `old`
+/// again (a file touched or rewritten the same); none when `new` is no next version of `old`, its serial not ahead:
+/// an IXFR from before then gets the zone whole (RFC 1995 §4). A zone whose records changed and serial did not is the
+/// publisher's mistake, which no secondary can follow (RFC 1034 §4.3.5): a warning.
 fn changes(apex: &Name<'static>, old: &Zone, new: &Zone, history: History) -> History {
+    if old == new {
+        return history;
+    }
     match Zone::diff(old, new) {
         Ok(changeset) => history.with(changeset, new.record_count()),
         Err(error) => {
-            tracing::info!(zone = %apex, %error, "zone changed with no difference IXFR can send");
+            if old.soa().serial == new.soa().serial {
+                tracing::warn!(zone = %apex, serial = new.soa().serial, "zone changed, its serial did not: secondaries keep the old one, IXFR history reset");
+            } else {
+                tracing::info!(zone = %apex, %error, "zone changed with no difference IXFR can send");
+            }
             History::default()
         }
     }
@@ -537,6 +546,71 @@ mod tests {
         let changed = held.zone(&apex(), &path).unwrap();
         assert!(!Arc::ptr_eq(&first, &changed), "loaded again");
         assert_eq!(changed.record_count(), first.record_count() + 1);
+    }
+
+    /// What `held` has for the zone of `path` and `apex()`: how many changes its IXFR history holds.
+    fn changes_held(held: &Held, path: &Path) -> usize {
+        held.history(&apex(), path).len()
+    }
+
+    /// Rewrites the zone file at `path` and the file it includes: serial 20 becomes `serial`, and `added` is a
+    /// record more in the mailboxes.
+    fn rewrite(dir: &Path, path: &Path, serial: u32, added: &str) {
+        let text = fs::read_to_string(path).unwrap();
+        let text = text.replace("20     ; SERIAL", &format!("{serial}     ; SERIAL"));
+        fs::write(path, text).unwrap();
+        let mut mailboxes = fs::read_to_string(dir.join("mailboxes.zone")).unwrap();
+        mailboxes.push_str(added);
+        fs::write(dir.join("mailboxes.zone"), mailboxes).unwrap();
+    }
+
+    /// A reload whose serial went up adds its changes to the history; one whose files changed and whose zone did
+    /// not (a comment, a blank line) keeps it; one whose zone changed and serial did not resets it, with a warning.
+    #[test]
+    fn a_reload_keeps_the_history_unless_the_zone_changed_without_its_serial() {
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = isi(dir.path());
+            let mut held = Held::default();
+            held.zone(&apex(), &path).unwrap();
+            assert_eq!(changes_held(&held, &path), 0);
+            rewrite(dir.path(), &path, 21, "ADDED MB F.ISI.ARPA.\n");
+            held.zone(&apex(), &path).unwrap();
+            assert_eq!(changes_held(&held, &path), 1);
+            // Only a comment more: the zone is the same, the files are not.
+            rewrite(dir.path(), &path, 21, "; nothing more\n");
+            held.zone(&apex(), &path).unwrap();
+            assert_eq!(changes_held(&held, &path), 1, "kept");
+            assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains("WARN"));
+            // A record more, the serial the same.
+            rewrite(dir.path(), &path, 21, "ADDED2 MB F.ISI.ARPA.\n");
+            held.zone(&apex(), &path).unwrap();
+            assert_eq!(changes_held(&held, &path), 0, "reset");
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("its serial did not"), "{log}");
     }
 
     #[test]
