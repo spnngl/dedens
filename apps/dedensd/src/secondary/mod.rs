@@ -117,12 +117,17 @@ impl Secondaries {
         }
     }
 
+    /// Whether the thread runs on the files of another `state_dir` than `state_dir`.
+    fn moved(&self, state_dir: &Path) -> bool {
+        self.commands.is_some() && dir(state_dir) != self.zones
+    }
+
     /// The secondary zones are now `secondaries`, of a configuration whose `state_dir` is `state_dir`: those new to
     /// the thread are read from their files, those no longer there dropped. The thread starts with the first; one
     /// that cannot start is logged, and tried again at the next call. Once it runs, the files stay in the
     /// `state_dir` of the start.
     pub(crate) fn configure(&mut self, state_dir: &Path, secondaries: Vec<Secondary>) {
-        if self.commands.is_some() && dir(state_dir) != self.zones {
+        if self.moved(state_dir) {
             tracing::warn!("changes to `state_dir` take a restart for the secondary zones");
         }
         if self.commands.is_none() && !secondaries.is_empty() {
@@ -583,7 +588,9 @@ mod tests {
 
     use super::disk::{Disk, Kept};
     use super::timers::bootstrap_at;
-    use super::{BTreeMap, Held, IN_FLIGHT, Outcome, expire, refreshed_zone, soonest, start};
+    use super::{
+        BTreeMap, Held, IN_FLIGHT, Outcome, Secondaries, expire, refreshed_zone, soonest, start,
+    };
     use crate::rollover::Wake;
 
     /// The apex of the zone of RFC 4035 Appendix A.
@@ -613,6 +620,17 @@ mod tests {
     /// The timers of the version of `zone`.
     fn kept(zone: &Held) -> Kept {
         zone.version.as_ref().map(|(_, kept)| *kept).unwrap()
+    }
+
+    /// A new `state_dir` takes a restart once the thread runs, and is taken as is before (D215).
+    #[test]
+    fn a_new_state_dir_is_told_only_once_the_thread_runs() {
+        let (wakes, _) = mpsc::channel();
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        assert!(!secondaries.moved(Path::new("/b")));
+        secondaries.commands = Some(flume::unbounded().0);
+        assert!(!secondaries.moved(Path::new("/a")));
+        assert!(secondaries.moved(Path::new("/b")));
     }
 
     /// RFC 1034 §4.3.5: a primary that answered sets the refresh, one that did not the retry, each 90 to 100% of

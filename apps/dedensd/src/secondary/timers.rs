@@ -119,8 +119,9 @@ mod tests {
         assert_eq!(short.retry_at(100, 0), 100 + MIN_RETRY);
         assert_eq!(short.expire_at(100), 100 + MIN_EXPIRE);
         let long = Intervals::of(&soa(u32::MAX, u32::MAX, u32::MAX));
-        assert_eq!(long.refresh_at(0, 0), MAX_REFRESH / 10 * 9);
-        assert_eq!(long.retry_at(0, MAX_RETRY / 10 - 1), MAX_RETRY - 1);
+        // Literals, not the constants: a mutated constant would pass on both sides.
+        assert_eq!(long.refresh_at(0, 0), 2_419_200 / 10 * 9);
+        assert_eq!(long.retry_at(0, 1_209_600 / 10 - 1), 1_209_600 - 1);
         assert_eq!(long.expire_at(0), u64::from(u32::MAX));
     }
 
