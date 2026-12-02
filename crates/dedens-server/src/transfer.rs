@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::iter;
+use std::mem;
 use std::sync::Arc;
 
 use dedens_proto::edns::{Edns, EdnsOption, ExtendedError, InfoCode};
@@ -79,9 +80,10 @@ impl History {
         self.changesets.is_empty()
     }
 
-    /// The one changeset from the version of `serial` to that of `tip`, condensed (RFC 1995 §6); `None` when the
-    /// history does not end at `tip` or has no changeset from `serial`.
-    pub(crate) fn since(&self, serial: Serial, tip: Serial) -> Option<Changeset> {
+    /// The changesets from the version of `serial` to that of `tip`, shared, not copied: a transfer condenses them
+    /// (RFC 1995 §6) once its connection took its turn ([`Transfer::next`]). At least one; `None` when the history
+    /// does not end at `tip` or has no changeset from `serial`.
+    pub(crate) fn since(&self, serial: Serial, tip: Serial) -> Option<Vec<Arc<Changeset>>> {
         if self.tip() != Some(tip) {
             return None;
         }
@@ -89,10 +91,24 @@ impl History {
             .changesets
             .iter()
             .position(|changeset| changeset.from_serial() == serial)?;
-        let mut changes = self.changesets.iter().skip(at).map(|c| Changeset::clone(c));
-        let first = changes.next()?;
-        changes.try_fold(first, Changeset::condense).ok()
+        Some(self.changesets.iter().skip(at).map(Arc::clone).collect())
     }
+}
+
+/// The one changeset that does what `changesets`, consecutive, do (RFC 1995 §6); none when they are not, or
+/// when there are none. The only one is shared, not copied.
+fn condensed(changesets: Vec<Arc<Changeset>>) -> Option<Arc<Changeset>> {
+    let mut rest = changesets.into_iter();
+    let first = rest.next()?;
+    let mut rest = rest.peekable();
+    if rest.peek().is_none() {
+        return Some(first);
+    }
+    rest.try_fold(Changeset::clone(&first), |sofar, next| {
+        sofar.condense(Changeset::clone(&next))
+    })
+    .ok()
+    .map(Arc::new)
 }
 
 /// The records of `changeset`, its SOA records aside.
@@ -107,7 +123,11 @@ enum Body {
     Zone,
     /// IXFR: the new SOA, the old SOA and the records removed, the new SOA and the records added, the new SOA (RFC
     /// 1995 §4).
-    Changes(Changeset),
+    Changes(Arc<Changeset>),
+    /// IXFR whose changesets are not yet condensed into [`Body::Changes`]: the first [`Transfer::next`] does, once
+    /// the connection took the transfer's turn (D214), and sends the zone instead when they do not condense. At
+    /// least one.
+    Pending(Vec<Arc<Changeset>>),
 }
 
 /// The record a transfer sends next.
@@ -160,12 +180,12 @@ impl Transfer {
     /// The transfer of `zone` to the request of `header` and `question`, with `edns` in each message.
     pub(crate) fn new(
         zone: Arc<Zone>,
-        changes: Option<Changeset>,
+        changes: Option<Vec<Arc<Changeset>>>,
         (header, question): (Header, Question<'static>),
         edns: Option<Edns<'static>>,
     ) -> Self {
         let (body, cursor) = match changes {
-            Some(changes) => (Body::Changes(changes), Cursor::Change(0)),
+            Some(changes) => (Body::Pending(changes), Cursor::Change(0)),
             None => (Body::Zone, Cursor::Opening),
         };
         Self {
@@ -196,10 +216,11 @@ impl Transfer {
         &self.zone
     }
 
-    /// Whether the transfer sends the changes since the client's version (IXFR, RFC 1995 §4), not the zone.
+    /// Whether the transfer sends the changes since the client's version (IXFR, RFC 1995 §4), not the zone: as
+    /// made, for the first [`Transfer::next`] sends the zone if the changes do not condense.
     #[must_use]
     pub const fn incremental(&self) -> bool {
-        matches!(self.body, Body::Changes(_))
+        matches!(self.body, Body::Changes(_) | Body::Pending(_))
     }
 
     /// Writes the next message into `out`, at least [`MAX_MESSAGE_LEN`] bytes for a record of any length to fit.
@@ -211,6 +232,12 @@ impl Transfer {
     pub fn next(&mut self, pipeline: &Pipeline, out: &mut [u8]) -> Next {
         if self.cursor == Cursor::Done {
             return Next::Ended;
+        }
+        if let Body::Pending(pending) = mem::replace(&mut self.body, Body::Zone) {
+            match condensed(pending) {
+                Some(changes) => self.body = Body::Changes(changes),
+                None => self.cursor = Cursor::Opening,
+            }
         }
         let now = match &self.signer {
             Some(signer) => match pipeline.signing_time(signer.key()) {
@@ -393,9 +420,117 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use dedens_proto::rdata::RData;
-    use dedens_proto::{Class, Name, Ttl};
+    use dedens_proto::{Class, Name, RecordType, Ttl};
+    use dedens_zone::{Limits, Source};
 
     use super::*;
+
+    /// The zone of RFC 1035 §5.3.
+    fn isi() -> Arc<Zone> {
+        let text = std::fs::read(dedens_testkit::path("zones/rfc1035_isi.zone")).expect("the file");
+        let source = Source {
+            name: "isi",
+            text: &text,
+            default_ttl: Some(Ttl::from_wire(3600)),
+        };
+        let mut include = |_: &str| {
+            std::fs::read(dedens_testkit::path("zones/rfc1035_isi_mailboxes.zone"))
+                .map_err(|e| e.to_string())
+        };
+        let origin = "isi.edu.".parse().expect("a name");
+        let loaded = Zone::load(origin, source, &mut include, &Limits::default());
+        Arc::new(loaded.expect("a zone").zone)
+    }
+
+    /// The SOA of `zone` at `serial`, its primary the root when `odd`.
+    fn soa(zone: &Zone, serial: u32, odd: bool) -> Record<'static> {
+        let mut soa = zone.soa().clone();
+        soa.serial = serial;
+        if odd {
+            soa.mname = Name::root();
+        }
+        let data = RData::Soa(soa);
+        Record::new(zone.apex().clone(), zone.class(), zone.soa_ttl(), &data)
+    }
+
+    /// The changesets of serial 1 to 2 and 2 to 3, the second starting from another SOA than the first ends at
+    /// when `odd`, each adding a record.
+    fn changesets(zone: &Zone, odd: bool) -> [Changeset; 2] {
+        let added = |n: u8| {
+            let data = RData::A(Ipv4Addr::new(192, 0, 2, n));
+            vec![Record::new(
+                zone.apex().clone(),
+                zone.class(),
+                Ttl::from_wire(60),
+                &data,
+            )]
+        };
+        [
+            Changeset::new(soa(zone, 1, false), soa(zone, 2, false), vec![], added(1)),
+            Changeset::new(soa(zone, 2, odd), soa(zone, 3, false), vec![], added(2)),
+        ]
+        .map(|changeset| changeset.expect("a changeset"))
+    }
+
+    fn ixfr(zone: &Arc<Zone>, changes: Option<Vec<Arc<Changeset>>>) -> Transfer {
+        let question = Question::new(zone.apex().clone(), RecordType::IXFR);
+        let request = (Header::default(), question);
+        Transfer::new(Arc::clone(zone), changes, request, None)
+    }
+
+    #[test]
+    fn the_history_gives_its_changesets_shared_not_copied() {
+        let zone = isi();
+        let [first, second] = changesets(&zone, false);
+        let history = History::default().with(first, 100).with(second, 100);
+        let since = |serial: u32| history.since(Serial::new(serial), Serial::new(3));
+        let shared = since(1).expect("both");
+        assert_eq!(shared.len(), 2);
+        assert!(Arc::ptr_eq(&shared[0], &history.changesets[0]));
+        assert!(Arc::ptr_eq(&shared[1], &history.changesets[1]));
+        assert_eq!(since(2).expect("the second").len(), 1);
+        assert!(since(3).is_none());
+        assert!(history.since(Serial::new(1), Serial::new(2)).is_none());
+    }
+
+    #[test]
+    fn the_changesets_are_condensed_by_the_first_message_not_before() {
+        let zone = isi();
+        let [first, second] = changesets(&zone, false);
+        let pending = vec![Arc::new(first), Arc::new(second)];
+        let mut transfer = ixfr(&zone, Some(pending));
+        assert!(matches!(&transfer.body, Body::Pending(p) if p.len() == 2));
+        let mut out = vec![0; MAX_MESSAGE_LEN];
+        assert!(matches!(
+            transfer.next(&Pipeline::new(vec![]), &mut out),
+            Next::Message(_)
+        ));
+        let Body::Changes(changes) = &transfer.body else {
+            unreachable!("not condensed: {:?}", transfer.body);
+        };
+        assert_eq!(
+            (changes.from_serial(), changes.to_serial()),
+            (Serial::new(1), Serial::new(3))
+        );
+        assert_eq!(changes.added().len(), 2);
+    }
+
+    #[test]
+    fn changesets_that_do_not_condense_send_the_zone() {
+        let zone = isi();
+        let [first, second] = changesets(&zone, true);
+        let pending = vec![Arc::new(first), Arc::new(second)];
+        let mut transfer = ixfr(&zone, Some(pending));
+        assert!(transfer.incremental());
+        let mut out = vec![0; MAX_MESSAGE_LEN];
+        let Next::Message(len) = transfer.next(&Pipeline::new(vec![]), &mut out) else {
+            unreachable!("no message");
+        };
+        assert!(!transfer.incremental());
+        let message = Message::decode(&out[..len]).expect("a message").message;
+        assert_eq!(message.answer.len(), zone.record_count() + 1);
+        assert_eq!(message.answer[0], zone.soa_record());
+    }
 
     /// `count` A records of the root, each at least 16 bytes in a message: 12 and its 4 of RDATA.
     fn addresses(count: u32) -> Vec<(Record<'static>, Cursor)> {
