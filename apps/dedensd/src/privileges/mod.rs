@@ -199,12 +199,13 @@ pub(crate) fn resolve(identity: Option<&Identity>) -> anyhow::Result<Plan> {
 }
 
 /// The drop `plan` decided, after every socket is bound and every file read at start that needs it; it creates what
-/// the dropped user must write first ([`os::prepare`]), and logs it. `written` are the directories the user writes,
-/// each with the setting naming it: that of the lists to download, if the configuration has any (one that `urls`
-/// adds at a reload needs a directory the user can write already), and that of the zones' files, `state_dir/zones`
-/// (D215), always: a secondary a reload adds needs it written already. `roots` are
-/// the directories of the root files (D128), made for the user too; one that cannot be is warned of only: its copy,
-/// or the bundled one, serves.
+/// the dropped user must write first ([`prepare_all`]), and logs it. `written` are the directories the user must
+/// write, each with the setting naming it: that of the lists to download, if the configuration has any (one that
+/// `urls` adds at a reload needs a directory the user can write already), and that of the zones' files,
+/// `state_dir/zones`, if the start configuration has a secondary (D215). `roots` are the directories the user may
+/// write, made for it too, first: those of the root files (D128), `state_dir`, and the zones' files' directory when
+/// no secondary needs it (a secondary a reload adds finds it written already); one that cannot be is warned of only:
+/// the copy of a root file, or the bundled one, serves.
 ///
 /// # Errors
 ///
@@ -226,14 +227,7 @@ pub(crate) fn apply(plan: Plan, written: &[(&str, &Path)], roots: &[&Path]) -> a
             );
         }
         Plan::Drop { user, gid } => {
-            for (_, dir) in written {
-                os::prepare(dir, user.uid, gid)?;
-            }
-            for dir in roots {
-                if let Err(error) = os::prepare(dir, user.uid, gid) {
-                    tracing::warn!(dir = %dir.display(), error = format!("{error:#}"), "the directory of a root file not made (D128)");
-                }
-            }
+            prepare_all(written, roots, |dir| os::prepare(dir, user.uid, gid))?;
             os::drop_to(&user, gid)?;
             for (setting, dir) in written {
                 tempfile::tempfile_in(dir).with_context(|| {
@@ -253,6 +247,26 @@ pub(crate) fn apply(plan: Plan, written: &[(&str, &Path)], roots: &[&Path]) -> a
         }
     }
     Ok(())
+}
+
+/// Makes with `prepare` the directories `roots`, then `written`, as [`apply`] says. The order matters: a `roots`
+/// directory is made first, its own, for `state_dir` is the parent of the zones' directory, which `prepare` would
+/// otherwise make as root, with its parents, and leave the user unable to write the root files' state there.
+///
+/// # Errors
+///
+/// `prepare` failing on a `written` directory.
+fn prepare_all(
+    written: &[(&str, &Path)],
+    roots: &[&Path],
+    mut prepare: impl FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for dir in roots {
+        if let Err(error) = prepare(dir) {
+            tracing::warn!(dir = %dir.display(), error = format!("{error:#}"), "a directory the user may write not made (D128)");
+        }
+    }
+    written.iter().try_for_each(|(_, dir)| prepare(dir))
 }
 
 /// The value of the field `name` of a `/proc/PID/status` text.
@@ -556,5 +570,47 @@ mod tests {
         assert!(alone("Name:\tdedensd\nThreads:\t1\n"));
         assert!(!alone("Name:\tdedensd\nThreads:\t3\n"));
         assert!(alone("Name:\tdedensd\n"));
+    }
+
+    /// D122, D128, D215: the `roots` directories are made before the `written` ones, so that `state_dir` is made
+    /// for the user, not as root by the zones' directory under it; one that cannot be is skipped, a `written` one
+    /// that cannot be ends the preparation.
+    #[test]
+    fn the_roots_are_prepared_before_the_written_directories() {
+        let (state, zones, lists) = (
+            Path::new("/state"),
+            Path::new("/state/zones"),
+            Path::new("/lists"),
+        );
+        let mut made = Vec::new();
+        prepare_all(
+            &[("downloads.dir", lists), ("state_dir", zones)],
+            &[state],
+            |dir| {
+                made.push(dir.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(made, [state, lists, zones]);
+        let refused = |dir: &Path| -> anyhow::Result<()> {
+            if dir == lists {
+                bail!("refused");
+            }
+            Ok(())
+        };
+        let mut tried = Vec::new();
+        let error = prepare_all(
+            &[("downloads.dir", lists), ("state_dir", zones)],
+            &[lists, state],
+            |dir| {
+                tried.push(dir.to_path_buf());
+                refused(dir)
+            },
+        )
+        .unwrap_err();
+        // The root `lists` is warned of and skipped; the written `lists` ends it before `zones`.
+        assert_eq!(tried, [lists, state, lists]);
+        assert_eq!(error.to_string(), "refused");
     }
 }
