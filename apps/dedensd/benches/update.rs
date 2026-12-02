@@ -104,10 +104,12 @@ fn update_dedensd(bencher: Bencher<'_, '_>) {
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("a timeout");
     let mut reply = [0_u8; 512];
-    bencher.with_inputs(|| update(&key)).bench_local_values(|wire| {
-        socket.send(&wire).expect("sent");
-        let len = socket.recv(&mut reply).expect("a reply");
-        let reply = Message::decode(&reply[..len]).expect("a message").message;
-        assert_eq!(reply.rcode(), Rcode::NOERROR);
-    });
+    bencher
+        .with_inputs(|| update(&key))
+        .bench_local_values(|wire| {
+            socket.send(&wire).expect("sent");
+            let len = socket.recv(&mut reply).expect("a reply");
+            let reply = Message::decode(&reply[..len]).expect("a message").message;
+            assert_eq!(reply.rcode(), Rcode::NOERROR);
+        });
 }

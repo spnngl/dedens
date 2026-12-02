@@ -195,7 +195,11 @@ fn rfc8945_s5_2_3_a_signed_update_seen_is_not_admitted_again() {
     for now in [time, time + 100, time + 300] {
         let (step, reply) = step(&server(now).with_replays_of(&pipeline), &request, transport);
         assert!(matches!(step, Step::Reply(_)), "{step:?}");
-        assert_eq!(decode(&reply).rcode(), Rcode::NXRRSET, "the RCODE of the first");
+        assert_eq!(
+            decode(&reply).rcode(),
+            Rcode::NXRRSET,
+            "the RCODE of the first"
+        );
         let mut verifier = ResponseVerifier::new(&key, record.tsig.mac());
         assert_eq!(
             verifier.verify(&reply, now).ok(),
@@ -253,10 +257,7 @@ fn d216_the_requests_remembered_are_bounded_per_key() {
         step(&pipeline, &resigned(&request, 1024, time), transport).0,
         Step::Drop
     ));
-    assert!(matches!(
-        step(&pipeline, &first, transport).0,
-        Step::Drop
-    ));
+    assert!(matches!(step(&pipeline, &first, transport).0, Step::Drop));
     assert!(matches!(
         step(&pipeline, &resigned(&request, 1025, time), transport).0,
         Step::Update(_)

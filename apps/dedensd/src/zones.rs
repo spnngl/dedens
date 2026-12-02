@@ -131,7 +131,11 @@ impl Kept {
     /// The last version, handed out: it is of the lineage updates are routed by ([`Kept::served`]).
     fn hand_out(&mut self) -> Arc<Zone> {
         let last = Arc::downgrade(&self.zone);
-        if !self.served.iter().any(|version| Weak::ptr_eq(version, &last)) {
+        if !self
+            .served
+            .iter()
+            .any(|version| Weak::ptr_eq(version, &last))
+        {
             self.served.push(last);
         }
         Arc::clone(&self.zone)
@@ -140,7 +144,9 @@ impl Kept {
     /// Whether `zone` is a version of this zone handed out.
     fn served(&self, zone: &Arc<Zone>) -> bool {
         let zone = Arc::downgrade(zone);
-        self.served.iter().any(|version| Weak::ptr_eq(version, &zone))
+        self.served
+            .iter()
+            .any(|version| Weak::ptr_eq(version, &zone))
     }
 }
 
@@ -290,7 +296,8 @@ impl Held {
                 };
                 let zone = Arc::new(zone);
                 // The versions of before are still served, by the pipelines that have them: the lineage goes on.
-                let mut served = (self.zones.remove(&key)).map_or_else(Vec::new, |kept| kept.served);
+                let mut served =
+                    (self.zones.remove(&key)).map_or_else(Vec::new, |kept| kept.served);
                 served.push(Arc::downgrade(&zone));
                 let kept = Kept {
                     zone: Arc::clone(&zone),
@@ -644,7 +651,10 @@ pub(crate) mod tests {
         let edited = held.zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(edited.soa().serial, 22);
         assert!(edited.node(&name).is_none(), "the update dropped");
-        assert!(state.join("zone").exists(), "what it saved kept until the reading ends");
+        assert!(
+            state.join("zone").exists(),
+            "what it saved kept until the reading ends"
+        );
         held.end();
         assert!(!state.join("zone").exists(), "what it saved too");
         assert!(!state.join("journal").exists());
@@ -738,9 +748,7 @@ pub(crate) mod tests {
         held.end();
         // A reading that failed after it read the zone from another file: both are held, both used.
         held.begin();
-        let second = held
-            .zone(&apex(), &second_file, kept(&state))
-            .unwrap();
+        let second = held.zone(&apex(), &second_file, kept(&state)).unwrap();
         held.zone(&apex(), &first_file, kept(&state)).unwrap();
         assert_eq!(held.update(&update, &first), Ok(true));
         let serials = |held: &Held| {
@@ -917,9 +925,7 @@ pub(crate) mod tests {
             restarted.update(&adding("NEW2.ISI.EDU."), &restored),
             Ok(true)
         );
-        let again = Held::default()
-            .zone(&apex(), &path, kept(&state))
-            .unwrap();
+        let again = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
         assert_eq!(again.soa().serial, 22);
     }
 
@@ -1185,7 +1191,9 @@ pub(crate) mod tests {
             &dir.path().join("mailboxes.zone").display().to_string(),
         ] {
             fs::write(&path, text.replace("mailboxes.zone", name)).unwrap();
-            let error = Held::default().zone(&apex(), &path, plain(&path)).unwrap_err();
+            let error = Held::default()
+                .zone(&apex(), &path, plain(&path))
+                .unwrap_err();
             assert!(
                 format!("{error:#}").contains("the directory of the zone file"),
                 "{error:#}"
@@ -1197,7 +1205,9 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(dir.path().join("mailboxes.zone"), zones.join("link.zone"))
                 .unwrap();
             fs::write(&path, text.replace("mailboxes.zone", "link.zone")).unwrap();
-            let error = Held::default().zone(&apex(), &path, plain(&path)).unwrap_err();
+            let error = Held::default()
+                .zone(&apex(), &path, plain(&path))
+                .unwrap_err();
             assert!(
                 format!("{error:#}").contains("the directory of the zone file"),
                 "{error:#}"
