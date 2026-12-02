@@ -441,3 +441,38 @@ fn a_zone_answers_a_client_the_access_lists_deny_over_dnscrypt() {
         }
     }
 }
+
+/// D214, RFC 8914 §4.22: over `DNSCrypt` on TCP a zone transfer is refused with "Not Supported", to a client the
+/// zone permits: a sealed reply holds one packet, and a transfer streamed through it would arrive cut short.
+#[cfg(feature = "dnscrypt")]
+#[test]
+fn a_transfer_over_dnscrypt_is_refused_not_supported() {
+    use dedens_net::client::Client;
+    use dedens_proto::Transport;
+    use dedens_proto::edns::{Edns, EdnsOption, InfoCode};
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let (example, _) = zones(dir.path());
+    let stages = format!(
+        "pipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n      - {{name: example, file: '{}', transfer: [{{networks: ['127.0.0.0/8']}}]}}\n",
+        example.display()
+    );
+    let resolver = crate::dnscrypt::resolver_of("", "", &stages);
+    let mut query = Message::query(
+        0x0102,
+        Question::new("example.".parse().expect("a name"), RecordType::AXFR),
+    );
+    query.edns = Some(Edns::default());
+    let response =
+        crate::dnscrypt::ask_message(&Client::new(), &resolver.stamp, query, Transport::Tcp)
+            .expect("a reply");
+    let reply = decode(&response.wire);
+    assert_eq!(reply.rcode(), Rcode::REFUSED);
+    assert!(!reply.header.flags.contains(Flags::AA), "{reply:?}");
+    let edns = reply.edns.expect("an OPT record");
+    assert!(
+        matches!(&edns.options[..], [EdnsOption::Ede(e)] if e.code == InfoCode::NOT_SUPPORTED),
+        "{:?}",
+        edns.options
+    );
+}

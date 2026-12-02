@@ -3003,8 +3003,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     NOTAUTH when the pipeline has zones (RFC 5936 §2.2.1; Knot's `NS_NEED_ZONE` in `axfr_process_query` and
     `ixfr_process_query`, NSD's `answer_axfr_ixfr` in `axfr.c`), REFUSED without (D41). A client the list does
     not permit: REFUSED, EDE 18, signed when the request is (D211). An AXFR over UDP (RFC 5936 §4.2: TCP only;
-    BIND's `xfrout.c` FORMERR, Knot's `axfr_process_query` NOTIMP), and either over QUIC, HTTPS, ODoH or CoAP:
-    REFUSED, EDE 21 Not Supported (RFC 9103 §7.8's answer to traffic a server will not take there).
+    BIND's `xfrout.c` FORMERR, Knot's `axfr_process_query` NOTIMP), and either over QUIC, HTTPS, ODoH, CoAP or
+    DNSCrypt over TCP (a sealed reply holds one packet, `Codec::STREAMS`): REFUSED, EDE 21 Not Supported (RFC 9103
+    §7.8's answer to traffic a server will not take there).
   - IXFR (RFC 1995): the client's serial from the SOA in the authority section (FORMERR without one, §3). Not
     behind the zone's (§2), or over UDP whatever the serial: the SOA alone, which tells the client to ask over TCP
     (§4; Knot's `ixfr_process_query`, BIND's `xfrout.c` always, not only when the changes would not fit as §4

@@ -18,6 +18,7 @@ use compio::runtime::JoinHandle;
 use compio::tls::TlsAcceptor;
 use dedens_net::io::{Io, Listener as _, Stream as _};
 use dedens_net::tcp::{Inbound, Outbound, Polled, frame};
+use dedens_proto::edns::InfoCode;
 use dedens_proto::{MAX_MESSAGE_LEN, Rcode, Transport};
 use dedens_server::{Next, Pipeline, Transfer};
 use socket2::Socket;
@@ -49,6 +50,10 @@ pub(super) const TCP_WRITE: Duration = Duration::from_secs(10);
 pub(super) trait Codec: 'static {
     /// What a query leaves for its reply: the keys it was opened under.
     type Context: 'static;
+
+    /// Whether a reply may be any number of messages, each carried whole: a zone transfer streams its messages, and
+    /// a codec that bounds a reply to one packet cuts them short (D214).
+    const STREAMS: bool;
 
     /// Whether the client at `ip` is to get nothing, a connection included, before any work is done for it (D91).
     fn silenced(&self, pipeline: &Pipeline, ip: IpAddr) -> bool;
@@ -97,6 +102,7 @@ struct Plain;
 
 impl Codec for Plain {
     type Context = ();
+    const STREAMS: bool = true;
 
     fn silenced(&self, pipeline: &Pipeline, ip: IpAddr) -> bool {
         pipeline.drops(ip)
@@ -297,17 +303,15 @@ async fn connection<N: Io, C: Codec>(
             Some(Started::Done) => continue,
             Some(Started::Transfer(transfer)) => {
                 let seal = |wire: &[u8]| codec.seal(thread, &context, wire);
-                let deadline = thread.io.now() + TRANSFER_TIME;
-                if send(
-                    thread,
-                    *transfer,
-                    from,
-                    (&replies, &wait_room),
-                    seal,
-                    deadline,
-                )
-                .await
-                {
+                let kept = if C::STREAMS {
+                    let deadline = thread.io.now() + TRANSFER_TIME;
+                    let ends = (&replies, &wait_room);
+                    send(thread, *transfer, from, ends, seal, deadline).await
+                } else {
+                    let unsupported = (Rcode::REFUSED, Some(InfoCode::NOT_SUPPORTED));
+                    refuse(thread, *transfer, unsupported, seal, &replies)
+                };
+                if kept {
                     continue;
                 }
                 break;
@@ -364,12 +368,7 @@ async fn send<N: Io>(
     let Some(_turn) = thread.current.transfers().take(client) else {
         tracing::debug!(%client, "too many transfers: SERVFAIL");
         count("refused");
-        let pipeline = thread.pipeline();
-        let mut out = thread.scratch.borrow_mut();
-        let refused = transfer.refuse(&pipeline, (Rcode::SERVFAIL, None), &mut out);
-        return refused
-            .and_then(|len| seal(&out[..len]))
-            .is_none_or(|framed| replies.queue(framed));
+        return refuse(thread, transfer, (Rcode::SERVFAIL, None), seal, replies);
     };
     loop {
         while replies.full() {
@@ -403,6 +402,23 @@ async fn send<N: Io>(
             return false;
         }
     }
+}
+
+/// Answers the request of `transfer` with `answer`, `rcode` and the extended error if any, instead of the transfer,
+/// sealed as a reply is. `false` when the writer is gone.
+fn refuse<N: Io>(
+    thread: &Thread<N>,
+    transfer: Transfer,
+    answer: (Rcode, Option<InfoCode>),
+    seal: impl Fn(&[u8]) -> Option<Vec<u8>>,
+    replies: &Replies,
+) -> bool {
+    let pipeline = thread.pipeline();
+    let mut out = thread.scratch.borrow_mut();
+    transfer
+        .refuse(&pipeline, answer, &mut out)
+        .and_then(|len| seal(&out[..len]))
+        .is_none_or(|framed| replies.queue(framed))
 }
 
 /// A place of a connection's in-flight queries, given back when dropped: a query that panics gives it back too, else
