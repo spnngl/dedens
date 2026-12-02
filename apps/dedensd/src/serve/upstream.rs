@@ -184,14 +184,7 @@ pub(super) async fn answer<N: Io>(
         };
         // After `receive`, which put what the response proved in the key cache, and before the client is
         // written to, which may wait.
-        if let Fetched::Own(result, Some(lead)) = fetched {
-            match result {
-                Ok(response) => lead.finish(Some(&response.wire)),
-                Err(error) if !error.is_local() => lead.finish(None),
-                // Not sent: the followers ask for themselves.
-                Err(_) => drop(lead),
-            }
-        }
+        finished(fetched);
         if let Some(reply) = reply {
             deliver(reply).await;
         }
@@ -199,6 +192,18 @@ pub(super) async fn answer<N: Io>(
             return;
         };
         upstream = next;
+    }
+}
+
+/// Tells the queries that wait for the one `fetched` answered what it got, when it led them.
+fn finished(fetched: Fetched<'_>) {
+    if let Fetched::Own(result, Some(lead)) = fetched {
+        match result {
+            Ok(response) => lead.finish(Some(&response.wire)),
+            Err(error) if !error.is_local() => lead.finish(None),
+            // Not sent: the followers ask for themselves.
+            Err(_) => drop(lead),
+        }
     }
 }
 

@@ -228,6 +228,26 @@ fn leftovers(downloads: &Downloads) {
     sweep(&kept, &downloads.state_dir);
 }
 
+/// Starts the thread that sends [`Wake::Hangup`] on each SIGHUP; none elsewhere than on Unix.
+#[cfg(unix)]
+fn hangups(hangup: mpsc::Sender<Wake>) -> io::Result<()> {
+    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])?;
+    thread::Builder::new()
+        .name("dedensd-hangups".to_owned())
+        .spawn(move || {
+            for _ in signals.forever() {
+                let _ = hangup.send(Wake::Hangup);
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "the same call as on Unix")]
+fn hangups(_: mpsc::Sender<Wake>) -> io::Result<()> {
+    Ok(())
+}
+
 /// Starts the thread that replaces the pipeline: on each SIGHUP, reading `file` again (D55), and once the lists of
 /// `downloads` changed, fetched at once, after each SIGHUP, then every refresh interval (D57), building `text`, the
 /// configuration last loaded, again without reading `file`; and once the root keys a serving thread asked changed
@@ -257,18 +277,7 @@ pub(crate) fn control(
     let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone());
     zones.configure(&downloads.state_dir, secondaries);
     current.updates().connect(hangup.clone());
-    #[cfg(unix)]
-    {
-        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])?;
-        let hangup = hangup.clone();
-        thread::Builder::new()
-            .name("dedensd-hangups".to_owned())
-            .spawn(move || {
-                for _ in signals.forever() {
-                    let _ = hangup.send(Wake::Hangup);
-                }
-            })?;
-    }
+    hangups(hangup.clone())?;
     thread::Builder::new()
         .name("dedensd-reload".to_owned())
         .spawn(move || {
