@@ -251,7 +251,9 @@ async fn update<N: Io>(
     transport: Transport,
     mut deliver: impl AsyncFnMut(Vec<u8>),
 ) {
-    let (rcode, error) = match thread.current.updates().ask(updating.update().clone()) {
+    let asked =
+        (thread.current.updates()).ask(Arc::clone(updating.zone()), updating.update().clone());
+    let (rcode, error) = match asked {
         Ok(made) => (made.recv_async().await.unwrap_or(Rcode::SERVFAIL), None),
         Err(refused) => refused,
     };

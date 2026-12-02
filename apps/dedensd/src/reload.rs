@@ -401,13 +401,13 @@ fn woken(
                 (Some(Read::Last), true)
             }
             Wake::Update(asked) => {
-                let result = guarded("update", || store.zones.update(&asked.update));
+                let result = guarded("update", || store.zones.update(&asked.update, &asked.zone));
                 let changed = result == Some(Ok(true));
                 let rcode = result.map_or(Rcode::SERVFAIL, |result| {
                     result.err().unwrap_or(Rcode::NOERROR)
                 });
                 made.push((asked, rcode));
-                (changed.then_some(Read::Last), changed)
+                (changed.then_some(Read::Updated), changed)
             }
         };
         let Some(read) = read else {
@@ -416,11 +416,7 @@ fn woken(
         asked = Some(match asked {
             None => Reload { read, changed },
             Some(before) => Reload {
-                read: if before.read == Read::File {
-                    Read::File
-                } else {
-                    read
-                },
+                read: before.read.max(read),
                 changed: before.changed || changed,
             },
         });
@@ -467,13 +463,17 @@ struct Reload {
     changed: bool,
 }
 
-/// Which configuration a reload builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which configuration a reload builds; the later a variant, the more it reads, and the reload of several wakes is
+/// the greatest of theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Read {
-    /// The file, read again: a SIGHUP.
-    File,
+    /// The text last loaded, and the zones held as they are: an update made one, and no file of a zone is looked at
+    /// (D216).
+    Updated,
     /// The text last loaded, the file untouched: downloaded lists changed, and the file may be half edited.
     Last,
+    /// The file, read again: a SIGHUP.
+    File,
 }
 
 /// Runs `work`; `None`, logged, when it panics, so the thread replacing the pipeline outlives a bug.
@@ -497,8 +497,9 @@ fn reload(
     let built = guarded("reload", || {
         let new_text = match read {
             Read::File => crate::read(file)?,
-            Read::Last => text.clone(),
+            Read::Last | Read::Updated => text.clone(),
         };
+        store.zones.updating(matches!(read, Read::Updated));
         let new = crate::build(
             file,
             &new_text,
@@ -598,9 +599,10 @@ mod tests {
         let updates = Updates::default();
         let (reload, wakes) = mpsc::channel();
         updates.connect(reload);
+        let zone = std::sync::Arc::new(crate::updates::tests::isi());
         let (first, second) = (
-            updates.ask(update.clone()).unwrap(),
-            updates.ask(update).unwrap(),
+            updates.ask(zone.clone(), update.clone()).unwrap(),
+            updates.ask(zone, update).unwrap(),
         );
         let state = tempfile::tempdir().unwrap();
         let (probe, mut store, mut made) = (Probe::default(), Store::default(), Vec::new());
@@ -625,6 +627,37 @@ mod tests {
         // No zone held takes it.
         assert_eq!(first.try_recv(), Ok(Rcode::NOTAUTH));
         assert_eq!(second.try_recv(), Ok(Rcode::NOTAUTH));
+    }
+
+    /// D216: an UPDATE that changed a zone reloads the text last loaded with the zones held as they are, and the
+    /// reload the zone is served by is that: the update, not a file edited since.
+    #[test]
+    fn an_update_that_changed_a_zone_reloads_the_zones_held() {
+        use crate::updates::tests::adding;
+        use crate::zones::tests::{apex, isi, kept};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut store = Store::default();
+        let zone = store.zones.zone(&apex(), &path, kept(&state)).unwrap();
+        let updates = Updates::default();
+        let (reload, wakes) = mpsc::channel();
+        updates.connect(reload);
+        let reply = updates.ask(zone, adding("NEW.ISI.EDU.")).unwrap();
+        let (probe, mut made) = (Probe::default(), Vec::new());
+        let wake = wakes.try_recv().unwrap();
+        let followed = (&probe, None);
+        let asked = super::woken(
+            (wake, [].into_iter()),
+            followed,
+            dir.path(),
+            &mut store,
+            0,
+            &mut made,
+        );
+        assert_eq!(asked.map(|asked| asked.read), Some(Read::Updated));
+        answer(&mut made);
+        assert_eq!(reply.try_recv(), Ok(Rcode::NOERROR));
     }
 
     /// D200: the root's keys are asked at once when a configuration starts following them, not again at a reload

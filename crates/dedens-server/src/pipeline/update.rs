@@ -2,9 +2,11 @@
 //! here; the server makes them and asks [`Pipeline::updated`] for the reply.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use dedens_proto::edns::{Cookie, InfoCode};
 use dedens_proto::{Message, Query, Rcode, Transport, Update};
+use dedens_zone::Zone;
 
 use super::finish::reply;
 use super::{Pipeline, Signed, Stage, Step};
@@ -25,6 +27,9 @@ pub struct Updating {
     /// Whether recursion is available to the client: RA.
     recursion: bool,
     update: Update<'static>,
+    /// The zone as the stage that admitted the request serves it: what the update is made on, while that version is
+    /// the one served, and none if the zone is not served any more.
+    zone: Arc<Zone>,
 }
 
 impl Updating {
@@ -32,6 +37,13 @@ impl Updating {
     #[must_use]
     pub const fn update(&self) -> &Update<'static> {
         &self.update
+    }
+
+    /// The zone the stage that admitted the update serves: the server makes the update only while it is the
+    /// version it holds as served, so that a reload that dropped the zone, or replaced its files, takes none.
+    #[must_use]
+    pub const fn zone(&self) -> &Arc<Zone> {
+        &self.zone
     }
 }
 
@@ -62,7 +74,7 @@ impl Pipeline {
                 .filter(|(zone, _)| zone.apex() == update.zone()),
             _ => None,
         });
-        let Some((_, access)) = held else {
+        let Some((zone, access)) = held else {
             return reply(client, Message::default(), Rcode::NOTAUTH, out);
         };
         if !access.permits(Action::Update, from, client.key()) {
@@ -81,6 +93,7 @@ impl Pipeline {
             cookie: client.cookie,
             recursion: client.recursion(),
             update: update.into_owned(),
+            zone: Arc::clone(zone),
         }))
     }
 

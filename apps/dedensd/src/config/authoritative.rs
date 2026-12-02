@@ -18,6 +18,7 @@ use super::tsig::Keys;
 use crate::lists::Store;
 use crate::secondary::{Primary, Secondary};
 use crate::updates;
+use crate::zones::State;
 
 /// The most zones an `authoritative` stage serves: 10 000 (D115). Each is a file read and stamped at every reload
 /// (D120), and a line of the configuration; past that, a catalog of zones (RFC 9432) is the tool, which the
@@ -152,10 +153,13 @@ pub(super) fn authoritative(
         let apex = &zone.name.0;
         match (&zone.file, &zone.secondary) {
             (Some(path), None) => {
-                let updated = !zone.update.is_empty();
-                downloads.updated |= updated;
-                let state = updated.then(|| updates::dir(&downloads.state_dir, apex));
-                let loaded = store.zones.zone(apex, path, state).with_context(context)?;
+                let updatable = !zone.update.is_empty();
+                downloads.updated |= updatable;
+                let dir = updates::dir(&downloads.state_dir, apex);
+                let state = State { dir, updatable };
+                let loaded = (store.zones)
+                    .zone(apex, path, Some(state))
+                    .with_context(context)?;
                 histories.push((apex, store.zones.history(apex, path)));
                 zones.push((loaded, access));
             }
