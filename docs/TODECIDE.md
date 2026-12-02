@@ -407,7 +407,8 @@ Open questions, each with its proposed default. Once answered, record the outcom
   `limit` check (the buffer at most the `limit` of `fill`) would have to follow.
 - Settings per secondary zone (D215): the timer clamps and `transfer::Limits` are the same for every zone, D210's
   limits letting a primary's transfer hold some 16 GB at 2^24 records, so some 128 GB over the 8 at once. Default:
-  none until a user asks; alternative: Knot's `refresh-min-interval` and friends, and a records or bytes cap, under `secondary:`.
+  none until a user asks; alternative: Knot's `refresh-min-interval` and friends, and a records or bytes cap,
+  under `secondary:`.
 - Signed queries past the zones (D211): a signed request for a name no zone holds is REFUSED, EDE 20, signed. The
   cache, forward and recurse stages answer later, from upstream, outside `Pipeline::query`, where the request's key
   and MAC are gone, and a forwarder would have to pass the TSIG on unchanged (RFC 8945 §5.5). Default: refused;
