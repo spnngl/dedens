@@ -9,9 +9,9 @@ use dedens_tsig::{
 const NOW: u64 = 1_700_000_000;
 
 /// Arbitrary bytes as a message of a TSIG exchange, under a fixed key: the server's check and the client's answer
-/// each, with no panic; a refusal that can be answered is answered. A message that has no TSIG, signed as a request,
-/// is verified by the server, and its response, signed with the request's MAC, by the client, with the same
-/// message back.
+/// each, with no panic; a refusal that can be answered is answered. A message that has no TSIG, signed as a request
+/// unless bytes follow its counted records, is verified by the server, and its response, signed with the request's
+/// MAC, by the client, with the same message back.
 ///
 /// # Panics
 ///
@@ -45,11 +45,7 @@ pub fn tsig_verify(data: &[u8]) {
     let Ok(mut verifier) = sign_request(&key, &mut request, NOW) else {
         return;
     };
-    // Bytes after the counted records hide the appended TSIG, or take in its start as a record of theirs: the TSIG
-    // found, if any, is not the one appended, at the end of the message, and the request is not signed.
-    if !matches!(find_tsig(&request), Ok(Some(found)) if found.start == data.len()) {
-        return;
-    }
+    // Bytes after the counted records would hide the appended TSIG: the request is not signed then (`Misplaced`).
     let accepted = verify_request(&keys, &request, NOW)
         .expect("a signed request verifies")
         .expect("it has a TSIG");

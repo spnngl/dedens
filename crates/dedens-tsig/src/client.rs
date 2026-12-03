@@ -1,7 +1,7 @@
 //! The client side: signing a request (RFC 8945 §5.1) and verifying the response, a message or a stream of them
 //! (§5.4, §5.3.1).
 
-use dedens_proto::{Class, DecodeError, TsigError, find_tsig};
+use dedens_proto::{Class, DecodeError, HEADER_LEN, TsigError, find_tsig};
 
 use crate::digest::{Digest, SignError, Signature, grown, matches, sign};
 use crate::key::Key;
@@ -12,12 +12,15 @@ use crate::{FUDGE, MAX_UNSIGNED};
 ///
 /// # Errors
 ///
-/// [`SignError`] when `wire` is no message or has no room for the record.
+/// [`SignError`] when `wire` is no message, has no room for the record, or holds bytes after its counted records
+/// or a TSIG already ([`SignError::Misplaced`]): no verifier finds the record then. `wire` is unchanged on error.
 pub fn sign_request<'k>(
     key: &'k Key,
     wire: &mut Vec<u8>,
     now: u64,
 ) -> Result<ResponseVerifier<'k>, SignError> {
+    let len = wire.len();
+    let header = *wire.first_chunk::<HEADER_LEN>().ok_or(SignError::Header)?;
     let signature = Signature {
         time_signed: now,
         fudge: FUDGE,
@@ -28,6 +31,12 @@ pub fn sign_request<'k>(
     let mac = grown(wire, |message| {
         sign(key, Digest::new(key), message, &signature)
     })?;
+    // Where the record was appended is where a verifier finds one, last.
+    if !matches!(find_tsig(wire), Ok(Some(found)) if found.start == len) {
+        wire.truncate(len);
+        wire[..HEADER_LEN].copy_from_slice(&header);
+        return Err(SignError::Misplaced);
+    }
     Ok(ResponseVerifier::new(key, &mac))
 }
 

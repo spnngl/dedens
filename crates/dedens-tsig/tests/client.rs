@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use dedens_proto::{Tsig, TsigError};
 use dedens_testkit::dns;
 use dedens_tsig::{
-    Algorithm, Key, ResponseError, ResponseVerifier, Verified, sign_request, verify_request,
+    Algorithm, Key, ResponseError, ResponseVerifier, SignError, Verified, sign_request,
+    verify_request,
 };
 
 use crate::util::{Reference, capture_key, keyring, query, reference, strip, tsig, with_tsig};
@@ -42,6 +43,26 @@ fn s5_4_a_round_trip() {
     accepted.signer().sign(&mut reply, T + 1).expect("room");
     assert_eq!(verifier.verify(&reply, T + 1), Ok(Verified::Signed));
     assert_eq!(verifier.finish(), Ok(()));
+}
+
+/// §5.1: a request with bytes after its counted records, or with a TSIG already, is not signed: the record would not
+/// be the last one a verifier finds, or would hide in a label of the bytes. The request is left as it was.
+#[test]
+fn s5_1_a_request_whose_tsig_would_not_be_last_is_not_signed() {
+    let key = capture_key();
+    let bare = query(0x1234, "example.org.");
+    let mut signed = bare.clone();
+    sign_request(&key, &mut signed, T).expect("room");
+    let mut trailing =
+        [[0].as_slice(), &[9], &[0; 40]].map(|bytes| [bare.as_slice(), bytes].concat());
+    for request in trailing.iter_mut().chain([&mut signed]) {
+        let before = request.clone();
+        assert_eq!(
+            sign_request(&key, request, T).err(),
+            Some(SignError::Misplaced)
+        );
+        assert_eq!(*request, before);
+    }
 }
 
 /// A message is signed with the room of its TSIG record, not of the longest message: its buffer stays small.
