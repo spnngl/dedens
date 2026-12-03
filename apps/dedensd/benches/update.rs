@@ -1,7 +1,8 @@
 //! An UPDATE (RFC 2136) of a zone of about 100 000 records, answered by a `dedensd` over loopback (D216): the reply
-//! comes after the new version is made and saved (§3.5), so the time of a request is the work of the thread holding
-//! the zones, the save included: the zone written whole, synced and renamed, and the changeset appended to the
-//! journal. `update_dedens` of `dedens-bench` is the part of it that makes the version; the difference is the save.
+//! comes after the new version is made and saved (§3.5) and the reload that serves it has run, so the time of a request
+//! is the work of the thread holding the zones: the save (the zone written whole, synced and renamed, the changeset
+//! appended to the journal), the reload and the loopback round trip. `update_dedens` of `dedens-bench` is the part of
+//! it that makes the version; the difference is the save and the rest, so an upper estimate of the save.
 //! Run with `cargo bench -p dedensd --bench update`; numbers go to `docs/benchmarks.md`.
 
 #[path = "../tests/util/server.rs"]

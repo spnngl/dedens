@@ -1107,10 +1107,12 @@ are nothing; the cost is `Zone::apply`'s, a copy of the zone.
 an UPDATE signed with the captures' key, over loopback UDP, of a zone of 33 334 hosts, about 100 000 records (an A
 record added to a name of its own each time), by a `dedensd` release build with the zone in `state_dir`, 30
 samples on a laptop with its other work running. The reply comes after the version is made and saved (RFC 2136
-§3.5): the update, then the zone written whole, synced and renamed, and the changeset appended to the journal.
+§3.5) and the reload that serves it has run: the update, then the zone written whole, synced and renamed, the
+changeset appended to the journal, the pipeline rebuilt, and the loopback round trip.
 Two runs: fastest 71 ms and 99 ms, median 86 ms and 227 ms (the mean 138 and 230 ms, the slowest 606 and 395 ms: the
-sync of the file is what the machine's other writes slow). Less `update_dedens`' 49 ms, the save is some 20-50 ms
-when the disk is idle, so an UPDATE of a zone of this size takes some 70-100 ms of the thread holding the zones, and
+sync of the file is what the machine's other writes slow). Less `update_dedens`' 49 ms, what remains is the save, the
+reload and the round trip: some 20-50 ms when the disk is idle, an upper estimate of the save alone. So an UPDATE of a
+zone of this size takes some 70-100 ms of the thread holding the zones, and
 the updates of a zone are made one at a time: some 10 a second, whatever the client's rate; the 8 waiting for a zone
 (D216) are some 0.8 s of work, more on a busy disk. Both costs grow with the zone, not with the update; a zone of
 1 000 000 records takes some ten times as long (computed). An update waits 30 s at most.

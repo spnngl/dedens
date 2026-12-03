@@ -3265,8 +3265,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     others' places. An update waits while the thread
     downloads lists, 30 s at most (`UPDATE_WAIT`): past it the client has SERVFAIL, the update made or not, which
     its prerequisites, or the SOA serial, tell. Each update costs the thread a copy of the zone, then its text
-    written, synced and renamed: some 50 ms and 20-50 ms for a zone of 100 000 records (`docs/benchmarks.md`, `update_dedens`, `update_dedensd`),
-    growing with the zone, so a zone takes some 10 updates a second whatever the client's rate, and the 8 that
+    written, synced and renamed: for a zone of 100 000 records some 50 ms to make the version (`update_dedens`), and
+    some 70-100 ms from the request to the reply, which covers the save and the reload that serves the version, so
+    20-50 ms is an upper estimate of the save (`docs/benchmarks.md`, `update_dedensd`), growing with the zone, so a zone takes some 10 updates a second whatever the client's rate, and the 8 that
     wait for it are some 0.8 s. A reload that fails after the save answers NOERROR all the same: the version is
     saved, and served from the next reload. Metric `dedensd_authoritative_updates_total` by result (`changed`,
     `unchanged`, `prerequisite` for one not met, which clients that use them send as a matter of course,
@@ -3314,8 +3315,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     each signed UPDATE it admitted, until the request's Time Signed plus its fudge, at most `REPLAYS_PER_KEY`
     1024 (the oldest forgotten first), shared by the pipelines of a reload (`Pipeline::with_replays_of`), and
     what became of it: pending until `Pipeline::updated` gives the RCODE of the reply, then made. A copy of one
-    pending is dropped, and the client's wait goes on; a copy of one made is answered the RCODE of the first (no
-    EDE), signed at the time of the copy, and not made again. The MAC covers the message ID (§4.3.2), so only the
+    pending is dropped, and the client's wait goes on; a copy of one made is answered the RCODE of the first and
+    its extended error (REFUSED with EDE 14 when the queue was full), signed at the time of the copy, and not made again. The MAC covers the message ID (§4.3.2), so only the
     same bytes are a copy; and a client resends them: BIND's `nsupdate` sends the same bytes again, to the same
     server, after 3 s (`lib/dns/request.c`), so that an answer of BADTIME (§5.2.3's) would make a client whose
     reply was lost fail an update that was made. §5.2.3's SHOULD of a last Time Signed per key is not done: it
