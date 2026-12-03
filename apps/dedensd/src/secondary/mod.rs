@@ -5,8 +5,9 @@
 //! its runtime, at most [`IN_FLIGHT`] at once. It learns the zones from the thread reloading, after each
 //! configuration built ([`Secondaries::configure`]), and gives it back each new version, or the end of one at its
 //! expire ([`Wake::Zone`]): that thread builds the pipeline again, which serves it. A zone without a version is
-//! answered SERVFAIL (`Authoritative::with_unavailable`). The task is generic over [`Io`], so that the simulator
-//! drives its clock (D182).
+//! answered SERVFAIL (`Authoritative::with_unavailable`). The files of the zones of the start configuration are read
+//! before it, by [`Restored::read`], so that the first query is answered from them; the thread takes the zones read.
+//! The task is generic over [`Io`], so that the simulator drives its clock (D182).
 //!
 //! A NOTIFY the pipeline took ([`Notifies`], D217) makes the zone due now, and its primary of the NOTIFY's address the
 //! first asked (RFC 1996 §3.11); one during a refresh, due again once it ends (§4.4), as NSD does
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use std::{future, thread};
+use std::{future, mem, thread};
 
 use dedens_net::io::{Compio, Io};
 use dedens_net::transfer::{self, Limits, Transfer, TransferError};
@@ -142,6 +143,31 @@ impl Notifies {
     }
 }
 
+/// The secondary zones of a start configuration, read from their files before the listeners start (D215): the
+/// versions kept, which the first pipeline serves, and the zones as the thread holds them, which it takes at its start
+/// so that no file is read twice. Empty when no zone is read at the start.
+#[derive(Debug, Default)]
+pub(crate) struct Restored(BTreeMap<Name<'static>, Held>);
+
+impl Restored {
+    /// The zones of `secondaries` read from their files in `state_dir`, as the thread reads a new zone: a version
+    /// past its expire, a file that does not read, or none, leaves the zone without one.
+    pub(crate) fn read<N: Io>(io: &N, secondaries: &[Secondary], state_dir: &Path) -> Self {
+        let held = (secondaries.iter())
+            .map(|Secondary { apex, primaries }| {
+                let now = (io.unix_time(), draw(io));
+                (apex.clone(), adopt(apex, primaries.clone(), state_dir, now))
+            })
+            .collect();
+        Self(held)
+    }
+
+    /// The versions read, by apex.
+    pub(crate) fn versions(&self) -> impl Iterator<Item = (&Name<'static>, &Arc<Zone>)> {
+        (self.0.iter()).filter_map(|(apex, zone)| Some((apex, &zone.version.as_ref()?.0)))
+    }
+}
+
 /// The secondaries' thread, started with the first secondary zone configured.
 #[derive(Debug)]
 pub(crate) struct Secondaries {
@@ -153,6 +179,8 @@ pub(crate) struct Secondaries {
     wakes: mpsc::Sender<Wake>,
     /// The NOTIFY requests the thread takes.
     notified: flume::Receiver<Notified>,
+    /// The zones read before the thread, which it takes when it starts.
+    restored: Restored,
     /// The thread's commands, once started.
     commands: Option<flume::Sender<Command>>,
     /// The zones the thread was last told: a reload that changes none costs it nothing, where each transfer of a
@@ -169,9 +197,15 @@ impl Secondaries {
             warned: None,
             wakes,
             notified: notifies.receiver.clone(),
+            restored: Restored::default(),
             commands: None,
             told: Vec::new(),
         }
+    }
+
+    /// The thread of `self` started with `restored`, the zones read before it.
+    pub(crate) fn with_restored(self, restored: Restored) -> Self {
+        Self { restored, ..self }
     }
 
     /// The secondary zones are now `secondaries`, of a configuration whose `state_dir` is `state_dir`: those new to
@@ -192,11 +226,13 @@ impl Secondaries {
             let (commands, received) = flume::unbounded();
             let (state_dir, wakes) = (self.state_dir.clone(), self.wakes.clone());
             let notified = self.notified.clone();
+            let restored = mem::take(&mut self.restored);
             let started = thread::Builder::new()
                 .name("dedensd-secondaries".to_owned())
                 .spawn(move || match crate::serve::runtime() {
                     Ok(runtime) => {
-                        runtime.block_on(run(Compio, state_dir, (received, notified), wakes));
+                        let commands = (received, notified);
+                        runtime.block_on(run(Compio, (state_dir, restored), commands, wakes));
                     }
                     Err(error) => tracing::error!(%error, "secondary zones not served: no runtime"),
                 });
@@ -365,15 +401,16 @@ enum Outcome {
     Failed,
 }
 
-/// The secondaries' task: the zones of the commands received, refreshed as the NOTIFY requests `notified` ask too,
-/// their files in `state_dir`, their versions sent to `wakes`. Ends when the commands' sender drops.
+/// The secondaries' task: the zones `restored` and those of the commands received, refreshed as the NOTIFY requests
+/// `notified` ask too, their files in `state_dir`, their versions sent to `wakes`. Ends when the commands' sender
+/// drops.
 pub(crate) async fn run<N: Io>(
     io: N,
-    state_dir: PathBuf,
+    (state_dir, restored): (PathBuf, Restored),
     (commands, notified): (flume::Receiver<Command>, flume::Receiver<Notified>),
     wakes: impl Wakes,
 ) {
-    let mut held = BTreeMap::<Name<'static>, Held>::new();
+    let mut held = restored.0;
     let mut refreshing = FuturesUnordered::new();
     let mut numbers = 0_u64..;
     loop {
@@ -747,8 +784,8 @@ mod tests {
     use super::disk::{Disk, Kept};
     use super::timers::bootstrap_at;
     use super::{
-        BTreeMap, Held, IN_FLIGHT, Notifies, Outcome, Primary, Refreshing, Secondaries, Secondary,
-        expire, refreshed_zone, soonest, start,
+        BTreeMap, Held, IN_FLIGHT, Notifies, Outcome, Primary, Refreshing, Restored, Secondaries,
+        Secondary, expire, refreshed_zone, soonest, start,
     };
     use crate::rollover::Wake;
 
@@ -874,6 +911,16 @@ mod tests {
             Some(Path::new("/d")),
             "the one kept is no news after a warning"
         );
+    }
+
+    /// The zones read before the thread are the ones it starts with, not read again.
+    #[test]
+    fn the_thread_is_given_the_zones_restored() {
+        let (wakes, _) = mpsc::channel();
+        let restored = Restored(BTreeMap::from([(apex(), held(Path::new("/a")))]));
+        let secondaries =
+            Secondaries::new(Path::new("/a"), wakes, &Notifies::default()).with_restored(restored);
+        assert_eq!(secondaries.restored.0.len(), 1);
     }
 
     /// A thread that is gone is not told: the zones stay to be sent, not marked told.
@@ -1141,6 +1188,46 @@ mod tests {
             (expired.version.is_some(), expired.next),
             (false, 3_600_000)
         );
+    }
+
+    /// The zones read before the listeners start are those with a version on disk, all held, with the primaries
+    /// of the configuration.
+    #[test]
+    fn the_zones_of_a_start_configuration_are_read_from_their_files() {
+        use dedens_net::io::Compio;
+
+        use super::zone_dir;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zone = held(dir.path()).version.map(|(zone, _)| zone).unwrap();
+        let kept = Kept {
+            refreshed: 0,
+            expires: 1 << 40,
+        };
+        Disk::new(zone_dir(dir.path(), &apex()))
+            .full(&zone, kept)
+            .unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 5353));
+        let primaries = vec![Primary { address, key: None }];
+        let bare: Name<'static> = "bare.example.".parse().unwrap();
+        let secondaries = [
+            Secondary {
+                apex: apex(),
+                primaries: primaries.clone(),
+            },
+            Secondary {
+                apex: bare.clone(),
+                primaries: Vec::new(),
+            },
+        ];
+        let restored = Restored::read(&Compio, &secondaries, dir.path());
+        let versions: Vec<_> = restored.versions().map(|(apex, _)| apex.clone()).collect();
+        assert_eq!(versions, [apex()]);
+        assert_eq!(restored.0.len(), 2);
+        let held = &restored.0[&apex()];
+        let read: Vec<_> = held.primaries.iter().map(|p| p.address).collect();
+        assert_eq!(read, [address]);
+        assert!(restored.0[&bare].version.is_none());
     }
 
     /// The jitter is drawn from the I/O's random bytes: two draws are the same once in 2^64.

@@ -434,10 +434,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   rebuilds it (`Held`), journaling the changesets for its own restarts (D207), but never feeds the `History` of the
   stage (D214). A secondary that has secondaries of its own, a chain, transfers the whole zone at each serial.
   Default: AXFR only; alternative: the refresh hands the changesets it applied to the stage's `History` (`History::with`), as a reload does for a file zone, so a downstream secondary follows by IXFR.
-- A restarted secondary's first answers (D215, D219): its zones are SERVFAIL until the secondaries' thread has read
-  their files (`adopt`, its first step) and the pipeline is built again: milliseconds for a small zone, a large
-  zone's load time for the queries in between. Knot and NSD load a secondary's copy before serving. Default: read
-  the kept versions while the configuration is built, before the listeners start; alternative: as now.
 
 ## Simulation tests
 

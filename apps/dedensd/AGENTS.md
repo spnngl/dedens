@@ -38,7 +38,8 @@ belongs in `crates/dedens-server` and its sans-IO tests.
 - A zone file (D208) is read through `zones::Held`, in the `Store`: its `$INCLUDE` only inside the zone file's
   directory, canonical path checked; a zone failing to load once serving keeps its last version, never fails the reload.
 - A secondary zone (D215) is the `dedensd-secondaries` thread's alone, its files in `state_dir/zones/` and its
-  timers included: other threads send it commands (`Secondaries`), and it sends each version to the thread reloading
+  timers included, but for the start configuration's zones, which `main` reads before the listeners
+  (`Restored::read`) and hands to the thread, never read twice: other threads send it commands (`Secondaries`), and it sends each version to the thread reloading
   (`Wake::Zone`), which holds it in `zones::Held` and builds the pipeline again. A version is kept on disk before it
   is sent; a write that fails is logged, and the version served all the same. `secondary::run` takes the clock,
   timers and sockets from its `Io`: `secondary/simulated.rs` runs it in `dedens-sim` (D219), whose

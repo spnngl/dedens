@@ -399,9 +399,12 @@ fn rfc1034_s4_3_5_a_zone_past_its_expire_answers_servfail_until_transferred_agai
         world.client(async move |stub| {
             let start = Instant::now();
             let soa = || Question::new(apex(), RecordType::SOA);
-            // SERVFAIL until the secondaries' task has read the files, its first step (docs/TODECIDE.md).
-            let read = awaited(&stub, 1, (start, SECOND, 10 * TICK)).await?;
-            assert!(read.is_some(), "read from its files");
+            // The files are read before the first query (D215): no SERVFAIL window at the start.
+            assert_eq!(
+                ask(&stub, SECONDARY, soa()).await?,
+                Some(1),
+                "read from its files"
+            );
             sleep((59 * SECOND).saturating_sub(start.elapsed())).await;
             assert_eq!(
                 ask(&stub, SECONDARY, soa()).await?,
@@ -588,7 +591,8 @@ fn rfc1034_s4_3_5_a_restarted_secondary_serves_the_zone_from_its_files() {
             let start = Instant::now();
             let first = awaited(&stub, 1, (start, 4 * SECOND, TICK)).await?;
             assert!(first.is_some(), "the first generation transferred");
-            sleep((8 * SECOND).saturating_sub(start.elapsed())).await;
+            sleep((7 * SECOND + TICK).saturating_sub(start.elapsed())).await;
+            // The first query after the bounce: the files are read before it, no SERVFAIL window (D215).
             let soa = Question::new(apex(), RecordType::SOA);
             assert_eq!(
                 ask(&stub, SECONDARY, soa).await?,

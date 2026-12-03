@@ -39,12 +39,14 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use dedens_net::io::Compio;
 use dedens_server::Pipeline;
 
 use crate::config::Config;
 use crate::lists::Store;
 use crate::log::{LogFormat, announce, diagnostics};
 use crate::reload::{Current, Fixed};
+use crate::secondary::Restored;
 use crate::serve::{Services, isolate};
 
 /// A DNS server: answers from its cache and forwards the rest to upstream servers.
@@ -130,6 +132,8 @@ pub fn main() -> anyhow::Result<()> {
         (text, config.pipeline, config.downloads, config.peers) =
             (again, read.pipeline, read.downloads, read.peers);
     }
+    // As the user, before the listeners start: the first query is answered from the files the secondaries kept (D215).
+    let restored = restore(&mut config, (&file, &text), &mut store)?;
     let listen = config.listen.clone();
     let presented = config.presented.map(Arc::new);
     let current = Arc::new(Current::new(config.pipeline));
@@ -150,7 +154,7 @@ pub fn main() -> anyhow::Result<()> {
             dnscrypt: config.dnscrypt.clone(),
         },
         config.downloads,
-        (store, config.peers),
+        (store, config.peers, restored),
     )
     .context("cannot handle SIGHUP")?;
     log::notices(&listen, &services);
@@ -525,6 +529,35 @@ fn drop_root(
     again()
         .map(Some)
         .context("after dropping to `user`, the configuration or a file it names cannot be read: make them readable by it (D122)")
+}
+
+/// Reads the secondary zones of `config` from their files, and builds it again to serve their versions, as the
+/// secondaries' thread will send them (D215); the zones read, which that thread takes, so that no file is read twice.
+/// `config` is that of `text`, read from `file`.
+///
+/// # Errors
+///
+/// A configuration [`build`] refuses a second time.
+fn restore(
+    config: &mut Config,
+    (file, text): (&Path, &str),
+    store: &mut Store,
+) -> anyhow::Result<Restored> {
+    let state_dir = &config.downloads.state_dir;
+    let restored = Restored::read(&Compio, &config.peers.secondaries, state_dir);
+    let mut found = false;
+    for (apex, version) in restored.versions() {
+        store
+            .zones
+            .transferred(apex.clone(), Some(Arc::clone(version)));
+        found = true;
+    }
+    if found {
+        let read = build(file, text, (&config.pipeline, Some(config.threads)), store)?;
+        (config.pipeline, config.downloads, config.peers) =
+            (read.pipeline, read.downloads, read.peers);
+    }
+    Ok(restored)
 }
 
 /// The configuration `text`, read from `file`, its cache stage that of `previous` while its settings are the same,

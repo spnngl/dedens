@@ -1,7 +1,8 @@
 //! The secondary zones as the simulator runs them (D219): the secondaries' task of the process ([`super::run`]) and
 //! the serving loops of a plain listener, on one simulated host. Where the process hands each version to the thread
 //! reloading, which builds the whole configuration again, this rebuilds an `authoritative` stage of the secondary
-//! zones alone, as `config::authoritative` builds it: the zones with a version, the others answered SERVFAIL.
+//! zones alone, as `config::authoritative` builds it: the zones with a version, the others answered SERVFAIL. The
+//! zones kept in files are read first, as the start reads them (D215).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use dedens_server::{Authoritative, Pipeline, Stage, ZoneAccess};
 use dedens_zone::Zone;
 use futures_util::future::{Either, join, select};
 
-use super::{Command, Primary, Secondary};
+use super::{Command, Primary, Restored, Secondary};
 use crate::SimulatedZone;
 use crate::reload::Current;
 use crate::rollover::Wake;
@@ -62,6 +63,13 @@ pub(crate) async fn serve<N: Io>(
             bail!("secondary zone {apex} given twice");
         }
     }
+    // As `main` reads them before its listeners start: the first query is answered from the files.
+    let restored = Restored::read(&io, &secondaries, &state_dir);
+    for (apex, version) in restored.versions() {
+        if let Some(zone) = served.get_mut(apex) {
+            zone.version = Some(Arc::clone(version));
+        }
+    }
     let current = Arc::new(Current::new(pipeline(&served)?));
     let (commands, received) = flume::unbounded();
     commands
@@ -71,7 +79,7 @@ pub(crate) async fn serve<N: Io>(
     let (wakes, woken) = flume::unbounded();
     let serving =
         crate::serve::simulated(io.clone(), udp, tcp, Arc::clone(&current), Trust::default());
-    let refreshing = super::run(io, state_dir, (received, notified), wakes);
+    let refreshing = super::run(io, (state_dir, restored), (received, notified), wakes);
     let following = pin!(async {
         while let Ok(wake) = woken.recv_async().await {
             if let Wake::Zone(apex, version) = wake
