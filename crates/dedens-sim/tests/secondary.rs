@@ -7,7 +7,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -431,14 +430,24 @@ fn rfc1034_s4_3_5_a_zone_past_its_expire_answers_servfail_until_transferred_agai
 enum Cut {
     /// The connection closed.
     Closed,
-    /// The connection kept open, nothing more sent: the secondary must close it by its own bound, which must be
-    /// within this range from the stall.
-    Stalled(Range<Duration>),
+    /// The connection kept open, nothing more sent: the secondary must close it by its own bound. The relay leaves
+    /// the [`Stall`] there, on its own clock, which, as the test's, starts with the run.
+    Stalled(Rc<Cell<Option<Stall>>>),
+}
+
+/// When, from the start of the relay, it stalled a transfer and when the secondary closed it.
+#[derive(Clone, Copy, Debug)]
+struct Stall {
+    /// The relay's last byte sent.
+    began: Duration,
+    /// The read of the relay ended: the secondary's close.
+    closed: Duration,
 }
 
 /// Relays to [`PRIMARY`] what comes to [`ASIDE`]: each datagram and its response, then the first TCP connection,
 /// an AXFR, broken by `cut` halfway through the response, then the second whole. Returns once that one ends.
 async fn cutting(cut: Cut) -> turmoil::Result {
+    let begun = Instant::now();
     let bound = SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT));
     let (udp, tcp) = (
         UdpSocket::bind(bound).await?,
@@ -460,11 +469,11 @@ async fn cutting(cut: Cut) -> turmoil::Result {
                     let length = u16::try_from(response.len())?.to_be_bytes();
                     from.write_all(&length).await?;
                     from.write_all(&response[..response.len() / 2]).await?;
-                    if let Cut::Stalled(within) = &cut {
-                        let stalled = Instant::now();
+                    if let Cut::Stalled(seen) = &cut {
+                        let began = begun.elapsed();
                         // The secondary sends nothing more: the read ends when it closes.
                         let _ = from.read(&mut [0]).await;
-                        assert!(within.contains(&stalled.elapsed()), "{:?}", stalled.elapsed());
+                        seen.set(Some(Stall { began, closed: begun.elapsed() }));
                     }
                     // Dropped, if not by the secondary: the connection closes in the middle of the message.
                     continue;
@@ -520,7 +529,8 @@ fn rfc5936_s2_3_a_transfer_cut_mid_axfr_is_tried_again_on_a_new_connection() {
 /// The bound: a message of a transfer read within `Limits::idle` (120 s, D210), as the secondary transfers (D215).
 /// The attack: a primary stalls an AXFR halfway through its first message, the connection kept open. The answer:
 /// the secondary closes it 120 s later, the zone still unavailable, and transfers it at its next try, D215's
-/// backoff 5 s to 15 s later. The metric: `refreshes_total` by result, `failed` 1, `full` 1.
+/// backoff after the cut: 5 s to 15 s with the stall its only failed try, and each failed try more makes the wait
+/// longer. The metric: `refreshes_total` by result, `failed` at least 1, `full` 1.
 #[test]
 fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
     let idle = 120 * SECOND;
@@ -528,13 +538,15 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
         let dir = state_dir();
         let mut world = topology(dir.path(), secondary(ASIDE, None))
             .dedensd_at(PRIMARY, primary())
-            .duration(idle + 30 * SECOND)
+            .duration(idle + 120 * SECOND)
             // A step of 100 ms: the links' latency is under it.
             .tick(10 * TICK)
             .build(seed);
-        // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier.
-        let stall = 119 * SECOND..idle;
-        world.client_at(ASIDE, async move |_| cutting(Cut::Stalled(stall)).await);
+        let stalled = Rc::new(Cell::new(None));
+        let seen = Rc::clone(&stalled);
+        world.client_at(ASIDE, async move |_| cutting(Cut::Stalled(seen)).await);
+        let landed = Rc::new(Cell::new(None));
+        let transferred = Rc::clone(&landed);
         world.client(async move |stub| {
             let start = Instant::now();
             sleep(110 * SECOND).await;
@@ -544,16 +556,35 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
                 None,
                 "transferred while stalled"
             );
-            let first = awaited(&stub, 1, (start, idle + 25 * SECOND, SECOND)).await?;
-            let first = first.expect("transferred on the second connection");
-            assert!(first > idle + 5 * SECOND, "{first:?}");
+            let first = awaited(&stub, 1, (start, idle + 110 * SECOND, SECOND)).await?;
+            transferred.set(Some(first.expect("transferred on the second connection")));
             Ok(())
         });
         let (_, counters) = world.run_counted().expect("the run passes its checks");
-        for (result, count) in [("failed", 1), ("full", 1)] {
-            let name = format!("dedensd_authoritative_refreshes_total{{result={result}}}");
-            assert_eq!(counters.get(&name), Some(&count), "{counters:?}");
-        }
+        let stall = stalled.get().expect("the AXFR stalled");
+        let landed = landed.get().expect("the zone transferred");
+        let failed = counters
+            .get("dedensd_authoritative_refreshes_total{result=failed}")
+            .copied()
+            .expect("a failed try");
+        let full = counters.get("dedensd_authoritative_refreshes_total{result=full}");
+        // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier.
+        let held = stall.closed - stall.began;
+        assert!(
+            (119 * SECOND..idle).contains(&held),
+            "closed after {held:?}"
+        );
+        // The first try or two failed on the seeds where the primary's first answers came late: the stall is the last
+        // failed try, the `failed`-th, whose backoff is `5 s × failed²` plus a draw below `5 s × (failed + 1)`, at
+        // most 30 s (D215), to the second, and a second more for the secondary's clock in seconds and the stub's polls.
+        let backoff = Duration::from_secs(5 * failed * failed)
+            ..Duration::from_secs(5 * failed * failed + (5 * (failed + 1)).min(30));
+        let after = landed.saturating_sub(stall.closed);
+        assert!(
+            backoff.start - SECOND <= after && after < backoff.end + 2 * SECOND,
+            "transferred {after:?} after the cut, {failed} failed: {counters:?}"
+        );
+        assert_eq!(full, Some(&1), "{counters:?}");
     });
 }
 
