@@ -101,10 +101,11 @@ struct Kept {
     state: State,
     /// Its journal there, once opened.
     journal: Option<Journal>,
-    /// Whether what is saved there is to be removed: the zone file replaced it, which only a reading that ends
-    /// confirms, for a reading that fails leaves the versions of before served, and an update saves anew
-    /// ([`Held::update`]).
-    discard: bool,
+    /// The directory whose saved zone and journal the zone file replaced, to be removed: only a reading that ends
+    /// confirms it, for a reading that fails leaves the versions of before served, and an update saves anew
+    /// ([`Held::update`]). It is the directory of the reading that replaced them, not [`Kept::state`], which a
+    /// later reading may change.
+    discard: Option<PathBuf>,
 }
 
 /// The version of a secondary zone the secondaries' thread gave last (D215).
@@ -130,6 +131,8 @@ pub(crate) struct Held {
 impl Kept {
     /// The last version, handed out: it is of the lineage updates are routed by ([`Kept::served`]).
     fn hand_out(&mut self) -> Arc<Zone> {
+        // Readings that keep failing add a version each: those nothing holds any more are not kept for them.
+        self.served.retain(|version| version.strong_count() > 0);
         let last = Arc::downgrade(&self.zone);
         if !self
             .served
@@ -178,8 +181,8 @@ impl Held {
         self.secondaries.retain(|_, version| version.used);
         for ((apex, _), kept) in &mut self.zones {
             kept.served.retain(|version| version.strong_count() > 0);
-            if std::mem::take(&mut kept.discard) {
-                updates::discard(apex, &kept.state.dir);
+            if let Some(dir) = kept.discard.take() {
+                updates::discard(apex, &dir);
             }
         }
         let served = (self
@@ -295,6 +298,7 @@ impl Held {
                     None => (restored, journal),
                 };
                 let zone = Arc::new(zone);
+                let discard = replaced.then(|| state.dir.clone());
                 // The versions of before are still served, by the pipelines that have them: the lineage goes on.
                 let mut served =
                     (self.zones.remove(&key)).map_or_else(Vec::new, |kept| kept.served);
@@ -308,7 +312,7 @@ impl Held {
                     used: true,
                     state,
                     journal,
-                    discard: replaced,
+                    discard,
                 };
                 self.zones.insert(key, kept);
                 Ok(zone)
@@ -341,10 +345,10 @@ impl Held {
     }
 
     /// Makes `update` on the version held of the zone `served`, a version the pipeline that admitted it serves, of
-    /// which the last is held (RFC 2136 §3), and saves the new one in the zone's directory before it is held (§3.5): served from the next
-    /// reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no longer served;
-    /// REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not
-    /// met or a change refused; SERVFAIL when the new version is not saved (§3.4.2.1).
+    /// which the last is held (RFC 2136 §3), and saves the new one in the zone's directory before it is held (§3.5):
+    /// served from the next reading. Whether it changed the zone, else the RCODE of the reply: NOTAUTH for a zone no
+    /// longer served; REFUSED for one whose `update` list is empty now; the RCODE of a prerequisite not met or a change
+    /// refused; SERVFAIL when the new version is not saved (§3.4.2.1).
     ///
     /// # Errors
     ///
@@ -390,7 +394,7 @@ impl Held {
             return Err(Rcode::SERVFAIL);
         }
         result("changed");
-        kept.discard = false;
+        kept.discard = None;
         let zone = updated.loaded.zone;
         tracing::info!(
             zone = %apex,
@@ -687,6 +691,50 @@ pub(crate) mod tests {
         assert_eq!(again.soa().serial, 31);
         let saved = Held::default().zone(&apex(), &path, kept(&state)).unwrap();
         assert!(saved == again, "what is saved is the update, not removed");
+    }
+
+    /// D216: what a zone file ahead replaced is removed from the directory the reading that loaded it kept the zone
+    /// in, whatever directory a later reading names: the one it names now is not touched.
+    #[test]
+    fn the_directory_the_zone_file_replaced_is_the_one_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, before, after) = (isi(dir.path()), dir.path().join("a"), dir.path().join("b"));
+        let mut held = Held::default();
+        held.begin();
+        let first = held.zone(&apex(), &path, kept(&before)).unwrap();
+        held.end();
+        assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
+        // The reading loads the file, then fails: it does not end. The next one names another directory.
+        held.begin();
+        held.zone(&apex(), &path, kept(&before)).unwrap();
+        fs::create_dir_all(&after).unwrap();
+        fs::write(after.join("zone"), "kept").unwrap();
+        fs::write(after.join("journal"), "kept").unwrap();
+        held.begin();
+        held.zone(&apex(), &path, kept(&after)).unwrap();
+        held.end();
+        assert!(!before.join("zone").exists(), "what the file replaced");
+        assert!(!before.join("journal").exists());
+        assert!(after.join("zone").exists() && after.join("journal").exists());
+    }
+
+    /// D216: readings that keep failing do not accumulate the versions handed out that nothing holds any more.
+    #[test]
+    fn the_versions_nothing_holds_are_forgotten_as_they_are_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, state) = (isi(dir.path()), dir.path().join("state"));
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&state)).unwrap();
+        let versions = |held: &Held| held.zones.values().next().unwrap().served.len();
+        for (name, expected) in [("A.ISI.EDU.", 2), ("B.ISI.EDU.", 2), ("C.ISI.EDU.", 2)] {
+            assert_eq!(held.update(&adding(name), &first), Ok(true));
+            // A reading that fails does not end: no pipeline holds the version it hands out.
+            held.begin();
+            drop(held.zone(&apex(), &path, kept(&state)).unwrap());
+            assert_eq!(versions(&held), expected, "{name}");
+        }
     }
 
     /// D216: a zone file whose serial is ahead of the updates replaces them, and with them the history and the
