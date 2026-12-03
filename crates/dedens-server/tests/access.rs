@@ -320,13 +320,14 @@ mod rrl {
     use std::sync::Arc;
 
     use dedens_proto::edns::{Cookie, Edns, EdnsOption};
-    use dedens_proto::{Flags, Rcode, Transport};
+    use dedens_proto::{Flags, Message, Question, Rcode, RecordType, Transport};
     use dedens_server::{
         Access, Admission, Clock, Cookies, Denial, Network, Pipeline, Rate, RateLimit,
         RateLimitConfig, RateLimitError, Secret, Secrets, Step,
     };
-    use dedens_testkit::{captured, query};
+    use dedens_testkit::{captured, dns, query};
 
+    use crate::authoritative::zones;
     use crate::util::{decode, forwarder, wire};
 
     /// What the pipeline did with a query.
@@ -622,6 +623,32 @@ mod rrl {
             ..Edns::default()
         });
         wire(&query)
+    }
+
+    /// D113, D208: the zones' answers are limited like a forwarder's, the unsigned queries of an authoritative server
+    /// too (the signed ones: `tsig.rs`): a source over its rate gets TC=1 with no answer, not the zone's.
+    #[test]
+    fn an_authoritative_answer_is_limited_over_the_rate() {
+        let pipeline = Pipeline::new(vec![zones()])
+            .with_rate_limit(RateLimit::new(config(1)).expect("a limit"));
+        let soa = Message::query(7, Question::new(dns("example."), RecordType::SOA));
+        let request = wire(&soa);
+        let from: IpAddr = "198.51.100.7".parse().expect("an address");
+        let mut out = vec![0; 65535];
+        for sent in 0..=BURST {
+            let Step::Reply(len) = pipeline.query(&request, Transport::Udp, from, 10, &mut out)
+            else {
+                unreachable!("a reply to query {sent}");
+            };
+            let reply = decode(&out[..len]);
+            if sent < BURST {
+                assert!(reply.header.flags.contains(Flags::AA), "query {sent}");
+                assert_eq!(reply.answer.len(), 1, "query {sent}");
+            } else {
+                assert!(reply.header.flags.contains(Flags::TC), "the slip");
+                assert!(reply.answer.is_empty(), "the slip has no answer");
+            }
+        }
     }
 
     /// RFC 7873 §5.2: a query with a valid Server Cookie comes from where it says, so it is not limited; one over its
