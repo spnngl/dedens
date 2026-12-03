@@ -286,9 +286,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   a family's stays 2 s. 10 s was set for nine families (D164, binary 7.2 s); at fifteen, main's binary took about
   10.1 s on the Apple M5 and 70.6 s on a runner (2026-11-21), so every new family failed the job without being slow
   itself: `attacks` (D189) adds 0.4 to 0.7 s, 2.0 to 2.3 s on a runner, and its pull request measured 70.5 and 72.0 s.
-  A family over its 2 s still runs fewer seeds (D133). Rejected: fewer seeds in the heaviest families (`dnssec`,
-  `crash`, `baseline`, `recursion`), each within its own budget, so the cut would buy time no family overspent; a
-  budget growing with the number of families, which would never fail on the binary.
+  A family over its 2 s still runs fewer seeds (D133): `transfer` (D214: the root zone's 86 messages, two readers)
+  took 6.0 to 6.5 s on five seeds, the crate 15.1 to 17.8 s, and runs one, 42. Rejected: a smaller zone for it, none
+  of the captures but the root's taking more than one message of 16383 bytes (D214), and a cap on the message size
+  only for the test, which `Transfer::next` does not take; fewer seeds in the heaviest families (`dnssec`, `crash`,
+  `baseline`, `recursion`), each within its own budget, so the cut would buy time no family overspent; a budget
+  growing with the number of families, which would never fail on the binary.
 
 - D219 (amends D182; builds on D202, D215, D217) `dedens-sim` runs `dedensd`'s secondary zones: their task (D215), on
   a simulated host's network, clock and seed, transferring captured or RFC zones from `dedensd` primaries, in a family
@@ -329,5 +332,5 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     and NSD load before serving: settled by D215's read before the listeners. No bug in the transfers, the timers or
     the journal.
   - Time (`just sim-time`, Apple M5, 2026-12-03): `secondary` 1.16 s of its 2 s; the crate 15.7 s, over its 12 s
-    before this step too (main 15.1 to 15.3 s, `transfer` alone 6.0 s): docs/TODECIDE.md. The lost NOTIFY at 10 ms
-    steps took 8.3 s, 0.4 s at 1 s.
+    before this step too (main 15.1 to 15.3 s, `transfer` alone 6.0 s), until D202's `transfer` took one seed. The
+    lost NOTIFY at 10 ms steps took 8.3 s, 0.4 s at 1 s.
