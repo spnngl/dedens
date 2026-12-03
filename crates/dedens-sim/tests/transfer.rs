@@ -7,7 +7,9 @@
 //! bounded per client and in all, past them a request is answered SERVFAIL, and a transfer whose reader reads
 //! nothing is cut when a write waits `TCP_WRITE`, its place given back.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use dedens_sim::client::Carrier;
 use dedens_sim::topology::Topology;
 use dedens_sim::{framing, seed};
 use dedens_zone::{Source, Zone};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use turmoil::net::TcpStream;
 
 use crate::util::{SECOND, answered};
@@ -30,6 +32,9 @@ const ID: u16 = 0x0b0e;
 /// The seed of `just check`, one of D133's five: the root zone's 86 messages, read by two readers then flooded, take
 /// 1.6 s a seed in a debug build, within the family's budget of 2 s (D164, D202). `DEDENS_SIM_SEED` and `DEDENS_SIM_RUNS` replace it.
 const SEEDS: &[u64] = &[42];
+
+/// The seeds of the flood, whose timing the seed moves: the family's budget holds them (D164, D202).
+const FLOOD_SEEDS: &[u64] = &[42, 7, 2026];
 
 /// The step of the simulation, and the pause of the slow reader before each message: the 86 messages take it 8.6 s,
 /// within `TCP_WRITE` (10 s) for each.
@@ -132,17 +137,26 @@ async fn axfr(resolver: SocketAddr) -> turmoil::Result<(TcpStream, Message<'stat
     Ok((stream, message))
 }
 
+/// How soon the late client asks again once the transfers are due to be cut.
+const PROBE: Duration = Duration::from_millis(100);
+
 /// The bound: `TRANSFERS_PER_CLIENT` (2) and `TRANSFERS` (10) at once, a write waiting at most `TCP_WRITE` (10 s)
-/// (D214). The flood: five clients start two AXFRs each and read nothing past the first message. The answers:
-/// SERVFAIL to a third request of one of them and to a request of another client, the UDP queries of that client
-/// answered meanwhile, and its AXFR the zone whole once the stalled transfers are cut. The metric:
-/// `TRANSFERS_TOTAL` by outcome, `limited` 2, `cut` 10, `done` 1.
+/// (D214). The flood: the first client starts two AXFRs and asks a third at once, while the four others sleep, so
+/// that only its own bound can refuse it; then each of the four starts two and reads nothing past the first
+/// message, as the first. The answers: SERVFAIL to the third request of the first client and, the ten transfers
+/// running, to a request of another client, the UDP queries of that client answered meanwhile; asked again every
+/// [`PROBE`] from 9 s after the first transfer opened, that client gets its AXFR, the zone whole, 10 s to 10.5 s after
+/// it opened, the `TCP_WRITE` after the first stalled write: no sooner, no later. The metric: `TRANSFERS_TOTAL` by
+/// outcome, `limited` 2 and the requests of the late client refused before the cut, `cut` 10, `done` 1.
 #[test]
 fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
     let soa = Question::new(Name::root(), RecordType::SOA);
     let expected = answered(&ROOT, &soa);
     let records = ROOT.record_count();
-    seed::each(SEEDS, |seed| {
+    seed::each(FLOOD_SEEDS, |seed| {
+        // When the first client's first transfer opened, for the late client, and how many of its requests were refused.
+        let opened = Rc::new(Cell::new(None::<Instant>));
+        let probed = Rc::new(Cell::new(0_u64));
         let mut world = Topology::new()
             .resolver(|_| primary(&ROOT))
             .dedensd()
@@ -155,15 +169,22 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
             .build(seed);
         let resolver = world.resolver;
         for (index, flooder) in FLOODERS.into_iter().enumerate() {
+            let first_opened = Rc::clone(&opened);
             world.client_at(flooder, async move |_| {
+                if index > 0 {
+                    // The first client's third request meets two transfers running: only its own bound refuses it.
+                    sleep(SECOND).await;
+                }
                 let (_first, opened) = axfr(resolver).await?;
+                if index == 0 {
+                    first_opened.set(Some(Instant::now()));
+                }
                 let (_second, also) = axfr(resolver).await?;
                 assert_eq!(
                     (opened.header.rcode, also.header.rcode),
                     (Rcode::NOERROR, Rcode::NOERROR)
                 );
                 if index == 0 {
-                    sleep(SECOND).await;
                     let (_, third) = axfr(resolver).await?;
                     assert_eq!(
                         third.header.rcode,
@@ -177,6 +198,7 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
             });
         }
         let soa = soa.clone();
+        let refused_before = Rc::clone(&probed);
         world.client_at(LATE, async move |stub| {
             sleep(2 * SECOND).await;
             let (_, refused) = axfr(resolver).await?;
@@ -186,8 +208,21 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
                 "an eleventh transfer at once"
             );
             stub.expect(soa, Carrier::Udp).await?;
-            sleep(10 * SECOND).await;
-            let (mut stream, mut message) = axfr(resolver).await?;
+            let first = opened.get().expect("the first transfer opened");
+            tokio::time::sleep_until(first + 9 * SECOND).await;
+            let (mut stream, mut message) = loop {
+                let (stream, message) = axfr(resolver).await?;
+                if message.header.rcode != Rcode::SERVFAIL {
+                    break (stream, message);
+                }
+                refused_before.set(refused_before.get() + 1);
+                sleep(PROBE).await;
+            };
+            let freed = first.elapsed();
+            assert!(
+                (10 * SECOND..10 * SECOND + SECOND / 2).contains(&freed),
+                "a place free {freed:?} after the first transfer opened"
+            );
             let (mut read, mut soas) = (0, 0);
             loop {
                 assert_eq!(message.header.rcode, Rcode::NOERROR);
@@ -206,7 +241,8 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
             Ok(())
         });
         let (_, counters) = world.run_counted().expect("the run passes its checks");
-        let outcomes = [("limited", 2), ("cut", 10), ("done", 1)].map(|(outcome, count)| {
+        let limited = 2 + probed.get();
+        let outcomes = [("limited", limited), ("cut", 10), ("done", 1)].map(|(outcome, count)| {
             let name = format!("{TRANSFERS_TOTAL}{{outcome={outcome},type=axfr}}");
             (counters.get(&name).copied(), count)
         });
