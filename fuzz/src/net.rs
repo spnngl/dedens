@@ -1,16 +1,17 @@
 //! Targets of dedens-net: `resolv.conf`, the DNS stamps of `DNSCrypt`, the sans-IO core of `DoH` (RFC 8484): URI
-//! Templates, a server's reading of requests and a client's reading of responses, and the stream of a zone transfer
-//! (D210).
+//! Templates, a server's reading of requests and a client's reading of responses, the stream of a zone transfer
+//! (D210), and the response to a NOTIFY (D217).
 
 use std::cmp::Ordering;
 
 use dedens_net::doh::{self, Method, Template};
+use dedens_net::notify;
 use dedens_net::resolv_conf::ResolvConf;
 use dedens_net::stamp::{Relay, Stamp};
 use dedens_net::transfer::stream::{Asked, Reader, Step};
 use dedens_net::transfer::{Limits, Transfer};
 use dedens_proto::rdata::RData;
-use dedens_proto::{MAX_MESSAGE_LEN, Message, Name, RecordType, Serial, find_tsig};
+use dedens_proto::{MAX_MESSAGE_LEN, Message, Name, Opcode, RecordType, Serial, find_tsig};
 use dedens_tsig::{Algorithm, Key, ResponseVerifier};
 use dedens_zone::Changeset;
 
@@ -240,14 +241,68 @@ pub fn transfer_stream(data: &[u8]) {
 ///
 /// On a bug in the reader or the verifier.
 pub fn transfer_signed(data: &[u8]) {
+    transfer(data, Some(&key()));
+}
+
+/// Arbitrary bytes as a NOTIFY and the datagrams that come back (RFC 1996, D217), each behind its length in two
+/// octets, the request first: [`notify::answer`] takes only a response of the request's ID with its question, and
+/// with a signed request, one signed with the key of [`transfer_signed`].
+///
+/// # Panics
+///
+/// On a bug in the reader.
+pub fn notify_answer(data: &[u8]) {
+    let mut messages = frames(data);
+    let Some(wire) = messages.next() else {
+        return;
+    };
+    let Ok(request) = Message::decode(wire) else {
+        return;
+    };
+    let key = key();
+    let (mut verifier, now) = match find_tsig(wire) {
+        Ok(Some(tsig)) if &tsig.name == key.name() => (
+            Some(ResponseVerifier::new(&key, tsig.tsig.mac())),
+            tsig.tsig.time_signed(),
+        ),
+        _ => (None, 0),
+    };
+    let request = request.message;
+    let Some(question) = request.questions.first() else {
+        return;
+    };
+    for message in messages {
+        if notify::answer(
+            message,
+            request.header.id,
+            &question.name,
+            verifier.as_mut(),
+            now,
+        )
+        .is_some()
+        {
+            let response = Message::decode(message).expect("an answer decodes").message;
+            assert_eq!(response.header.id, request.header.id, "another ID");
+            assert_eq!(response.header.opcode, Opcode::NOTIFY, "another opcode");
+            assert_eq!(response.questions.len(), 1, "other questions");
+            assert_eq!(response.questions[0].name, question.name, "another zone");
+            assert!(
+                verifier.is_none() || find_tsig(message).is_ok_and(|tsig| tsig.is_some()),
+                "unsigned"
+            );
+        }
+    }
+}
+
+/// The key of the captures (D203), which signed the seeds of `axfr-tsig-stream`.
+fn key() -> Key {
     let name = Name::from_labels([b"dedens-test-key".as_slice()]).expect("a valid name");
-    let key = Key::from_base64(
+    Key::from_base64(
         name,
         Algorithm::HmacSha256,
         "ZGVkZW5zIHRlc3Qga2V5IGZvciBUU0lHIGNhcHR1cmVzCg==",
     )
-    .expect("a key");
-    transfer(data, Some(&key));
+    .expect("a key")
 }
 
 /// The transfer of `data`: with `key`, the request's TSIG gives the MAC and the time of the verifier.

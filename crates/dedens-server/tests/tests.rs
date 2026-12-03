@@ -6,6 +6,7 @@ mod authoritative;
 mod dnssec;
 #[cfg(feature = "metrics")]
 mod metrics;
+mod notify;
 mod prewarm;
 mod recurse;
 mod stages;

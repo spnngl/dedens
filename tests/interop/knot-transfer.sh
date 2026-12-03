@@ -3,9 +3,11 @@
 # D203's image (`just authoritative-images`), transfers it, unsigned then signed with a TSIG key (HMAC-SHA256) that
 # the zone's `transfer` line requires. Knot must hold the zone at dedensd's serial with as many records as `kdig`
 # reads in dedensd's AXFR, its log saying AXFR. Then the zone changes and dedensd reloads it: `ISI.EDU.` gains a
-# record (serial 20 to 21), the root goes from the capture at 2026111401 to the one at 2026112201; Knot refreshes
-# and its log must say IXFR. Needs the image, a container engine (`DEDENS_CONTAINER`, docker by default) whose
-# containers reach the host as `host.docker.internal`, `kdig` and `openssl` on the host. Run: `just transfer-interop`.
+# record (serial 20 to 21), the root goes from the capture at 2026111401 to the one at 2026112201; dedensd notifies
+# Knot (D217), signed with the key in the signed run, Knot's refresh 30 min away at least: within 3 s, NSD's wait for
+# an answer (one retry interval), Knot must be at the new serial, its log saying IXFR. Needs the image, a container
+# engine (`DEDENS_CONTAINER`, docker by default) whose containers reach the host as `host.docker.internal` and publish
+# a UDP port on the host's loopback, `kdig` and `openssl` on the host. Run: `just transfer-interop`.
 # Prints one line a transfer and exits 1 at the first failure, the logs of both servers kept in the printed directory.
 set -euo pipefail
 
@@ -17,6 +19,7 @@ dedensd="$top/target/debug/dedensd"
 work="$(mktemp -d)"
 chmod 777 "$work"
 port=$((20000 + RANDOM % 20000))
+knot_port=$((port + 1))
 secret="$(openssl rand -base64 32)"
 container="dedens-knot-transfer-$$"
 pid=""
@@ -40,16 +43,16 @@ host="$("$engine" run --rm --add-host=host.docker.internal:host-gateway --entryp
 printf '%s' "$secret" >"$work/secret"
 chmod 600 "$work/secret"
 
-# Waits up to 120 s for `$1` to succeed.
+# Waits for `$1` to succeed, tried every 0.5 s `$2` times (240 by default: 120 s).
 wait_for() {
-    for _ in $(seq 240); do
+    for _ in $(seq "${2:-240}"); do
         if eval "$1"; then return 0; fi
         sleep 0.5
     done
     return 1
 }
 
-# dedensd serving zone `$1` from file `$2`, its transfers signed when `$3` is `signed`.
+# dedensd serving zone `$1` from file `$2`, notifying Knot, its transfers and NOTIFY signed when `$3` is `signed`.
 serve() {
     local keys="" key=""
     if [[ $3 == signed ]]; then
@@ -65,7 +68,8 @@ stages:
   zones:
     type: authoritative
     zones:
-      - {name: '$1', file: '$2', transfer: [{networks: ['0.0.0.0/0', '::/0']$key}]}
+      - {name: '$1', file: '$2', transfer: [{networks: ['0.0.0.0/0', '::/0']$key}],
+         notify_to: [{address: '127.0.0.1:$knot_port'$key}]}
 EOF
     : >"$work/dedensd.log"
     "$dedensd" --config "$work/dedensd.yaml" 2>"$work/dedensd.log" &
@@ -89,7 +93,7 @@ knot() {
     cat >"$work/knot/knot.conf" <<EOF
 server:
   rundir: /tmp
-  listen: 127.0.0.1@5300
+  listen: 0.0.0.0@5300
 log:
   - target: stdout
     any: info
@@ -100,15 +104,22 @@ remote:
   - id: dedensd
     address: $host@$port
     $ref
+acl:
+  - id: notify
+    address: 0.0.0.0/0
+    action: notify
+    $ref
 zone:
   - domain: $1
     master: dedensd
+    acl: notify
     storage: /tmp
     zonefile-load: none
     zonefile-sync: -1
     journal-content: changes
 EOF
     "$engine" run -d --name "$container" --add-host=host.docker.internal:host-gateway -v "$work/knot:/knot" \
+        -p "127.0.0.1:$knot_port:5300/udp" \
         --entrypoint knotd "$image" -c /knot/knot.conf >/dev/null
 }
 
@@ -124,7 +135,8 @@ check() {
     [[ -n $want ]] || fail "dedensd does not answer the SOA of $apex"
     wait_for "knotc zone-status '$apex' 2>/dev/null | grep -q 'serial: $want '" \
         || fail "$kind of $apex ($mode): Knot is not at serial $want"
-    "$engine" logs "$container" 2>&1 | grep -qi "\[$apex\] $kind, incoming, remote .*, finished" \
+    # `grep -c` reads the log to its end: `-q` would stop the engine's `logs` on a closed pipe, failing `pipefail`.
+    "$engine" logs "$container" 2>&1 | grep -ci "\[$apex\] $kind, incoming, remote .*, finished" >/dev/null \
         || fail "$kind of $apex ($mode): Knot's log has no $kind"
     [[ $mode == signed ]] && tsig=(-y "hmac-sha256:transfer:$secret")
     local sent held
@@ -132,6 +144,11 @@ check() {
     held="$(knotc zone-read "$apex" | grep -c .)"
     [[ $((sent - 1)) -eq $held ]] || fail "$kind of $apex ($mode): Knot holds $held records, dedensd sent $((sent - 1))"
     echo "ok $kind $apex serial $want, $held records ($mode)"
+}
+
+# Knot at serial `$2` of zone `$1` within 3 s, notified by dedensd (D217): its refresh is 30 min away at least.
+notified() {
+    wait_for "knotc zone-status '$1' 2>/dev/null | grep -q 'serial: $2 '" 6 || fail "NOTIFY of $1: Knot is not at serial $2"
 }
 
 testdata="$top/testdata"
@@ -166,7 +183,7 @@ for mode in unsigned signed; do
     echo "MOE MB B.ISI.EDU." >>"$work/mailboxes.zone"
     kill -HUP "$pid"
     wait_for "grep -q '\"reloaded\"' '$work/dedensd.log'" || fail "dedensd does not reload ISI.EDU."
-    knotc zone-refresh ISI.EDU. >/dev/null
+    notified ISI.EDU. 21
     check ISI.EDU. IXFR "$mode"
     stop
     cp "$work/mailboxes-before.zone" "$work/mailboxes.zone"
@@ -178,7 +195,7 @@ for mode in unsigned signed; do
     cp "$testdata/authoritative/zones/root.zone" "$work/root.zone"
     kill -HUP "$pid"
     wait_for "grep -q '\"reloaded\"' '$work/dedensd.log'" || fail "dedensd does not reload the root"
-    knotc zone-refresh . >/dev/null
+    notified . 2026112201
     check . IXFR "$mode"
     stop
 done

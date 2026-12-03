@@ -114,7 +114,8 @@
 //! An authoritative server (D208) has an authoritative stage first, alone or before the others: its zones are
 //! answered to every client, with AA; the names outside them go on to the next stages for the clients `access`
 //! permits, REFUSED (or dropped) for the others. Requests signed with one of `keys` are verified and their answers
-//! signed (RFC 8945, D211); a zone's `transfer`, `notify` and `update` lists permit nothing unless written.
+//! signed (RFC 8945, D211); a zone's `transfer`, `notify` and `update` lists permit nothing unless written. Each
+//! new serial of a zone is notified to its `notify_to` servers alone (RFC 1996, D217).
 //!
 //! ```yaml
 //! listen: ["0.0.0.0:53", "[::]:53"]
@@ -131,6 +132,8 @@
 //!         transfer:                  # each line: its networks, signed with `key` or unsigned without it
 //!           - {networks: ["192.0.2.0/24"], key: secondary}
 //!         notify: []                 # and `update`: up to 1000 networks a list
+//!         notify_to:                 # up to 16, sent each new serial over UDP; port 53 unless written
+//!           - {address: "192.0.2.54", key: secondary}
 //!       - name: example.net          # a secondary zone, kept in `state_dir`/zones (D215)
 //!         secondary:
 //!           primaries:               # asked in order; port 53 unless written
@@ -177,6 +180,7 @@ use dedens_tsig::Keyring;
 use serde::Deserialize;
 
 use self::access::{AccessFile, AccessSource};
+pub(crate) use self::authoritative::Peers;
 use self::authoritative::authoritative;
 use self::dnscrypt::DnscryptFile;
 #[cfg(feature = "dnscrypt")]
@@ -207,7 +211,6 @@ use self::tsig::{KeyFile, Keys, keys};
 use self::upstream::{Dnssec, Validation, forward};
 use crate::lists::Store;
 use crate::privileges::{Account, Identity};
-use crate::secondary::Secondary;
 
 /// The configuration file, as written.
 #[derive(Debug, Deserialize)]
@@ -290,8 +293,9 @@ pub(crate) struct Config {
     /// The apexes of the zones the authoritative stage answers to every client, in canonical order (D208).
     zones: Vec<String>,
     pub(crate) downloads: Downloads,
-    /// The secondary zones of the authoritative stages, which their thread transfers (D215).
-    pub(crate) secondaries: Vec<Secondary>,
+    /// The secondary zones of the authoritative stages, which their thread transfers (D215), and the versions their
+    /// targets are notified of (D217).
+    pub(crate) peers: Peers,
     /// Whether a zone takes updates: its versions are kept in `state_dir/zones` (D216).
     pub(crate) updating: bool,
     /// What upstream servers over TLS and QUIC are checked against.
@@ -416,17 +420,16 @@ fn build(
     let kept = started.map(|_| previous.keys().unwrap_or(&none));
     let keys = keys(&file.keys, kept, &mut store.key_files)?;
     let updating = file.stages.values().any(StageFile::updates);
-    let mut secondaries = Vec::new();
+    let mut peers = Peers::default();
     let (mut built, warmed) = stages(
         &file.pipeline,
         file.stages,
         (previous, allowance, &keys),
         &mut downloads,
-        (store, &mut secondaries),
+        (store, &mut peers),
     )?;
     // Each keeps its files in a directory of its apex (D215).
-    let mut apexes: Vec<_> = secondaries
-        .iter()
+    let mut apexes: Vec<_> = (peers.secondaries.iter())
         .map(|secondary| &secondary.apex)
         .collect();
     apexes.sort_unstable();
@@ -474,7 +477,7 @@ fn build(
         access: source,
         zones,
         downloads,
-        secondaries,
+        peers,
         updating,
         trust: trusted(file.upstream_ca.as_deref())?,
     })
@@ -519,7 +522,7 @@ fn stages(
     mut defined: BTreeMap<String, StageFile>,
     (previous, allowance, keys): (&Pipeline, Allowance, &Keys),
     downloads: &mut Downloads,
-    (store, secondaries): (&mut Store, &mut Vec<Secondary>),
+    (store, peers): (&mut Store, &mut Peers),
 ) -> anyhow::Result<(Vec<Stage>, Vec<Question<'static>>)> {
     forwards_or_recurses(order, &defined)?;
     let mut built = Vec::with_capacity(order.len());
@@ -609,7 +612,7 @@ fn stages(
                 recurse(name, file, (&built, previous), (root, allowance))?
             }
             StageFile::Authoritative(file) => {
-                authoritative(name, &file, keys, (&mut *downloads, store, secondaries))?
+                authoritative(name, &file, keys, (&mut *downloads, store, peers))?
             }
             StageFile::Tlds {} => Stage::Plugin(Box::new(TopLevel::new(
                 downloads.tlds(store)?,

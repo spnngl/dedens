@@ -361,9 +361,9 @@ fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdat
 # fuzz/seeds/root-5011.state (D200) in fuzz/target/seeds/roots; the responses of the captured resolutions of
 # testdata/recursion and testdata/recursion/minimised (D188), kept there in base64, one to a file in
 # fuzz/target/seeds/recursion; the journal file of fuzz/seeds/example.journal (D207) in fuzz/target/seeds/journal; the
-# zone transfers over TCP of testdata/authoritative/recordings, each message behind its length in two octets, but
-# the unsigned root's (D210), one to a file in fuzz/target/seeds/transfer, and the request of each alone, over any
-# transport, beside it (D214); the first request of each UPDATE recording there (D216), one to a file in
+# zone transfers and NOTIFY exchanges (D217) over TCP of testdata/authoritative/recordings, each message behind its
+# length in two octets, but the unsigned root's (D210), one to a file in fuzz/target/seeds/transfer, and the request
+# of each alone, over any transport, beside it (D214); the first request of each UPDATE recording there (D216), one to a file in
 # fuzz/target/seeds/update.
 # `seeds()` of fuzz/src/smoke.rs reads the same.
 [private]
@@ -394,7 +394,8 @@ fuzz-seeds:
             my $wire = decode_base64($seed);
             open $out, ">", "fuzz/target/seeds/transfer/$id" or die unless $out;
             print $out pack("n", length $wire), $wire
-        }' testdata/authoritative/recordings/axfr-*.yaml testdata/authoritative/recordings/ixfr-*.yaml
+        }' testdata/authoritative/recordings/axfr-*.yaml testdata/authoritative/recordings/ixfr-*.yaml \
+        testdata/authoritative/recordings/notify-*.yaml
     perl -MMIME::Base64 -ne '
         if ($ARGV ne $file) { $file = $ARGV; ($id = $ARGV) =~ s{.*/|\.yaml$}{}g; $done = 0 }
         $client = $1 eq "client" if /^\s*from: (\w+)$/;
@@ -663,8 +664,8 @@ odoh-live:
 odoh-interop:
     uv run tests/interop/odoh.py
 
-# Knot DNS as a secondary of `dedensd`: every test zone by AXFR, two by IXFR after a reload, unsigned and signed
-# (D214). Needs the Knot image of `authoritative-images`, `kdig` and `openssl`.
+# Knot DNS as a secondary of `dedensd`: every test zone by AXFR, two by IXFR after a reload and its NOTIFY, unsigned
+# and signed (D214, D217). Needs the Knot image of `authoritative-images`, `kdig` and `openssl`.
 transfer-interop:
     DEDENS_CONTAINER={{ container }} bash tests/interop/knot-transfer.sh
 

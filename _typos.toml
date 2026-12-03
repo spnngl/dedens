@@ -41,6 +41,8 @@ extend-ignore-re = [
 [default.extend-identifiers]
 # A GitHub user whose allowlist Phishing Army filters with (`docs/blocklists/blocklists.yaml`)
 anudeepND = "anudeepND"
+# NSD's constant, as spelled in `xfrd-notify.c` (D217)
+XFRD_NOTIFY_RETRY_TIMOUT = "XFRD_NOTIFY_RETRY_TIMOUT"
 
 [default.extend-words]
 # Extended DNS Error (RFC 8914)

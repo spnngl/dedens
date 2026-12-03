@@ -39,7 +39,7 @@ mod validate;
 mod zone_access;
 
 pub use access::{Access, Denial, Network, NetworkError};
-pub use authoritative::{Authoritative, Authority, Duplicate};
+pub use authoritative::{Authoritative, Authority, Duplicate, Notified};
 pub use budget::{Budget, BudgetError, Budgets, MAX_BUDGET, Slot, Spent};
 pub use cookie::{Cookies, Secret, SecretError, Secrets, Standing};
 pub use forward::{Forward, OdohProxy, Server, Via};

@@ -44,3 +44,7 @@ belongs in `crates/dedens-server` and its sans-IO tests.
 - An updated primary (D216) keeps its files in the same layout (`secondary::zone_dir`, `disk::write_zone`), written by
   the thread reloading, not the secondaries': a `timers` file marks a secondary's directory, which updates neither
   read nor write (a zone that changed kind keeps its old copy). Whoever reads a zone's directory checks that.
+- A NOTIFY taken (D217): a transport sends a `Step::Notify`'s reply and hands its `Notified` to
+  `thread.current.notifies()`, which never waits; the secondaries' thread reads them beside its commands. The NOTIFY
+  sent are the `dedensd-notify` thread's (`notify.rs`), fed by the thread reloading's `Notifier` from each
+  configuration built: a new way for a zone's version to change goes through a rebuild, or its NOTIFY is not sent.

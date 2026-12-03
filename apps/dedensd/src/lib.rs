@@ -15,6 +15,7 @@ mod download;
 mod flights;
 mod lists;
 mod log;
+mod notify;
 #[cfg(feature = "odoh")]
 mod odoh;
 mod privileges;
@@ -126,8 +127,8 @@ pub fn main() -> anyhow::Result<()> {
     // has started a thread yet, so none keeps root; a reload reads as the user (D122). What was read as root is
     // replaced, not kept beside what serves.
     if let Some((again, read)) = drop_root(plan, &config, &file, &mut store)? {
-        (text, config.pipeline, config.downloads, config.secondaries) =
-            (again, read.pipeline, read.downloads, read.secondaries);
+        (text, config.pipeline, config.downloads, config.peers) =
+            (again, read.pipeline, read.downloads, read.peers);
     }
     let listen = config.listen.clone();
     let presented = config.presented.map(Arc::new);
@@ -149,7 +150,7 @@ pub fn main() -> anyhow::Result<()> {
             dnscrypt: config.dnscrypt.clone(),
         },
         config.downloads,
-        (store, config.secondaries),
+        (store, config.peers),
     )
     .context("cannot handle SIGHUP")?;
     log::notices(&listen, &services);
@@ -367,6 +368,7 @@ fn process() {
     serve::describe();
     rollover::describe();
     secondary::describe();
+    notify::describe();
     zones::describe();
     isolate::hook();
     #[cfg(unix)]
@@ -455,7 +457,7 @@ fn dirs<'a>(
 /// updates (D216). The user must write that directory then, as it must write `downloads.dir` for downloads: an
 /// UPDATE that cannot be saved is SERVFAIL, and a secondary that cannot keep its zone is not one.
 fn kept(config: &Config) -> bool {
-    config.updating || !config.secondaries.is_empty()
+    config.updating || !config.peers.secondaries.is_empty()
 }
 
 /// Applies `plan` (D122). After a drop, the configuration `file` is read again as the user, so that a file it cannot

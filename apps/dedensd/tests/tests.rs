@@ -15,6 +15,8 @@ mod flights;
 mod huge_pages;
 mod listeners;
 mod lists;
+#[cfg(unix)]
+mod notify;
 #[cfg(feature = "odoh")]
 mod odoh;
 mod prewarm;

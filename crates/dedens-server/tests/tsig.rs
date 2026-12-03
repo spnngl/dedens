@@ -417,15 +417,16 @@ fn s5_3_a_reply_with_a_cookie_and_padding_is_signed_after_them() {
     assert_eq!(reply.additional.len(), 1, "the TSIG alone, past the OPT");
 }
 
-/// RFC 1996 §4.7, RFC 8945 §5.3: a NOTIFY is not implemented yet (D211), and a signed one is told so signed.
+/// RFC 1996 §3.10, RFC 8945 §5.3: a NOTIFY the zone's list does not permit is REFUSED (D217), and a signed one is
+/// told so signed.
 #[test]
-fn s5_3_a_signed_notify_is_answered_notimp_signed() {
+fn s5_3_a_signed_notify_not_permitted_is_refused_signed() {
     let key = key();
     let mut query = Message::query(7, Question::new(dns("example."), RecordType::SOA));
     query.header.opcode = Opcode::NOTIFY;
     let (reply, mut verifier) = signed_answer(&server(NOW), &query, &key, Transport::Udp);
     assert_eq!(verifier.verify(&reply, NOW).ok(), Some(Verified::Signed));
     let reply = decode(&reply);
-    assert_eq!(reply.rcode(), Rcode::NOTIMP);
+    assert_eq!(reply.rcode(), Rcode::REFUSED);
     assert_eq!(reply.header.opcode, Opcode::NOTIFY);
 }

@@ -8,8 +8,10 @@
 //! answered SERVFAIL (`Authoritative::with_unavailable`). The task is generic over [`Io`], so that the simulator
 //! drives its clock (D182).
 //!
-//! A refresh asks each primary in order for its SOA, then transfers from the first that answers when its serial is
-//! ahead of ours (RFC 1982): IXFR from ours, AXFR without one, `dedens_net::transfer` falling back from one to the
+//! A NOTIFY the pipeline took ([`Notifies`], D217) makes the zone due now, and its primary of the NOTIFY's address the
+//! first asked (RFC 1996 §3.11); one during a refresh, due again once it ends (§4.4), as NSD does
+//! (`xfrd_handle_notify_and_start_xfr`). A refresh asks each primary in order for its SOA, then transfers from the
+//! first that answers when its serial is ahead of ours (RFC 1982): IXFR from ours, AXFR without one, `dedens_net::transfer` falling back from one to the
 //! other (D210). A primary whose serial is behind ours is not followed: the version stays and its expire runs on,
 //! as Knot does (`finalize_timers_noexpire`, `src/knot/events/handlers/refresh.c`). A transfer is checked as a zone
 //! file is (D204): its warnings are logged, an error refuses it and the last version stays.
@@ -19,7 +21,7 @@ mod timers;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeFrom;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -30,6 +32,7 @@ use std::{future, thread};
 use dedens_net::io::{Compio, Io};
 use dedens_net::transfer::{self, Limits, Transfer, TransferError};
 use dedens_proto::{Name, Serial};
+use dedens_server::Notified;
 use dedens_tsig::Key;
 use dedens_zone::{Changeset, Loaded, Report, Zone};
 use futures_util::FutureExt as _;
@@ -85,15 +88,38 @@ pub(crate) struct Primary {
 enum Command {
     /// The secondary zones are now these.
     Configure(Vec<Secondary>),
-    /// Refresh this zone now.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "NOTIFY sends it, step 15 of the authoritative phase"
-        )
-    )]
-    Refresh(Name<'static>),
+}
+
+/// The most NOTIFY requests waiting for the secondaries' thread: 10 000, one for each zone a configuration holds
+/// (`MAX_ZONES`), which a primary reloading them all sends at once; past it one is dropped, and its zone refreshed
+/// at its timer. The thread takes each in a map lookup, but none while it reads the files of new zones (a second for
+/// the root's, D215). Knot and NSD queue none: Knot schedules the zone's refresh at once (`notify_process_query`),
+/// NSD hands it to `xfrd` through its IPC buffers.
+const MAX_NOTIFIED: usize = 10_000;
+
+/// Where the serving threads hand the NOTIFY requests the pipeline took (D217), for the secondaries' thread: one
+/// channel for the life of the process, which the thread drains once started; those waiting before are of zones
+/// it reads at its start anyway.
+#[derive(Debug)]
+pub(crate) struct Notifies {
+    sender: flume::Sender<Notified>,
+    receiver: flume::Receiver<Notified>,
+}
+
+impl Default for Notifies {
+    fn default() -> Self {
+        let (sender, receiver) = flume::bounded(MAX_NOTIFIED);
+        Self { sender, receiver }
+    }
+}
+
+impl Notifies {
+    /// Hands `notified` to the secondaries' thread; dropped past [`MAX_NOTIFIED`] waiting.
+    pub(crate) fn hand(&self, notified: Notified) {
+        if let Err(flume::TrySendError::Full(notified)) = self.sender.try_send(notified) {
+            tracing::debug!(zone = %notified.apex(), "too many NOTIFY waiting: dropped");
+        }
+    }
 }
 
 /// The secondaries' thread, started with the first secondary zone configured.
@@ -105,6 +131,8 @@ pub(crate) struct Secondaries {
     warned: Option<PathBuf>,
     /// Where new versions go.
     wakes: mpsc::Sender<Wake>,
+    /// The NOTIFY requests the thread takes.
+    notified: flume::Receiver<Notified>,
     /// The thread's commands, once started.
     commands: Option<flume::Sender<Command>>,
     /// The zones the thread was last told: a reload that changes none costs it nothing, where each transfer of a
@@ -113,12 +141,14 @@ pub(crate) struct Secondaries {
 }
 
 impl Secondaries {
-    /// The thread of the secondary zones kept in `state_dir`, giving its versions to `wakes`; not started yet.
-    pub(crate) fn new(state_dir: &Path, wakes: mpsc::Sender<Wake>) -> Self {
+    /// The thread of the secondary zones kept in `state_dir`, giving its versions to `wakes` and taking the NOTIFY
+    /// requests of `notifies`; not started yet.
+    pub(crate) fn new(state_dir: &Path, wakes: mpsc::Sender<Wake>, notifies: &Notifies) -> Self {
         Self {
             state_dir: state_dir.to_path_buf(),
             warned: None,
             wakes,
+            notified: notifies.receiver.clone(),
             commands: None,
             told: Vec::new(),
         }
@@ -141,10 +171,13 @@ impl Secondaries {
         if self.commands.is_none() && !secondaries.is_empty() {
             let (commands, received) = flume::unbounded();
             let (state_dir, wakes) = (self.state_dir.clone(), self.wakes.clone());
+            let notified = self.notified.clone();
             let started = thread::Builder::new()
                 .name("dedensd-secondaries".to_owned())
                 .spawn(move || match crate::serve::runtime() {
-                    Ok(runtime) => runtime.block_on(run(Compio, state_dir, received, wakes)),
+                    Ok(runtime) => {
+                        runtime.block_on(run(Compio, state_dir, (received, notified), wakes));
+                    }
                     Err(error) => tracing::error!(%error, "secondary zones not served: no runtime"),
                 });
             match started {
@@ -159,21 +192,6 @@ impl Secondaries {
                 .is_ok()
         {
             self.told = secondaries;
-        }
-    }
-
-    /// Refreshes the secondary zone of apex `apex` now, as a NOTIFY asks (RFC 1996 §3.11); nothing when it is not
-    /// one, or a refresh of it is under way.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "NOTIFY calls it, step 15 of the authoritative phase"
-        )
-    )]
-    pub(crate) fn refresh(&self, apex: Name<'static>) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::Refresh(apex));
         }
     }
 }
@@ -204,6 +222,19 @@ struct Held {
     tries: u32,
     /// The refresh under way, if any.
     refreshing: Option<Refreshing>,
+    /// The address of the last NOTIFY not yet followed by the start of a refresh.
+    notified: Option<IpAddr>,
+}
+
+impl Held {
+    /// A NOTIFY from `from` at `now` (RFC 1996 §3.11): due now, or once the refresh under way ends (§4.4), its
+    /// primary of address `from` asked first.
+    fn notified(&mut self, from: IpAddr, now: u64) {
+        self.notified = Some(from);
+        if self.refreshing.is_none() {
+            self.next = self.next.min(now);
+        }
+    }
 }
 
 /// A refresh under way: its number, as the result of another is dropped; aborted when dropped, so that a zone
@@ -250,9 +281,13 @@ fn start(
             zone.refreshing = Some(Refreshing { number, abort });
             let ours =
                 (zone.version.as_ref()).map(|(version, _)| Serial::new(version.soa().serial));
+            let mut primaries = zone.primaries.clone();
+            if let Some(from) = zone.notified.take() {
+                primaries.sort_by_key(|primary| primary.address.ip() != from);
+            }
             Start {
                 apex: apex.clone(),
-                primaries: zone.primaries.clone(),
+                primaries,
                 ours,
                 number,
                 registration,
@@ -277,6 +312,7 @@ fn soonest(held: &BTreeMap<Name<'static>, Held>, in_flight: usize) -> Option<u64
 enum Event {
     /// A command; `None` once the sender dropped.
     Command(Option<Command>),
+    Notified(Notified),
     Refreshed(Refreshed),
     /// A timer: the top of the loop does what is due.
     Due,
@@ -309,12 +345,12 @@ enum Outcome {
     Failed,
 }
 
-/// The secondaries' task: the zones of the commands received, their files in `state_dir`, their versions sent to
-/// `wakes`. Ends when the commands' sender drops.
+/// The secondaries' task: the zones of the commands received, refreshed as the NOTIFY requests `notified` ask too,
+/// their files in `state_dir`, their versions sent to `wakes`. Ends when the commands' sender drops.
 async fn run<N: Io>(
     io: N,
     state_dir: PathBuf,
-    commands: flume::Receiver<Command>,
+    (commands, notified): (flume::Receiver<Command>, flume::Receiver<Notified>),
     wakes: mpsc::Sender<Wake>,
 ) {
     let mut held = BTreeMap::<Name<'static>, Held>::new();
@@ -337,7 +373,14 @@ async fn run<N: Io>(
         }
         let soonest = soonest(&held, refreshing.len());
         let event = {
-            let command = pin!(commands.recv_async());
+            let command = pin!(async {
+                match select(commands.recv_async(), notified.recv_async()).await {
+                    Either::Left((command, _)) => Event::Command(command.ok()),
+                    Either::Right((Ok(notified), _)) => Event::Notified(notified),
+                    // Gone with the process's `Current`: the commands' end comes next.
+                    Either::Right((Err(_), command)) => Event::Command(command.await.ok()),
+                }
+            });
             let refreshed = pin!(async {
                 match refreshing.next().await {
                     Some(Ok(refreshed)) => Event::Refreshed(refreshed),
@@ -347,8 +390,7 @@ async fn run<N: Io>(
                 }
             });
             let either = select(command, refreshed).map(|either| match either {
-                Either::Left((command, _)) => Event::Command(command.ok()),
-                Either::Right((event, _)) => event,
+                Either::Left((event, _)) | Either::Right((event, _)) => event,
             });
             let deadline = soonest
                 .and_then(|at| (io.now()).checked_add(Duration::from_secs(at.saturating_sub(now))));
@@ -362,9 +404,10 @@ async fn run<N: Io>(
             Event::Command(Some(Command::Configure(secondaries))) => {
                 held = configure(held, secondaries, &state_dir, (&io, &wakes));
             }
-            Event::Command(Some(Command::Refresh(apex))) => {
-                if let Some(zone) = held.get_mut(&apex) {
-                    zone.next = zone.next.min(io.unix_time());
+            Event::Notified(notified) => {
+                if let Some(zone) = held.get_mut(notified.apex()) {
+                    tracing::debug!(zone = %notified.apex(), from = %notified.from(), "notify");
+                    zone.notified(notified.from(), io.unix_time());
                 }
             }
             Event::Command(None) => return,
@@ -459,6 +502,7 @@ fn adopt(
         next,
         tries: 0,
         refreshing: None,
+        notified: None,
     }
 }
 
@@ -664,6 +708,10 @@ fn refreshed_zone(
         zone.tries = zone.tries.saturating_add(1);
         bootstrap_at(now, zone.tries, draw)
     };
+    // A NOTIFY during the refresh may tell of a version newer than the one it found (RFC 1996 §4.4).
+    if zone.notified.is_some() {
+        zone.next = now;
+    }
     new
 }
 
@@ -679,8 +727,8 @@ mod tests {
     use super::disk::{Disk, Kept};
     use super::timers::bootstrap_at;
     use super::{
-        BTreeMap, Held, IN_FLIGHT, Outcome, Primary, Refreshing, Secondaries, Secondary, expire,
-        refreshed_zone, soonest, start,
+        BTreeMap, Held, IN_FLIGHT, Notifies, Outcome, Primary, Refreshing, Secondaries, Secondary,
+        expire, refreshed_zone, soonest, start,
     };
     use crate::rollover::Wake;
 
@@ -708,6 +756,7 @@ mod tests {
                 number: 0,
                 abort: AbortHandle::new_pair().0,
             }),
+            notified: None,
         }
     }
 
@@ -737,7 +786,7 @@ mod tests {
     #[test]
     fn the_thread_is_told_only_what_changed() {
         let (wakes, _) = mpsc::channel();
-        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes, &Notifies::default());
         let (commands, told) = flume::unbounded();
         secondaries.commands = Some(commands);
         let zone = |label: &str, address: &str, secret: &[u8]| Secondary {
@@ -779,7 +828,7 @@ mod tests {
     #[test]
     fn a_new_state_dir_is_told_only_once_the_thread_runs() {
         let (wakes, _) = mpsc::channel();
-        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes, &Notifies::default());
         secondaries.configure(Path::new("/b"), Vec::new());
         assert_eq!(
             secondaries.state_dir,
@@ -811,7 +860,7 @@ mod tests {
     #[test]
     fn the_zones_are_told_only_when_sent() {
         let (wakes, _) = mpsc::channel();
-        let mut secondaries = Secondaries::new(Path::new("/a"), wakes);
+        let mut secondaries = Secondaries::new(Path::new("/a"), wakes, &Notifies::default());
         let (commands, gone) = flume::unbounded();
         drop(gone);
         secondaries.commands = Some(commands);
@@ -1082,19 +1131,68 @@ mod tests {
         assert_ne!(super::draw(&Compio), super::draw(&Compio));
     }
 
-    /// RFC 1996 §3.11: the refresh a NOTIFY asks reaches the thread once it runs, and nothing before.
+    /// RFC 1996 §3.11, D217: a NOTIFY makes the zone due now, its primary of the NOTIFY's address asked first, the
+    /// others after in their order; one during a refresh makes it due once the refresh ends (§4.4), whatever it
+    /// found, and once only.
     #[test]
-    fn a_refresh_asked_reaches_the_running_thread() {
-        use super::{Command, Secondaries};
+    fn rfc1996_s3_11_a_notify_refreshes_from_its_primary_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = |address: &str| Primary {
+            address: address.parse().unwrap(),
+            key: None,
+        };
+        let mut zone = Held {
+            primaries: vec![
+                primary("192.0.2.1:53"),
+                primary("192.0.2.2:53"),
+                primary("192.0.2.3:53"),
+                primary("192.0.2.2:5353"),
+            ],
+            refreshing: None,
+            ..held(dir.path())
+        };
+        zone.notified("192.0.2.2".parse().unwrap(), 100);
+        assert_eq!(zone.next, 100);
+        let mut zones = BTreeMap::from([(apex(), zone)]);
+        let started = start(&mut zones, 100, IN_FLIGHT, &mut (0..));
+        let asked: Vec<_> = (started[0].primaries.iter())
+            .map(|primary| primary.address.to_string())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "192.0.2.2:53",
+                "192.0.2.2:5353",
+                "192.0.2.1:53",
+                "192.0.2.3:53"
+            ]
+        );
+        let zone = zones.get_mut(&apex()).unwrap();
+        zone.notified("192.0.2.3".parse().unwrap(), 200);
+        assert_eq!(zone.next, 100, "not due while under way");
+        zone.refreshing = None;
+        refreshed_zone(&apex(), zone, Outcome::UpToDate, (300, 0));
+        assert_eq!(zone.next, 300, "due again once it ends");
+        let started = start(&mut zones, 300, IN_FLIGHT, &mut (1..));
+        assert_eq!(started[0].primaries[0].address.to_string(), "192.0.2.3:53");
+        let zone = zones.get_mut(&apex()).unwrap();
+        zone.refreshing = None;
+        refreshed_zone(&apex(), zone, Outcome::UpToDate, (400, 0));
+        assert_eq!(zone.next, 400 + 3240, "the refresh's timer after");
+    }
 
-        let (wakes, _woken) = mpsc::channel();
-        let mut secondaries = Secondaries::new(Path::new("/nonexistent"), wakes);
-        secondaries.refresh(apex());
-        let (commands, received) = flume::unbounded();
-        secondaries.commands = Some(commands);
-        secondaries.refresh(apex());
-        assert!(matches!(received.try_recv(), Ok(Command::Refresh(asked)) if asked == apex()));
-        assert!(received.is_empty());
+    /// D217: the NOTIFY requests waiting are bounded by [`MAX_NOTIFIED`]: one past it is dropped, not waited for.
+    #[test]
+    fn the_notify_requests_waiting_are_bounded() {
+        use super::{MAX_NOTIFIED, Notifies};
+
+        let queue = Notifies::default();
+        let from = "192.0.2.1".parse().unwrap();
+        let notified = dedens_server::Notified::new(apex(), from);
+        for _ in 0..=MAX_NOTIFIED {
+            queue.hand(notified.clone());
+        }
+        assert_eq!(queue.receiver.len(), MAX_NOTIFIED);
     }
 
     /// The counters of the refreshes, by result, and of the expires are described and counted.

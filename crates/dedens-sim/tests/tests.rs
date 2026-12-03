@@ -11,6 +11,7 @@ mod forged;
 mod internet;
 mod limits;
 mod loss;
+mod notify;
 mod partition;
 mod pools;
 mod recurse;

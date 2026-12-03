@@ -1,14 +1,15 @@
-//! The counters of the `metrics` feature (D30, D91, D113, D208, D215).
+//! The counters of the `metrics` feature (D30, D91, D113, D208, D215, D217).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use dedens_dnssec::{Limits, TrustAnchors, Validator};
 use dedens_proto::edns::{Cookie, Edns, EdnsOption};
-use dedens_proto::{Flags, RecordType, Transport};
+use dedens_proto::{Flags, Message, Opcode, Question, RecordType, Transport};
 use dedens_server::{
-    Access, Allowance, Authoritative, Budget, Budgets, Clock, Cookies, Denial, Network, Pipeline,
-    Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step, Validating, ZoneAccess,
+    Access, Action, Allowance, Authoritative, Budget, Budgets, Clock, Cookies, Denial, Grant,
+    Network, Pipeline, Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step, Validating,
+    ZoneAccess,
 };
 use dedens_testkit::dnssec::Captures;
 use dedens_testkit::{dns, query};
@@ -127,6 +128,40 @@ fn authoritative_answers_are_counted_by_kind() {
             ("referral", 1),
             ("unavailable", 1)
         ])
+    );
+}
+
+/// `dedensd_authoritative_notifies_total{outcome}` counts the NOTIFY requests of a zone held, by outcome (D217):
+/// one the zone's list permits is accepted, one it does not refused; one of a zone not held counts nothing.
+#[test]
+fn notifies_are_counted_by_outcome() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let pipeline = metrics::with_local_recorder(&recorder, || {
+        let local: Network = "127.0.0.0/8".parse().expect("a network");
+        let access = ZoneAccess::default().with(Action::Notify, [Grant::new([local], None)]);
+        let stage =
+            Authoritative::guarded([(crate::authoritative::example(), access)]).expect("one zone");
+        Pipeline::new(vec![Stage::Authoritative(stage)])
+    });
+    let mut out = vec![0; 65535];
+    for (name, from) in [
+        ("example", Ipv4Addr::LOCALHOST),
+        ("example", Ipv4Addr::LOCALHOST),
+        ("example", Ipv4Addr::new(192, 0, 2, 1)),
+        ("example.org", Ipv4Addr::LOCALHOST),
+    ] {
+        let mut notify = Message::query(7, Question::new(dns(name), RecordType::SOA));
+        notify.header.opcode = Opcode::NOTIFY;
+        let _ = pipeline.query(&wire(&notify), Transport::Udp, from.into(), 0, &mut out);
+    }
+    assert_eq!(
+        counted(
+            &snapshotter,
+            "dedensd_authoritative_notifies_total",
+            "outcome"
+        ),
+        vec![("accepted".to_owned(), 2), ("refused".to_owned(), 1)]
     );
 }
 

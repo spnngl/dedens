@@ -66,7 +66,8 @@ fn play(
             | Step::Park(_)
             | Step::Resolve(_)
             | Step::Transfer(_)
-            | Step::Update(_)) => {
+            | Step::Update(_)
+            | Step::Notify(..)) => {
                 unreachable!("a prewarm does not reply: {step:?}")
             }
         }

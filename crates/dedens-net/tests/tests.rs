@@ -8,6 +8,7 @@ mod coap;
 mod dnscrypt;
 mod doh;
 mod exchange;
+mod notify;
 #[cfg(feature = "odoh")]
 mod odoh;
 mod quic;

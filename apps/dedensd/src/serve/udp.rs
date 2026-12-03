@@ -400,6 +400,10 @@ async fn udp_step<N: Io>(
         Step::Park(parked) => (None, Some(Ask::Parked(parked))),
         Step::Resolve(resolving) => (None, Some(Ask::Resolve(resolving))),
         Step::Update(updating) => (None, Some(Ask::Update(updating))),
+        Step::Notify(len, notified) => {
+            thread.current.notifies().hand(*notified);
+            (Some(len), None)
+        }
     };
     if let Some(len) = len {
         outbox
