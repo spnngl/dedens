@@ -29,7 +29,7 @@ use dedens_proto::edns::{Cookie, EdnsOption, EdnsView, OptionCode};
 use dedens_proto::{
     EncodeError, Flags, HEADER_LEN, MAX_NAME_LEN, Message, Name, Query, Rcode, Transport, Violation,
 };
-use dedens_tsig::{Key, ResponseError, ResponseVerifier, sign_request};
+use dedens_tsig::{Key, ResponseError, ResponseVerifier, SignError, sign_request};
 
 use crate::doh::Method;
 
@@ -317,10 +317,15 @@ impl Signing {
         self.unix + now.saturating_duration_since(self.at).as_secs()
     }
 
-    /// Signs `wire` at `now`. The only failure is a message with no room for the TSIG record, an encoding error.
+    /// Signs `wire` at `now`. It fails for want of room for the TSIG record ([`EncodeError::BufferFull`]), or when
+    /// the caller's message holds a TSIG already or records that do not decode ([`EncodeError::Unsignable`]).
     fn sign(&mut self, wire: &mut Vec<u8>, now: Instant) -> Result<(), EncodeError> {
         let verifier =
-            sign_request(&self.key, wire, self.unix(now)).map_err(|_| EncodeError::BufferFull)?;
+            sign_request(&self.key, wire, self.unix(now)).map_err(|error| match error {
+                SignError::TooLong | SignError::Count => EncodeError::BufferFull,
+                // The encoder's output is a whole message: only the caller's own records can fail the rest.
+                _ => EncodeError::Unsignable,
+            })?;
         self.mac = verifier.request_mac().to_vec();
         Ok(())
     }
@@ -392,7 +397,8 @@ impl Exchange {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::BufferFull`] when the TSIG record does not fit in the message.
+    /// [`EncodeError::BufferFull`] when the TSIG record does not fit in the message, [`EncodeError::Unsignable`]
+    /// when the message holds a TSIG already or records that do not decode.
     pub fn signed(mut self, key: &Key, unix: u64, now: Instant) -> Result<Self, EncodeError> {
         let mut signing = Signing {
             key: key.clone(),

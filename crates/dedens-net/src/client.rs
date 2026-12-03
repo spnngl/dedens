@@ -403,7 +403,7 @@ impl<N: Io> Client<N> {
     ///
     /// # Errors
     ///
-    /// As [`Client::exchange`]; [`ClientError::Encode`] when the TSIG record does not fit in the query.
+    /// As [`Client::exchange`]; [`ClientError::Encode`] when the TSIG record cannot be added to the query: no room, or a TSIG already.
     pub async fn exchange_signed(
         &self,
         query: Message<'_>,

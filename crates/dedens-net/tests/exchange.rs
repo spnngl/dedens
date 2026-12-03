@@ -18,8 +18,11 @@ use std::num::NonZeroU8;
 
 use dedens_net::exchange::{Failure, Options, Progress};
 use dedens_proto::edns::{Cookie, EdnsOption, OptionCode, UnknownOption};
-use dedens_proto::rdata::RData;
-use dedens_proto::{Class, Flags, Message, Rcode, Record, RecordType, Transport, Ttl, find_tsig};
+use dedens_proto::rdata::{RData, Txt};
+use dedens_proto::{
+    Class, EncodeError, Flags, MAX_MESSAGE_LEN, Message, Rcode, Record, RecordType, Transport, Ttl,
+    find_tsig,
+};
 use dedens_tsig::{Algorithm, Key, Keyring, ResponseError, verify_request};
 use proptest::prelude::*;
 
@@ -787,6 +790,48 @@ fn a_query_changed_by_a_fallback_is_signed_again() {
     );
     let response = expect_response(udp(exchange, &answer, now + secs(401)));
     assert_eq!(response.tsig, Some(Ok(())));
+}
+
+/// A message that holds a TSIG already cannot be signed: the error says so, not that the buffer is full.
+#[test]
+fn a_query_with_a_tsig_already_is_unsignable() {
+    let now = t0();
+    let exchange = start(&query(), Options::default(), now)
+        .signed(&tsig_key(), 1_000, now)
+        .expect("room for the TSIG");
+    let again = start(&sent(&exchange), Options::default(), now).signed(&tsig_key(), 1_000, now);
+    assert_eq!(again.err(), Some(EncodeError::Unsignable));
+}
+
+/// A query that fits in 65535 bytes but not with its TSIG record has no room for it: the buffer is full.
+#[test]
+fn a_query_with_no_room_for_its_tsig_is_a_buffer_full() {
+    let now = t0();
+    // A TXT record of strings that fill the message to ten bytes short of the 65535: `extra` bytes past the one an
+    // empty string takes, each string of `n` bytes taking `n + 1`.
+    let padded = |extra: usize| {
+        let mut left = extra;
+        let mut strings: Vec<Vec<u8>> = vec![Vec::new()];
+        while left > 0 {
+            let len = left.saturating_sub(1).min(255);
+            strings.push(vec![b'a'; len]);
+            left -= len + 1;
+        }
+        let txt = Txt::new(strings.iter().map(Vec::as_slice)).expect("strings");
+        let mut query = query();
+        query.additional.push(Record::new(
+            name("t.example."),
+            Class::IN,
+            Ttl::from_wire(0),
+            &RData::Txt(txt),
+        ));
+        query
+    };
+    let base = wire(&padded(0)).len();
+    let query = padded(MAX_MESSAGE_LEN - 10 - base);
+    assert_eq!(wire(&query).len(), MAX_MESSAGE_LEN - 10);
+    let signed = start(&query, Options::default(), now).signed(&tsig_key(), 1_000, now);
+    assert_eq!(signed.err(), Some(EncodeError::BufferFull));
 }
 
 #[test]

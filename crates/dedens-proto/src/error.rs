@@ -60,4 +60,8 @@ pub enum EncodeError {
     /// The opcode does not fit in the header's four bits (RFC 1035 §4.1.1).
     #[error("opcode above 15")]
     OpcodeOutOfRange,
+    /// The message cannot carry the TSIG record a caller signs it with: it holds one already, or records that do not
+    /// decode (RFC 8945 §5.1).
+    #[error("message cannot be signed")]
+    Unsignable,
 }
