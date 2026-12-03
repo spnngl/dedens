@@ -235,6 +235,21 @@ fn rfc5936_2_2_a_secondary_zone_is_transferred_kept_and_served_after_a_restart()
     }
 }
 
+/// D215: a secondary zone kept on disk is read before the listeners start: the first query, the primary out of
+/// reach, is answered from the files, not SERVFAIL until the secondaries' thread has read them.
+#[test]
+fn d215_a_restarted_secondary_answers_its_first_query_from_its_files() {
+    let state = tempfile::tempdir().expect("a directory");
+    let example = dedens_testkit::path("zones/rfc4035_appendix_a.zone");
+    kept(state.path(), "example.", &example, (0, now() + 3_600_000));
+    let (_quiet, nobody) = silent();
+    let server = Server::configured(|listen| secondary(listen, "example.", nobody, state.path()));
+    let reply = ask_soa(&server, "example.");
+    assert_eq!(reply.rcode(), Rcode::NOERROR, "{reply:?}");
+    assert!(reply.header.flags.contains(Flags::AA), "{reply:?}");
+    assert_eq!(serial(&reply), Some(EXAMPLE));
+}
+
 /// RFC 1995 §4: a zone kept at an older serial is brought to the primary's by the difference, journaled.
 #[test]
 fn rfc1995_4_a_zone_kept_on_disk_is_brought_up_to_date_by_an_ixfr() {

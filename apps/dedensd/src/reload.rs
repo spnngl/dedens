@@ -20,7 +20,7 @@ use crate::notify::Notifier;
 use crate::privileges::Identity;
 use crate::rollover::{self, Probe, Wake};
 use crate::roots::{self, Refresh};
-use crate::secondary::{Notifies, Secondaries};
+use crate::secondary::{Notifies, Restored, Secondaries};
 use crate::serve::transfer::Transfers;
 use crate::sync::{self, AtomicU64, Mutex, Ordering, PoisonError};
 use crate::updates::{Asked, Updates};
@@ -260,7 +260,8 @@ fn hangups(_: mpsc::Sender<Wake>) -> io::Result<()> {
 /// `downloads` changed, fetched at once, after each SIGHUP, then every refresh interval (D57), building `text`, the
 /// configuration last loaded, again without reading `file`; and once the root keys a serving thread asked changed
 /// the anchors they are followed to (RFC 5011, D200), or a secondary zone's version (D215), building `text` again
-/// too; `secondaries`, then those of each configuration built, go to their thread; and once it made the updates a
+/// too; `secondaries`, then those of each configuration built, go to their thread, which starts with the zones
+/// `restored`; and once it made the updates a
 /// serving thread handed it (D216), answered once their zones serve. One thread for all, so a refresh
 /// never replaces the pipeline of a reload with an older one. A panic while fetching or reloading is logged and
 /// counts as a failure; the thread goes on, and a reload that failed after the lists or the anchors followed
@@ -276,13 +277,14 @@ pub(crate) fn control(
     current: Arc<Current>,
     fixed: Fixed,
     mut downloads: Downloads,
-    (mut store, peers): (Store, Peers),
+    (mut store, peers, restored): (Store, Peers, Restored),
 ) -> io::Result<()> {
     // The server serves: from now on, a zone failing to load keeps its last version (D208).
     store.zones.serve();
     let (hangup, wakes) = mpsc::channel::<Wake>();
     current.probe().connect(hangup.clone());
-    let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone(), current.notifies());
+    let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone(), current.notifies())
+        .with_restored(restored);
     zones.configure(&downloads.state_dir, peers.secondaries);
     let mut notifier = Notifier::default();
     notifier.notify(peers.notifications);

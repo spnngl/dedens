@@ -3099,7 +3099,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     its task generic over `Io` so that the simulator drives its clock (D182). The thread reloading sends it the zones
     after each configuration built, when it differs from the last told, as each transfer rebuilds one
     (`Secondaries::configure`; `Key` compares by name, algorithm and secret, in constant time; a zone kept keeps
-    its version and timers, a new one is read from disk, a zone gone is dropped with its refresh, aborted, which
+    its version and timers, a new one is read from disk (but for the start configuration's, read before it, see Persistence), a zone gone is dropped with its refresh, aborted, which
     frees its slot, its files left and logged: none is deleted, the directory being shared, see below); it sends
     back each new version, or the end of one (`Wake::Zone`), which the thread reloading holds in `zones::Held` and serves by building the pipeline again from
     the last text read, as a rollover does (D200): a version costs a rebuild, a query nothing. `Secondaries::refresh`
@@ -3109,8 +3109,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     a connection and an AXFR its zone; Knot runs them on `background-workers`, as many as CPUs, NSD up to
     `xfrd-tcp-max` 128, `options.c`, BIND `transfers-in` 10); the zones due start the oldest `next` first, so that
     the retries overdue at a start go before the new zones. The work on files is synchronous on this thread, no
-    refresh going on meanwhile: a new zone's text read, parsed and its journal replayed in `configure` (the root's
-    takes about a second), the files written after each transfer in `refreshed_zone`; a transfer under way waits,
+    refresh going on meanwhile: a new zone's text read, parsed and its journal replayed in `configure` or, at the
+    start, `Restored::read` (the root's takes about a second), the files written after each transfer in `refreshed_zone`; a transfer under way waits,
     its idle timeout (D210, 120 s) not met by a write of that size. Not moved to `spawn_blocking`: a refresh is
     rare per zone, and one thread owning the files needs no lock.
   - A refresh queries each primary's SOA (D210's `soa`). Ahead of ours (RFC 1982): a transfer from our serial (IXFR,
@@ -3156,7 +3156,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `zone`, the zone's text (SOA first, `Record`'s presentation), written whole after each full transfer and
     whenever the journal no longer reaches it, through a `.part` file, `fsync` and rename; `journal`, D207's, each
     IXFR's changesets appended once applied; `timers`, the last refresh and the expire's deadline, Unix seconds,
-    written after each answer. Read when a zone is first configured: the text loaded (no `$INCLUDE`), the journal
+    written after each answer. Read when a zone is first configured: for the start configuration's zones, by
+    `Restored::read`, which `main` calls once privileges are dropped (the files are the user's) and before the
+    listeners start, so that the first pipeline serves the versions and a restarted secondary answers from its files
+    on its first query, as Knot and NSD, which load a secondary's copy before serving; the thread takes the zones
+    read, no file read twice, and a reload's new zone is read by it. An updated primary (D216) is restored when the
+    configuration is built, so it was served from the first query already. The text loaded (no `$INCLUDE`), the journal
     replayed from its serial (one that does not apply is cleared, warned; a file that is not a journal or is over
     D207's size is removed and made again, warned, and one that cannot be emptied is left, the text and the timers
     kept all the same: the journal is derived data; one that cannot be opened is skipped, warned, and the text
@@ -3181,7 +3186,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Test data (D203): a primary on the loopback address replays Knot's captures: the root's AXFR, kept and served
     after a restart without the primary; Knot's IXFR from the root's previous serial applied to that zone on disk,
     journaled; a primary whose SOA is behind ours not followed; a zone on disk past its expire answered SERVFAIL,
-    EDE 24. Unit tests: the clamps, jitter and bootstrap; refresh, retry and expire timing; the text written and read
+    EDE 24; the first query of a restarted secondary, its primary out of reach, answered from the files. Unit tests: the clamps, jitter and bootstrap; refresh, retry and expire timing; the text written and read
     back equal for the root, zonetransfer.me and RFC 5155's zone; the directory names. An expire while serving waits
     for the simulator's clock (step 17).
   - Rejected: a task on serving thread 0, as prewarm (D96), whose disk writes and the root's 1 s load would stall
