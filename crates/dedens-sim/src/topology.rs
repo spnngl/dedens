@@ -96,6 +96,8 @@ pub struct Topology {
     /// The least and the most a message takes, if not turmoil's.
     latency: Option<(Duration, Duration)>,
     repair_rate: Option<f64>,
+    /// The segments a TCP connection carries unread each way, if not turmoil's.
+    tcp_capacity: Option<usize>,
     pipeline: Build,
     software: Software,
     #[cfg(feature = "dnscrypt")]
@@ -114,6 +116,7 @@ impl fmt::Debug for Topology {
             .field("tick", &self.tick)
             .field("latency", &self.latency)
             .field("repair_rate", &self.repair_rate)
+            .field("tcp_capacity", &self.tcp_capacity)
             .field("software", &self.software)
             .finish_non_exhaustive()
     }
@@ -131,6 +134,7 @@ impl Default for Topology {
             tick: TICK,
             latency: None,
             repair_rate: None,
+            tcp_capacity: None,
             pipeline: Rc::new(resolver::pipeline),
             software: Software::Driver,
             #[cfg(feature = "dnscrypt")]
@@ -263,6 +267,16 @@ impl Topology {
         self
     }
 
+    /// The segments, a write each, that a TCP connection carries unread each way before a write waits; by default
+    /// 64, turmoil's, which carry 4 MiB of a zone transfer's writes of up to 64 KiB: a reader that reads nothing
+    /// holds back the writer of a smaller transfer only below them. It bounds the connections a listener has not
+    /// accepted too: one more panics turmoil.
+    #[must_use]
+    pub const fn tcp_capacity(mut self, segments: usize) -> Self {
+        self.tcp_capacity = Some(segments);
+        self
+    }
+
     /// Makes `build` the resolver's pipeline instead of [`resolver::pipeline`] (a cache and a forwarding stage):
     /// the stages, limits and access rules a scenario tests. It gets the upstream servers and runs each time the resolver starts, a bounce included, so a restart begins with an empty cache.
     ///
@@ -306,6 +320,9 @@ impl Topology {
             .enable_random_order();
         if let Some(rate) = self.repair_rate {
             builder.repair_rate(rate);
+        }
+        if let Some(segments) = self.tcp_capacity {
+            builder.tcp_capacity(segments);
         }
         if let Some((min, max)) = self.latency {
             builder.min_message_latency(min).max_message_latency(max);
@@ -555,21 +572,34 @@ impl World {
     /// as in production, read from its counters), a run that lasts past its duration, or one that ends before the
     /// time of a fault: that fault would not have been tested.
     pub fn run(self) -> turmoil::Result<Vec<Event>> {
+        self.run_counted().map(|(events, _)| events)
+    }
+
+    /// [`World::run`], and the counters of every host at the end: the metric a scenario holds a bound by, each
+    /// named as Prometheus writes it, its labels sorted (`name{label=value,other=value}`).
+    ///
+    /// # Errors
+    ///
+    /// As [`World::run`].
+    pub fn run_counted(self) -> turmoil::Result<(Vec<Event>, BTreeMap<String, u64>)> {
         // turmoil runs every host on this thread: a local recorder sees the counts of all.
         let recorder = DebuggingRecorder::new();
         let events = metrics::with_local_recorder(&recorder, || self.play())?;
-        let caught: Vec<_> = recorder
-            .snapshotter()
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter(|(key, .., value)| {
-                CAUGHT.contains(&key.key().name()) && !matches!(value, DebugValue::Counter(0))
-            })
-            .map(|(key, ..)| key.into_parts().1)
-            .collect();
+        let mut counters = BTreeMap::new();
+        let mut caught = Vec::new();
+        for (key, .., value) in recorder.snapshotter().snapshot().into_vec() {
+            let DebugValue::Counter(count) = value else {
+                continue;
+            };
+            let name = counter_name(key.key());
+            // Described, never registered at 0 (`dedensd`'s `isolate`): one listed has counted a panic.
+            if CAUGHT.contains(&key.key().name()) {
+                caught.push(name.clone());
+            }
+            *counters.entry(name).or_default() += count;
+        }
         if caught.is_empty() {
-            Ok(events)
+            Ok((events, counters))
         } else {
             Err(format!("dedensd caught panics: {caught:?}").into())
         }
@@ -596,6 +626,18 @@ impl World {
             }
         }
     }
+}
+
+/// `key` as Prometheus writes it, its labels sorted: `name`, or `name{label=value,other=value}`.
+fn counter_name(key: &metrics::Key) -> String {
+    let mut labels: Vec<String> = (key.labels())
+        .map(|label| format!("{}={}", label.key(), label.value()))
+        .collect();
+    if labels.is_empty() {
+        return key.name().to_owned();
+    }
+    labels.sort();
+    format!("{}{{{}}}", key.name(), labels.join(","))
 }
 
 /// Hosts the authoritative servers on `sim`: those answering from their answers, then those that are `dedensd`
@@ -715,6 +757,21 @@ mod tests {
         });
         let failure = world.run().expect_err("the counted panic fails the run");
         assert!(failure.to_string().contains(CAUGHT[0]), "{failure}");
+    }
+
+    #[test]
+    fn a_run_counts_by_name_and_sorted_labels() {
+        let mut world = Topology::new().upstream(Answers::new()).build(Seed(1));
+        world.client(async |_| {
+            metrics::counter!("plain").increment(2);
+            for _ in 0..3 {
+                metrics::counter!("labelled", "z" => "1", "a" => "2").increment(1);
+            }
+            Ok(())
+        });
+        let (_, counters) = world.run_counted().expect("the clients end");
+        assert_eq!(counters.get("plain"), Some(&2));
+        assert_eq!(counters.get("labelled{a=2,z=1}"), Some(&3));
     }
 
     #[test]

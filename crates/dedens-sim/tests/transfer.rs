@@ -2,28 +2,42 @@
 //! messages, read by `dedens-net`'s transfer client (D210) over a TCP connection with the seed's latencies, by a
 //! client that reads as fast as it can and by one that pauses before each message. Each gets the zone whole: the
 //! loop makes a message when its writer has room, whatever the pace of the reader.
+//!
+//! Then a flood of AXFR requests whose clients read nothing (RFC 9103 §6.3.3, D214): the transfers at once are
+//! bounded per client and in all, past them a request is answered SERVFAIL, and a transfer whose reader reads
+//! nothing is cut when a write waits `TCP_WRITE`, its place given back.
 
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use dedens_net::transfer::stream::{Asked, Reader, Step as Read};
 use dedens_net::transfer::{self, Limits, Transfer};
-use dedens_proto::{Name, RecordType, Ttl};
-use dedens_server::{Action, Authoritative, Grant, Pipeline, Stage, ZoneAccess};
+use dedens_proto::{Message, Name, Question, Rcode, RecordType, Ttl};
+use dedens_server::{Action, Authoritative, Grant, Pipeline, Stage, TRANSFERS_TOTAL, ZoneAccess};
+use dedens_sim::client::Carrier;
+use dedens_sim::topology::Topology;
 use dedens_sim::{framing, seed};
 use dedens_zone::{Source, Zone};
+use tokio::time::sleep;
+use turmoil::net::TcpStream;
+
+use crate::util::{SECOND, answered};
 
 /// The ID of the request.
 const ID: u16 = 0x0b0e;
 
-/// The seed of `just check`, one of D133's five: the root zone's 86 messages, read by two readers, take 1 s a seed in
-/// a debug build, the family's budget of 2 s (D164, D202). `DEDENS_SIM_SEED` and `DEDENS_SIM_RUNS` replace it.
+/// The seed of `just check`, one of D133's five: the root zone's 86 messages, read by two readers then flooded, take
+/// 1.6 s a seed in a debug build, within the family's budget of 2 s (D164, D202). `DEDENS_SIM_SEED` and `DEDENS_SIM_RUNS` replace it.
 const SEEDS: &[u64] = &[42];
 
 /// The step of the simulation, and the pause of the slow reader before each message: the 86 messages take it 8.6 s,
 /// within `TCP_WRITE` (10 s) for each.
 const TICK: Duration = Duration::from_millis(10);
 const PAUSE: Duration = Duration::from_millis(100);
+
+/// The captured root zone, loaded once for the family: seconds in a debug build.
+static ROOT: LazyLock<Arc<Zone>> = LazyLock::new(root);
 
 /// The captured root zone, records without a TTL at `dedensd`'s 3600 seconds (D208).
 fn root() -> Arc<Zone> {
@@ -57,7 +71,7 @@ fn primary(zone: &Arc<Zone>) -> Pipeline {
 
 #[test]
 fn rfc5936_2_2_the_root_zone_is_transferred_whole_to_a_fast_and_a_slow_reader() {
-    let zone = root();
+    let zone = Arc::clone(&ROOT);
     seed::each(SEEDS, |seed| {
         let served = Arc::clone(&zone);
         let mut world = dedens_sim::topology::Topology::new()
@@ -90,5 +104,114 @@ fn rfc5936_2_2_the_root_zone_is_transferred_whole_to_a_fast_and_a_slow_reader() 
             });
         }
         world.run().expect("the run passes its checks");
+    });
+}
+
+/// The hosts of the flood, two transfers each: `TRANSFERS` (10) in all, `TRANSFERS_PER_CLIENT` (2) each.
+const FLOODERS: [IpAddr; 5] = [
+    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)),
+    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+];
+
+/// A client outside the flood, past the transfers at once, then after them.
+const LATE: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+
+/// The response opening the AXFR of the root that `resolver` sends over a new connection, the connection kept.
+async fn axfr(resolver: SocketAddr) -> turmoil::Result<(TcpStream, Message<'static>)> {
+    let mut stream = TcpStream::connect(resolver).await?;
+    framing::write(
+        &mut stream,
+        &transfer::query(&Name::root(), RecordType::AXFR, None, ID),
+    )
+    .await?;
+    let wire = framing::read(&mut stream).await?;
+    let message = Message::decode(&wire)?.message.into_owned();
+    Ok((stream, message))
+}
+
+/// The bound: `TRANSFERS_PER_CLIENT` (2) and `TRANSFERS` (10) at once, a write waiting at most `TCP_WRITE` (10 s)
+/// (D214). The flood: five clients start two AXFRs each and read nothing past the first message. The answers:
+/// SERVFAIL to a third request of one of them and to a request of another client, the UDP queries of that client
+/// answered meanwhile, and its AXFR the zone whole once the stalled transfers are cut. The metric:
+/// `TRANSFERS_TOTAL` by outcome, `limited` 2, `cut` 10, `done` 1.
+#[test]
+fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
+    let soa = Question::new(Name::root(), RecordType::SOA);
+    let expected = answered(&ROOT, &soa);
+    let records = ROOT.record_count();
+    seed::each(SEEDS, |seed| {
+        let mut world = Topology::new()
+            .resolver(|_| primary(&ROOT))
+            .dedensd()
+            .expecting(expected.clone())
+            .tick(TICK)
+            // Eight writes unread of 64 KiB at most, under half the zone's 86 messages, hold the writer: a reader
+            // reading nothing stalls its transfer.
+            .tcp_capacity(8)
+            .duration(Duration::from_secs(30))
+            .build(seed);
+        let resolver = world.resolver;
+        for (index, flooder) in FLOODERS.into_iter().enumerate() {
+            world.client_at(flooder, async move |_| {
+                let (_first, opened) = axfr(resolver).await?;
+                let (_second, also) = axfr(resolver).await?;
+                assert_eq!(
+                    (opened.header.rcode, also.header.rcode),
+                    (Rcode::NOERROR, Rcode::NOERROR)
+                );
+                if index == 0 {
+                    sleep(SECOND).await;
+                    let (_, third) = axfr(resolver).await?;
+                    assert_eq!(
+                        third.header.rcode,
+                        Rcode::SERVFAIL,
+                        "a third transfer of one client"
+                    );
+                }
+                // Held unread past the cut: a transfer ends by the server's bound, not the reader's leaving.
+                sleep(20 * SECOND).await;
+                Ok(())
+            });
+        }
+        let soa = soa.clone();
+        world.client_at(LATE, async move |stub| {
+            sleep(2 * SECOND).await;
+            let (_, refused) = axfr(resolver).await?;
+            assert_eq!(
+                refused.header.rcode,
+                Rcode::SERVFAIL,
+                "an eleventh transfer at once"
+            );
+            stub.expect(soa, Carrier::Udp).await?;
+            sleep(10 * SECOND).await;
+            let (mut stream, mut message) = axfr(resolver).await?;
+            let (mut read, mut soas) = (0, 0);
+            loop {
+                assert_eq!(message.header.rcode, Rcode::NOERROR);
+                read += message.answer.len();
+                soas += (message.answer.iter())
+                    .filter(|record| record.rtype() == RecordType::SOA)
+                    .count();
+                if soas == 2 {
+                    break;
+                }
+                let wire = framing::read(&mut stream).await?;
+                message = Message::decode(&wire)?.message.into_owned();
+            }
+            // The SOA opens and closes the stream.
+            assert_eq!(read, records + 1, "the zone whole");
+            Ok(())
+        });
+        let (_, counters) = world.run_counted().expect("the run passes its checks");
+        let outcomes = [("limited", 2), ("cut", 10), ("done", 1)].map(|(outcome, count)| {
+            let name = format!("{TRANSFERS_TOTAL}{{outcome={outcome},type=axfr}}");
+            (counters.get(&name).copied(), count)
+        });
+        for (counted, count) in outcomes {
+            assert_eq!(counted, Some(count), "{counters:?}");
+        }
     });
 }
