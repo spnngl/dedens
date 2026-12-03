@@ -717,7 +717,7 @@ fn tsig_key() -> Key {
     Key::from_base64(name("k.example."), Algorithm::HmacSha256, "c2VjcmV0").expect("a key")
 }
 
-/// [`response`] to the signed query `sent`, without the query'"'"'s TSIG record.
+/// [`response`] to the signed query `sent`, without the query's TSIG record.
 fn answer_to(sent: &Message<'_>, rcode: Rcode) -> Message<'static> {
     let mut answer = response(sent, rcode);
     answer
@@ -776,7 +776,7 @@ fn a_query_changed_by_a_fallback_is_signed_again() {
     let mut formerr = answer_to(&sent(&exchange), Rcode::FORMERR);
     formerr.edns = None;
     let answer = signed_by_server(exchange.wire(), &formerr, 1_000);
-    // Long after the start: the second query is signed at the time it goes, not at the first one'"'"'s.
+    // Long after the start: the second query is signed at the time it goes, not at the first one's.
     let exchange = expect_send(udp(exchange, &answer, now + secs(400)));
     assert!(sent(&exchange).edns.is_none());
     assert!(find_tsig(exchange.wire()).expect("well formed").is_some());
