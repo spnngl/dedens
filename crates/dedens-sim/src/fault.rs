@@ -26,6 +26,11 @@ pub enum Server {
     Resolver,
     /// The upstream server of that index in the topology.
     Upstream(usize),
+    /// The authoritative server at that address ([`Topology::dedensd_at`], [`Topology::secondary_at`]).
+    ///
+    /// [`Topology::dedensd_at`]: crate::topology::Topology::dedensd_at
+    /// [`Topology::secondary_at`]: crate::topology::Topology::secondary_at
+    Authority(IpAddr),
 }
 
 /// A host of the run.
@@ -50,6 +55,7 @@ impl From<Server> for Node {
         match server {
             Server::Resolver => Self::Resolver,
             Server::Upstream(n) => Self::Upstream(n),
+            Server::Authority(ip) => Self::Host(ip),
         }
     }
 }

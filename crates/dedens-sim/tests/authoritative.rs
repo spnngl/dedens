@@ -9,19 +9,16 @@ use std::time::Duration;
 
 use dedens_cache::{Cache, Config};
 use dedens_proto::rdata::RData;
-use dedens_proto::{
-    Flags, Header, MAX_MESSAGE_LEN, Message, Name, Question, Rcode, RecordType, Ttl,
-};
+use dedens_proto::{Name, Question, Rcode, RecordType, Ttl};
 use dedens_resolver::{Caches, DEFAULT_CAPACITY, InfraCache, RrsetCache};
 use dedens_roots::RootHints;
 use dedens_server::{Authoritative, Pipeline, Recurse, Stage};
 use dedens_sim::client::Carrier;
-use dedens_sim::oracle::Expected;
 use dedens_sim::seed::{self, Seed};
 use dedens_sim::topology::{Topology, World};
-use dedens_zone::{Dnssec, Limits, Source, Zone};
+use dedens_zone::{Limits, Source, Zone};
 
-use crate::util::SEEDS;
+use crate::util::{SEEDS, answered};
 
 /// The step of the simulation: the latencies of its links are tens of milliseconds.
 const TICK: Duration = Duration::from_millis(10);
@@ -85,21 +82,6 @@ fn resolver() -> Pipeline {
 /// The question the client asks: a name of `ISI.EDU.`, two addresses (RFC 1035 §5.3).
 fn question() -> Question<'static> {
     Question::new("VENERA.ISI.EDU.".parse().expect("a name"), RecordType::A)
-}
-
-/// What `zone` answers to `question`, as its servers send it.
-fn answered(zone: &Zone, question: &Question<'static>) -> Expected {
-    let answer = zone.answer(question);
-    let mut message = Message {
-        header: Header {
-            flags: Flags::QR,
-            ..Header::default()
-        },
-        questions: vec![question.clone()],
-        ..Message::default()
-    };
-    answer.fill(zone, &mut message, MAX_MESSAGE_LEN, Dnssec::Without);
-    Expected::of(&message.into_owned())
 }
 
 /// A world of the root's servers, each `dedensd` serving the root and `ISI.EDU.`, and `dedensd` resolving.

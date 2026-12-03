@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dedens_net::tls::{Presented, Trust};
 use dedens_server::{Pipeline, Server, Via};
 use dedens_testkit::recursion::Resolution;
+use dedensd::SimulatedZone;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use turmoil::Sim;
 
@@ -68,13 +70,24 @@ enum Software {
     Dedensd,
 }
 
+/// An authoritative server that is `dedensd`.
+enum Dedensd {
+    /// Its serving loop, through the pipeline made at each start ([`Topology::dedensd_at`]).
+    Serving(Build),
+    /// Its secondary zones, kept in `state_dir` ([`Topology::secondary_at`]).
+    Secondary {
+        state_dir: PathBuf,
+        zones: Vec<SimulatedZone>,
+    },
+}
+
 /// Which hosts a run has; [`Topology::build`] makes them.
 pub struct Topology {
     upstreams: Vec<(Answers, Speaks)>,
     /// The authoritative servers, by address: hosts named by it, in its order (D189).
     authorities: BTreeMap<IpAddr, Answers>,
-    /// The authoritative servers that are `dedensd`, by address, each with its pipeline ([`Topology::dedensd_at`]).
-    zones: BTreeMap<IpAddr, Build>,
+    /// The authoritative servers that are `dedensd`, by address.
+    zones: BTreeMap<IpAddr, Dedensd>,
     /// The answers of the resolutions loaded, [`Expected::resolved`].
     resolved: Vec<Expected>,
     epoch: SystemTime,
@@ -165,8 +178,24 @@ impl Topology {
     /// [`Topology::expecting`].
     #[must_use]
     pub fn dedensd_at(mut self, addr: IpAddr, build: impl Fn() -> Pipeline + 'static) -> Self {
-        self.zones
-            .insert(addr, Rc::new(move |_: &[Server]| build()));
+        let build: Build = Rc::new(move |_: &[Server]| build());
+        self.zones.insert(addr, Dedensd::Serving(build));
+        self
+    }
+
+    /// Adds an authoritative server at `addr` that is `dedensd` serving the secondary `zones` alone, with its
+    /// secondaries' task: each transferred from its primaries, refreshed, expired and kept in `state_dir`, which a
+    /// restart reads again (D215, D219). `addr` is no other server's; a scenario gives each seed a `state_dir` of its
+    /// own. What its zones answer is the scenario's to expect: [`Topology::expecting`].
+    #[must_use]
+    pub fn secondary_at(
+        mut self,
+        addr: IpAddr,
+        state_dir: &Path,
+        zones: Vec<SimulatedZone>,
+    ) -> Self {
+        let state_dir = state_dir.to_path_buf();
+        (self.zones).insert(addr, Dedensd::Secondary { state_dir, zones });
         self
     }
 
@@ -330,7 +359,13 @@ impl Topology {
                 }
             }
         }
-        host_authorities(&mut sim, (seed, &trace), self.authorities, self.zones);
+        let start = START.max(2 * self.tick);
+        host_authorities(
+            &mut sim,
+            (seed, &trace, start),
+            self.authorities,
+            self.zones,
+        );
         let host = sim.lookup("resolver");
         let addrs = servers.iter().map(|server| server.addr).collect();
         let resolver = Resolver {
@@ -371,7 +406,7 @@ impl Topology {
             named: 0,
             dots: 0,
             clients: 0,
-            start: START.max(2 * self.tick),
+            start,
         }
     }
 }
@@ -564,12 +599,12 @@ impl World {
 }
 
 /// Hosts the authoritative servers on `sim`: those answering from their answers, then those that are `dedensd`
-/// ([`Topology::dedensd_at`]), each with a stream of `seed` in that order.
+/// ([`Topology::dedensd_at`], [`Topology::secondary_at`]), each with a stream of `seed` in that order.
 fn host_authorities(
     sim: &mut Sim<'static>,
-    (seed, trace): (Seed, &Trace),
+    (seed, trace, start): (Seed, &Trace, Duration),
     authorities: BTreeMap<IpAddr, Answers>,
-    zones: BTreeMap<IpAddr, Build>,
+    zones: BTreeMap<IpAddr, Dedensd>,
 ) {
     let rng = |n| Rc::new(RefCell::new(Rng::new(seed, authority_stream(n))));
     let held = authorities.len();
@@ -580,7 +615,18 @@ fn host_authorities(
             upstream::serve(Rc::clone(&answers), addr, Rc::clone(&rng), trace.clone())
         });
     }
-    for ((addr, build), n) in zones.into_iter().zip(held..) {
+    for ((addr, hosted), n) in zones.into_iter().zip(held..) {
+        let build = match hosted {
+            Dedensd::Serving(build) => build,
+            Dedensd::Secondary { state_dir, zones } => {
+                let (rng, trace) = (rng(n), trace.clone());
+                sim.host(addr, move || {
+                    let io = crate::io::Sim::new(Rc::clone(&rng), addr, trace.clone());
+                    resolver::serve_secondary(io, (state_dir.clone(), start), zones.clone())
+                });
+                continue;
+            }
+        };
         let server = Resolver {
             upstreams: Vec::new(),
             trust: None,
