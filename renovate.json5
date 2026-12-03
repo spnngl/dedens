@@ -34,6 +34,11 @@
             "groupName": "cms and x509-cert",
         },
         {
+            "description": "metrics-util's DebuggingRecorder (dedens-sim, the tests) implements the Recorder of one metrics minor: a minor of one without the other does not build.",
+            "matchPackageNames": ["metrics", "metrics-util"],
+            "groupName": "metrics",
+        },
+        {
             "description": "D180: Verus's releases, `0.<date>.<commit>`, by date.",
             "matchPackageNames": ["verus-lang/verus"],
             "versioning": "loose",
