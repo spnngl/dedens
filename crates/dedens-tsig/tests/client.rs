@@ -76,7 +76,7 @@ fn a_signed_message_does_not_grow_its_buffer_to_the_longest_message() {
     assert!(request.capacity() < 4096, "{}", request.capacity());
 }
 
-/// The MAC an exchange keeps for the response of a request is the request'"'"'s own (RFC 8945 §5.3.1).
+/// The MAC an exchange keeps for the response of a request is the request's own (RFC 8945 §5.3.1).
 #[test]
 fn s5_3_1_the_request_mac_is_the_one_signed() {
     let key = capture_key();

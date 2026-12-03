@@ -561,7 +561,7 @@ fn a_journal_within_its_limits_is_not_rewritten_when_it_is_opened() {
     );
 }
 
-/// Only a missing file is a new journal: another error is the caller'"'"'s to see.
+/// Only a missing file is a new journal: another error is the caller's to see.
 #[test]
 fn a_path_that_cannot_be_read_is_an_error_and_a_missing_one_is_a_new_journal() {
     let (dir, path) = directory();
@@ -578,7 +578,7 @@ fn a_path_that_cannot_be_read_is_an_error_and_a_missing_one_is_a_new_journal() {
     ));
 }
 
-/// A file that cannot be read is not a new journal to write over: the error is the caller'"'"'s and the file stays.
+/// A file that cannot be read is not a new journal to write over: the error is the caller's and the file stays.
 #[cfg(unix)]
 #[test]
 fn a_file_that_is_not_readable_is_an_error_and_is_left() {
