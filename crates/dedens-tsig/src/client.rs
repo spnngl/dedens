@@ -12,8 +12,9 @@ use crate::{FUDGE, MAX_UNSIGNED};
 ///
 /// # Errors
 ///
-/// [`SignError`] when `wire` is no message, has no room for the record, or holds bytes after its counted records
-/// or a TSIG already ([`SignError::Misplaced`]): no verifier finds the record then. `wire` is unchanged on error.
+/// [`SignError`] when `wire` is no message, has no room for the record, or holds records that do not decode, bytes
+/// after its counted records, or a TSIG already ([`SignError::Misplaced`]): no verifier finds the record then.
+/// `wire` is unchanged on error.
 pub fn sign_request<'k>(
     key: &'k Key,
     wire: &mut Vec<u8>,
@@ -21,6 +22,10 @@ pub fn sign_request<'k>(
 ) -> Result<ResponseVerifier<'k>, SignError> {
     let len = wire.len();
     let header = *wire.first_chunk::<HEADER_LEN>().ok_or(SignError::Header)?;
+    // Refused before the HMAC is computed: a message that has a TSIG, or whose records do not decode.
+    if !matches!(find_tsig(wire), Ok(None)) {
+        return Err(SignError::Misplaced);
+    }
     let signature = Signature {
         time_signed: now,
         fudge: FUDGE,
@@ -31,7 +36,8 @@ pub fn sign_request<'k>(
     let mac = grown(wire, |message| {
         sign(key, Digest::new(key), message, &signature)
     })?;
-    // Where the record was appended is where a verifier finds one, last.
+    // Bytes after the counted records, which `find_tsig` does not see in a message with no TSIG: the record
+    // appended is where a verifier finds one only when it is last.
     if !matches!(find_tsig(wire), Ok(Some(found)) if found.start == len) {
         wire.truncate(len);
         wire[..HEADER_LEN].copy_from_slice(&header);

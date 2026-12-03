@@ -45,8 +45,9 @@ fn s5_4_a_round_trip() {
     assert_eq!(verifier.finish(), Ok(()));
 }
 
-/// §5.1: a request with bytes after its counted records, or with a TSIG already, is not signed: the record would not
-/// be the last one a verifier finds, or would hide in a label of the bytes. The request is left as it was.
+/// §5.1: a request with bytes after its counted records, with a TSIG already, or with counts that claim more records
+/// than it holds is not signed: the record would not be the last one a verifier finds, or would hide in a label of
+/// the bytes. The request is left as it was.
 #[test]
 fn s5_1_a_request_whose_tsig_would_not_be_last_is_not_signed() {
     let key = capture_key();
@@ -55,7 +56,10 @@ fn s5_1_a_request_whose_tsig_would_not_be_last_is_not_signed() {
     sign_request(&key, &mut signed, T).expect("room");
     let mut trailing =
         [[0].as_slice(), &[9], &[0; 40]].map(|bytes| [bare.as_slice(), bytes].concat());
-    for request in trailing.iter_mut().chain([&mut signed]) {
+    // One additional record counted, none there.
+    let mut counted = bare.clone();
+    counted[11] = 1;
+    for request in trailing.iter_mut().chain([&mut signed, &mut counted]) {
         let before = request.clone();
         assert_eq!(
             sign_request(&key, request, T).err(),

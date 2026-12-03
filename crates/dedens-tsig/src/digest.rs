@@ -27,7 +27,7 @@ pub enum SignError {
     #[error("message with its TSIG is longer than 65535 bytes or its buffer")]
     TooLong,
     /// The TSIG record written would not be the last record the message holds, as a verifier finds it (RFC 8945
-    /// §5.1): bytes follow the message's counted records, or it has a TSIG already.
+    /// §5.1): bytes follow the message's counted records, it has a TSIG already, or its records do not decode.
     #[error("the TSIG would not be the last record of the message")]
     Misplaced,
     /// The TSIG data does not fit its fields.
