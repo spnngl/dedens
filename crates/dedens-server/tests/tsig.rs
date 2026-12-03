@@ -12,7 +12,9 @@ use dedens_proto::{
     Class, Flags, Message, Opcode, Question, Rcode, Record, RecordType, Transport, Tsig, TsigError,
     TsigRecord, Ttl, find_tsig,
 };
-use dedens_server::{Cookies, Forward, Pipeline, Secret, Secrets, Stage, Step};
+use dedens_server::{
+    Cookies, Forward, Pipeline, Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step,
+};
 use dedens_testkit::authoritative::{self, Peer, Recording, TSIG_KEY};
 use dedens_testkit::dns;
 use dedens_tsig::{
@@ -429,4 +431,43 @@ fn s5_3_a_signed_notify_not_permitted_is_refused_signed() {
     let reply = decode(&reply);
     assert_eq!(reply.rcode(), Rcode::REFUSED);
     assert_eq!(reply.header.opcode, Opcode::NOTIFY);
+}
+
+/// D211, D113 (the bound: the rate limit's burst): a flood of signed requests is limited before it costs an HMAC.
+/// The attack: requests of a key the server does not hold, from one network, over UDP. The answer: the first is
+/// answered BADKEY, the others dropped (`slip` 0) without a TSIG check, where an unlimited server answers each.
+#[test]
+fn d211_a_flood_of_signed_requests_is_limited_before_its_tsig_is_checked() {
+    let other = named(TSIG_KEY.name, Algorithm::HmacSha512);
+    let query = Message::query(7, Question::new(dns("example."), RecordType::SOA));
+    let (request, _) = signed(&query, &other);
+    let from: IpAddr = "198.51.100.7".parse().expect("an address");
+    let config = RateLimitConfig {
+        ipv4: Rate {
+            prefix: 24,
+            per_second: 1,
+            burst: 1,
+        },
+        slip: 0,
+        ..RateLimitConfig::default()
+    };
+    let limited = server(NOW).with_rate_limit(RateLimit::new(config).expect("a limit"));
+    let unlimited = server(NOW);
+    let mut out = vec![0; 65535];
+    for flood in 0..10 {
+        let step = unlimited.query(&request, Transport::Udp, from, 0, &mut out);
+        assert!(
+            matches!(step, Step::Reply(_)),
+            "unlimited {flood}: {step:?}"
+        );
+        let step = limited.query(&request, Transport::Udp, from, 0, &mut out);
+        match (flood, step) {
+            (0, Step::Reply(len)) => {
+                let record = tsig(&out[..len]);
+                assert_eq!(record.tsig.error, TsigError::BADKEY);
+            }
+            (0, step) => panic!("the first request: {step:?}"),
+            (_, step) => assert!(matches!(step, Step::Drop), "request {flood}: {step:?}"),
+        }
+    }
 }
