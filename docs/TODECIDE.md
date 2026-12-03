@@ -440,6 +440,14 @@ Open questions, each with its proposed default. Once answered, record the outcom
   attack bounds) reaches `TCP_WRITE` and the transfers at once only. Default: the deadline a field of the
   thread, which the simulator sets short, so that a slow reader of the root zone is cut by it; alternative: a
   unit test of `send` past its deadline, the 120 minutes still untested.
+- Two attack bounds of the authoritative stage reached by no hostile test (D204's table, step 18): a
+  random-subdomain flood of a zone (D113, D117) and the cost of an NSEC3 denial (D209). A zone's answer sets off no
+  upstream work, so no D117 budget counts it and the flood costs the query's own work, each name a denial with its
+  hashes (the chain is indexed once at load and a lookup is a binary search, `denial.rs`: the cost grows as the log
+  of the chain, which no test measures); RRL (D113) bounds what a client is sent. Default: the rate limit alone, as
+  now, and the cost left to `benches/server.rs` `authoritative`; alternative: a bench of denials over a chain of
+  10^2, 10^4 and 10^6 NSEC3 records that fails if the time per query grows past a log factor, and a simulator
+  scenario of a thousand random names from one network against the rate limit.
 
 ## Later
 
