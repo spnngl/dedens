@@ -45,8 +45,9 @@ pub fn tsig_verify(data: &[u8]) {
     let Ok(mut verifier) = sign_request(&key, &mut request, NOW) else {
         return;
     };
-    // Bytes after the counted records hide the appended TSIG: no TSIG found, not signed.
-    if !matches!(find_tsig(&request), Ok(Some(_))) {
+    // Bytes after the counted records hide the appended TSIG, or take in its start as a record of theirs: the TSIG
+    // found, if any, is not the one appended, at the end of the message, and the request is not signed.
+    if !matches!(find_tsig(&request), Ok(Some(found)) if found.start == data.len()) {
         return;
     }
     let accepted = verify_request(&keys, &request, NOW)

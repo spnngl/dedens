@@ -314,6 +314,12 @@ fn edge_cases() -> Vec<(String, Vec<u8>)> {
             "long name".into(),
             [header([0, 1, 0, 0, 0, 0, 0, 0]), vec![63; 300]].concat(),
         ),
+        // `tsig_verify`: a byte past the counted records, the length of a label that takes in the owner of the TSIG
+        // appended, whose name is then not the key's: the corpus run's crash of 2026-12-03.
+        (
+            "label into the appended tsig".into(),
+            [&include_bytes!("../../testdata/proto/a.bin")[..], &[9]].concat(),
+        ),
         // `resolve_replay`: responses each behind its length, the n-th for the n-th query, the middle one cut short.
         ("framed responses".into(), framed(&[
             include_bytes!("../../testdata/proto/cname_chain.bin"),
