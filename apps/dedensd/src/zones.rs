@@ -735,6 +735,34 @@ pub(crate) mod tests {
         assert_eq!(fs::read(state.join("zone")).unwrap(), copy);
     }
 
+    /// D216: where a zone is kept, and whether it takes updates, are the configuration's of the last reading, the
+    /// files unchanged: an update is saved in the directory it names, or REFUSED once the zone takes none.
+    #[test]
+    fn the_state_of_the_last_reading_is_the_one_an_update_is_saved_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, (before, after)) = (
+            isi(dir.path()),
+            (dir.path().join("a"), dir.path().join("b")),
+        );
+        let mut held = Held::default();
+        let first = held.zone(&apex(), &path, kept(&before)).unwrap();
+        assert_eq!(held.update(&adding("A.ISI.EDU."), &first), Ok(true));
+        let moved = held.zone(&apex(), &path, kept(&after)).unwrap();
+        assert_eq!(held.update(&adding("B.ISI.EDU."), &moved), Ok(true));
+        assert!(after.join("zone").exists(), "saved where it is kept now");
+        let journal = Journal::open(after.join("journal"), JournalLimits::default()).unwrap();
+        assert_eq!(journal.len(), 1, "a journal of its own");
+        let state = State {
+            dir: after.clone(),
+            updatable: false,
+        };
+        let closed = held.zone(&apex(), &path, state).unwrap();
+        assert_eq!(
+            held.update(&adding("C.ISI.EDU."), &closed),
+            Err(Rcode::REFUSED)
+        );
+    }
+
     /// D216: an update is made on the zone the pipeline that admitted it serves, whatever else is held under the
     /// same apex, and whatever the reading under way used.
     #[test]
