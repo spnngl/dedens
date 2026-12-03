@@ -95,9 +95,12 @@ impl Zone {
                 let (owner, node) = self.nodes.get(at.node)?;
                 let Some((rtype, set)) = node.rrsets.iter().chain(&node.signatures).nth(at.set)
                 else {
+                    // Every field named, no `..` base: a field left out by a mutant does not build, where one
+                    // taken from the base walked back and yielded without end (D214).
                     at = At {
                         node: at.node + 1,
-                        ..At::default()
+                        set: 0,
+                        record: 0,
                     };
                     continue;
                 };
@@ -105,9 +108,9 @@ impl Zone {
                 let soa = at.node == 0 && at.set < node.rrsets.len() && *rtype == RecordType::SOA;
                 let Some(rdata) = set.rdatas().get(at.record).filter(|_| !soa) else {
                     at = At {
+                        node: at.node,
                         set: at.set + 1,
                         record: 0,
-                        ..at
                     };
                     continue;
                 };
