@@ -435,13 +435,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   stage (D214). A secondary that has secondaries of its own, a chain, transfers the whole zone at each serial.
   Default: AXFR only; alternative: the refresh hands the changesets it applied to the stage's `History` (`History::with`), as a reload does for a file zone, so a downstream secondary follows by IXFR.
 
-## Simulation tests
-
-- `just sim-time` over the crate's 12 s (D202) since `transfer` (D214): 15.1 to 15.3 s on main before D219, 15.7 s
-  after, `transfer` alone 6.0 s of its 2 s: the captured root zone's 86 messages served and read back into a zone
-  by two readers in each of five seeds, in a debug build. Default: `transfer` on a smaller captured zone that still
-  takes several messages, or on fewer seeds; alternative: raise D202's budgets again.
-
 ## Later
 
 - RAPx on dedens-proto (D187): 0.7.75 stops with an internal compiler error (`item_name: no name for DefPath`,

@@ -13,10 +13,12 @@ use dedens_server::{Action, Authoritative, Grant, Pipeline, Stage, ZoneAccess};
 use dedens_sim::{framing, seed};
 use dedens_zone::{Source, Zone};
 
-use crate::util::SEEDS;
-
 /// The ID of the request.
 const ID: u16 = 0x0b0e;
+
+/// The seed of `just check`, one of D133's five: the root zone's 86 messages, read by two readers, take 1 s a seed in
+/// a debug build, the family's budget of 2 s (D164, D202). `DEDENS_SIM_SEED` and `DEDENS_SIM_RUNS` replace it.
+const SEEDS: &[u64] = &[42];
 
 /// The step of the simulation, and the pause of the slow reader before each message: the 86 messages take it 8.6 s,
 /// within `TCP_WRITE` (10 s) for each.
