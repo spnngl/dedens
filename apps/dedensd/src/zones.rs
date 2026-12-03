@@ -88,7 +88,7 @@ struct Kept {
     history: History,
     /// Every version of the zone [`Held::zone`] handed out, while a pipeline or an update waiting holds it: an
     /// UPDATE is made on the last version, whichever of them its client was admitted by (D216). Those nothing holds
-    /// any more are dropped at the end of a reading.
+    /// any more are dropped as a version is handed out or loaded.
     served: Vec<Weak<Zone>>,
     /// The files read.
     files: Files,
@@ -180,7 +180,6 @@ impl Held {
         self.zones.retain(|_, kept| kept.used);
         self.secondaries.retain(|_, version| version.used);
         for ((apex, _), kept) in &mut self.zones {
-            kept.served.retain(|version| version.strong_count() > 0);
             if let Some(dir) = kept.discard.take() {
                 updates::discard(apex, &dir);
             }
@@ -302,6 +301,7 @@ impl Held {
                 // The versions of before are still served, by the pipelines that have them: the lineage goes on.
                 let mut served =
                     (self.zones.remove(&key)).map_or_else(Vec::new, |kept| kept.served);
+                served.retain(|version| version.strong_count() > 0);
                 served.push(Arc::downgrade(&zone));
                 let kept = Kept {
                     zone: Arc::clone(&zone),
@@ -873,6 +873,14 @@ pub(crate) mod tests {
         let last = held.zone(&apex(), &path, kept(&state)).unwrap();
         held.end();
         assert_eq!((last.soa().serial, versions(&held)), (23, 1));
+        // A load of the zone file ahead forgets the one nothing holds any more as well.
+        drop(last);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(" 20 ", " 30 ")).unwrap();
+        held.begin();
+        let loaded = held.zone(&apex(), &path, kept(&state)).unwrap();
+        held.end();
+        assert_eq!((loaded.soa().serial, versions(&held)), (30, 1));
     }
 
     /// D216: the zone saved is the commit point: a journal that cannot be written, here a directory, is dropped, and
