@@ -591,8 +591,9 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
 /// The bound: one refresh of a zone at a time, the NOTIFY requests received meanwhile one more refresh once it
 /// ends (RFC 1996 §4.4, D217). The attack: a hundred NOTIFY requests from a permitted address while the secondary
 /// refreshes from a primary that never answers, each refresh ended by `SOA_TIMEOUT` (10 s, D210). The answer: each
-/// NOTIFY acknowledged, and two SOA queries to the primary in 35 s, the first refresh's and the one after it, the
-/// next on the bootstrap backoff past 40 s (D215). The metric: `refreshes_total{result=failed}` 2,
+/// NOTIFY acknowledged, and two SOA queries to the primary in 35 s, the first refresh's and the one after it, which
+/// follows its end by `SOA_TIMEOUT` at once, 10 s later, where the bootstrap backoff would wait 5 s more (D215);
+/// the next on that backoff past 40 s. The metric: `refreshes_total{result=failed}` 2,
 /// `notifies_total{outcome=accepted}` 100.
 #[test]
 fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
@@ -602,17 +603,19 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
         let mut world = topology(dir.path(), secondary(PRIMARY, None))
             .duration(35 * SECOND)
             .build(seed);
-        let asked = Rc::new(Cell::new(0_usize));
+        // When each datagram came to the primary, from its start.
+        let asked = Rc::new(RefCell::new(Vec::<Duration>::new()));
         let counted = Rc::clone(&asked);
         world.sim().host(PRIMARY, move || {
             let counted = Rc::clone(&counted);
             async move {
+                let begun = Instant::now();
                 let socket =
                     UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT))).await?;
                 let mut buf = vec![0; 65_535];
                 loop {
                     socket.recv_from(&mut buf).await?;
-                    counted.set(counted.get() + 1);
+                    counted.borrow_mut().push(begun.elapsed());
                 }
             }
         });
@@ -639,10 +642,15 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
             Ok(())
         });
         let (_, counters) = world.run_counted().expect("the run passes its checks");
-        assert_eq!(
-            asked.get(),
-            2,
-            "the SOA queries to the primary: {counters:?}"
+        let asked = asked.borrow();
+        let [first, second] = asked[..] else {
+            panic!("two SOA queries to the primary, at {asked:?}: {counters:?}");
+        };
+        // The links' latency, up to a second, moves each datagram: the backoff alone would be 15 s at least.
+        assert!(
+            (9 * SECOND..12 * SECOND).contains(&(second - first)),
+            "the second SOA query {:?} after the first",
+            second - first
         );
         let failed = counters.get("dedensd_authoritative_refreshes_total{result=failed}");
         let accepted = counters.get("dedensd_authoritative_notifies_total{outcome=accepted}");
@@ -652,7 +660,8 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
 
 /// RFC 8945 §5.2.3: the primary's clock 600 s ahead for the first 10 s, past the fudge of 300 s (D205), it
 /// answers the signed queries BADTIME, and the secondary transfers nothing; once the clocks agree, the zone, at its
-/// next try: the third is due 50 s after the start at the latest (D215's backoff).
+/// next try: the third is due 50 s after the start at the latest (D215's backoff). The metric: `refreshes_total`
+/// by result, `failed` at least 1 (a BADTIME is a failed try), `full` 1.
 #[test]
 fn rfc8945_s5_2_3_a_clock_past_the_fudge_is_badtime_and_no_transfer() {
     let key = Key::from_base64(
@@ -718,7 +727,11 @@ fn rfc8945_s5_2_3_a_clock_past_the_fudge_is_badtime_and_no_transfer() {
             assert!(first.is_some(), "transferred once the clocks agree");
             Ok(())
         });
-        world.run().expect("the run passes its checks");
+        let (_, counters) = world.run_counted().expect("the run passes its checks");
+        let failed = counters.get("dedensd_authoritative_refreshes_total{result=failed}");
+        let full = counters.get("dedensd_authoritative_refreshes_total{result=full}");
+        assert!(failed.is_some_and(|failed| *failed >= 1), "{counters:?}");
+        assert_eq!(full, Some(&1), "{counters:?}");
     });
 }
 
