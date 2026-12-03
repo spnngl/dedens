@@ -111,6 +111,9 @@ exclude_re = [
   # The apex's first signature set taken for the SOA: the sets are in type order and a signed apex signs its NS (2)
   # before its SOA (6), so that first set is never the SOA's.
   'zone/src/zone\.rs:\d+:\d+: replace < with <= in Zone::transfer_records$',
+  # A walk that never steps past its record yields it without end: the tests that gather a transfer grow past 5 GiB
+  # each before the slow timeout, which killed the CI runner of every mutants run (D214), as the lexer's entry above.
+  'zone/src/zone\.rs:\d+:\d+: replace \+= with \*= in Zone::transfer_records$',
   # Read by dedensd only, whose tests do not run for a mutant of dedens-server.
   'replace Pipeline::stages -> &\[Stage\] with ',
   # The records were filtered to fit already; the flag, opcode and rcode bits are disjoint.
