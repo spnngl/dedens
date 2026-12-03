@@ -225,7 +225,36 @@ pub async fn simulated<N: dedens_net::io::Io>(
     pipeline: Pipeline,
     trust: dedens_net::tls::Trust,
 ) {
-    serve::simulated(io, udp, tcp, pipeline, trust).await;
+    let current = Arc::new(Current::new(pipeline));
+    serve::simulated(io, udp, tcp, current, trust).await;
+}
+
+/// A secondary zone of [`simulated_secondary`]: its `apex`, its `primaries` asked in order, each with the key that
+/// signs the queries to it, and its `access` lists (D211).
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SimulatedZone {
+    pub apex: dedens_proto::Name<'static>,
+    pub primaries: Vec<(std::net::SocketAddr, Option<dedens_tsig::Key>)>,
+    pub access: dedens_server::ZoneAccess,
+}
+
+/// As [`simulated`], the authoritative server of the secondary `zones` alone, with [`main`]'s secondaries' task:
+/// the zones transferred from their primaries, refreshed, expired, kept in `state_dir` and served as each version
+/// comes (D215, D219). Not an API: what it takes follows the task. Never ends.
+///
+/// # Errors
+///
+/// Two zones of the same apex.
+#[doc(hidden)]
+pub async fn simulated_secondary<N: dedens_net::io::Io>(
+    io: N,
+    udp: N::Udp,
+    tcp: N::Listener,
+    state_dir: PathBuf,
+    zones: Vec<SimulatedZone>,
+) -> anyhow::Result<()> {
+    secondary::simulated::serve(io, (udp, tcp), state_dir, zones).await
 }
 
 /// The `DNSCrypt` provider of [`simulated_dnscrypt`]: its `name`, the `seed` it signs with, the Unix time `unix` its

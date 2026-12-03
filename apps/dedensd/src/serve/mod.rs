@@ -620,18 +620,18 @@ fn supervised_with<N: Io, F: Future<Output = ()> + 'static>(
     })
 }
 
-/// Answers over UDP on `udp` and TCP on `tcp`, both bound before, with `pipeline` on `io`, upstream servers over TLS
-/// checked against `trust`: the loops of [`serve`]'s plain listeners, supervised, for the simulation tests (D182).
-/// Never ends; a panic of a supervisor ends it, as it would end [`serve`]. Left out: reloads, QUIC, TLS, `CoAP`.
+/// Answers over UDP on `udp` and TCP on `tcp`, both bound before, with the pipeline of `current` on `io`, upstream
+/// servers over TLS checked against `trust`: the loops of [`serve`]'s plain listeners, supervised, for the simulation
+/// tests (D182). Never ends; a panic of a supervisor ends it, as it would end [`serve`]. Left out: reloads, QUIC,
+/// TLS, `CoAP`.
 pub(crate) async fn simulated<N: Io>(
     io: N,
     udp: N::Udp,
     tcp: N::Listener,
-    pipeline: Pipeline,
+    current: Arc<Current>,
     trust: Trust,
 ) {
     let started = io.now();
-    let current = Arc::new(Current::new(pipeline));
     let thread = Rc::new(Thread::with_io(
         io,
         started,
