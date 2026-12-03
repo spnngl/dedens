@@ -154,8 +154,9 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
     let expected = answered(&ROOT, &soa);
     let records = ROOT.record_count();
     seed::each(FLOOD_SEEDS, |seed| {
-        // When the first client's first transfer opened, for the late client, and how many of its requests were refused.
-        let opened = Rc::new(Cell::new(None::<Instant>));
+        // When the first client's first transfer opened, from the start of its host (every host's clock advances
+        // together, but their `Instant`s differ), for the late client, and how many of its requests were refused.
+        let opened = Rc::new(Cell::new(None::<Duration>));
         let probed = Rc::new(Cell::new(0_u64));
         let mut world = Topology::new()
             .resolver(|_| primary(&ROOT))
@@ -171,13 +172,14 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
         for (index, flooder) in FLOODERS.into_iter().enumerate() {
             let first_opened = Rc::clone(&opened);
             world.client_at(flooder, async move |_| {
+                let launched = Instant::now();
                 if index > 0 {
                     // The first client's third request meets two transfers running: only its own bound refuses it.
                     sleep(SECOND).await;
                 }
                 let (_first, opened) = axfr(resolver).await?;
                 if index == 0 {
-                    first_opened.set(Some(Instant::now()));
+                    first_opened.set(Some(launched.elapsed()));
                 }
                 let (_second, also) = axfr(resolver).await?;
                 assert_eq!(
@@ -200,6 +202,7 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
         let soa = soa.clone();
         let refused_before = Rc::clone(&probed);
         world.client_at(LATE, async move |stub| {
+            let launched = Instant::now();
             sleep(2 * SECOND).await;
             let (_, refused) = axfr(resolver).await?;
             assert_eq!(
@@ -209,7 +212,7 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
             );
             stub.expect(soa, Carrier::Udp).await?;
             let first = opened.get().expect("the first transfer opened");
-            tokio::time::sleep_until(first + 9 * SECOND).await;
+            sleep((first + 9 * SECOND).saturating_sub(launched.elapsed())).await;
             let (mut stream, mut message) = loop {
                 let (stream, message) = axfr(resolver).await?;
                 if message.header.rcode != Rcode::SERVFAIL {
@@ -218,7 +221,7 @@ fn rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut() {
                 refused_before.set(refused_before.get() + 1);
                 sleep(PROBE).await;
             };
-            let freed = first.elapsed();
+            let freed = launched.elapsed().saturating_sub(first);
             assert!(
                 (10 * SECOND..10 * SECOND + SECOND / 2).contains(&freed),
                 "a place free {freed:?} after the first transfer opened"
