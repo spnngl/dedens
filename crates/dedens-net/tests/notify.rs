@@ -171,25 +171,38 @@ async fn rfc1996_s3_12_notimp_ends_it() {
     assert_eq!(requests.try_iter().count(), 1);
 }
 
-/// §3.6, RFC 5452 §9.1: a datagram of another ID, opcode or question, or no response, is waited past within the
-/// same send.
+/// §3.6, RFC 5452 §9.1: a datagram of another ID, opcode, name, type or class of question, or no response, is
+/// waited past within the same send; each says NOTIMP, which would end the NOTIFY were it taken.
 #[compio::test]
 async fn rfc1996_s3_6_other_datagrams_are_waited_past() {
     let (target, requests) = secondary(|_, request| {
-        let mut other_id = nsd(request);
+        let notimp = || {
+            let mut reply = nsd(request);
+            reply[3] |= 4;
+            reply
+        };
+        let mut other_id = notimp();
         other_id[1] ^= 1;
-        let mut not_response = nsd(request);
+        let mut not_response = notimp();
         not_response[2] &= !0x80;
-        let mut query = nsd(request);
+        let mut query = notimp();
         query[2] &= !0x78;
-        let mut other_zone = nsd(request);
+        let mut other_zone = notimp();
         let at = other_zone.len() - 12;
         other_zone[at] = b'f';
+        let mut other_type = notimp();
+        let at = other_type.len() - 3;
+        other_type[at] = 1;
+        let mut other_class = notimp();
+        let at = other_class.len() - 1;
+        other_class[at] = 3;
         vec![
             other_id,
             not_response,
             query,
             other_zone,
+            other_type,
+            other_class,
             b"\x00".to_vec(),
             nsd(request),
         ]
