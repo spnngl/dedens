@@ -48,7 +48,7 @@ pub enum Authority<'a> {
     /// A zone without a version (D215): a query is answered SERVFAIL, and so is a transfer (AXFR, IXFR) from a client
     /// its `transfer` list permits, one it does not being refused first, as Knot checks the zone, then the client,
     /// then the contents (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`); an UPDATE is refused, as for
-    /// every secondary; a NOTIFY goes through its lists, to start a refresh.
+    /// every secondary; a NOTIFY goes through its lists, to start a refresh (D217).
     Unavailable(&'a ZoneAccess),
 }
 
@@ -322,17 +322,7 @@ impl Authoritative {
         out: &mut [u8],
     ) -> Option<Step> {
         let question = client.question.as_ref()?;
-        let held = (self.apex(&question.name))
-            .filter(|&index| self.zones[index].class() == question.qclass);
-        let access = if let Some(index) = held {
-            &self.access[index]
-        } else {
-            let missing = (self.unavailable)
-                .binary_search_by(|apex| apex.cmp(&question.name))
-                .ok()
-                .filter(|_| question.qclass == Class::IN)?;
-            &self.unavailable_access[missing]
-        };
+        let (held, access) = self.exact(question)?;
         let replied = |len: Option<usize>| Some(len.map_or(Step::Drop, Step::Reply));
         let ixfr = question.qtype == RecordType::IXFR;
         let stream = matches!(client.transport, Transport::Tcp | Transport::Tls);
@@ -381,6 +371,77 @@ impl Authoritative {
         let request = (client.header, question.clone().into_owned());
         let transfer = Transfer::new(Arc::clone(zone), changes, from, request, client.opt(None));
         Some(Step::Transfer(Box::new(transfer)))
+    }
+
+    /// The answer to a NOTIFY from `client` at `from` (RFC 1996 §3, D217) when a zone, with a version or without
+    /// one, has its question's name as apex and its class; `None` passes it on. As Knot checks it
+    /// (`src/knot/nameserver/notify.c`, `notify_process_query`): the zone's `notify` list first, REFUSED with EDE 18
+    /// (Prohibited) to a client it does not permit, as NSD answers (`query.c`, `answer_notify`) and a transfer is
+    /// (D211); then the question's type, FORMERR unless SOA (§3.7). Else NOERROR with AA, the question copied and
+    /// no record (§4.7): a [`Step::Notify`], which asks the server for a refresh of the zone from `from`.
+    pub(crate) fn notify(&self, client: &Client<'_>, from: IpAddr, out: &mut [u8]) -> Option<Step> {
+        let question = client.question.as_ref()?;
+        let (_, access) = self.exact(question)?;
+        let replied = |len: Option<usize>| Some(len.map_or(Step::Drop, Step::Reply));
+        if !access.permits(Action::Notify, from, client.key()) {
+            self.answers.notify_refused();
+            return replied(client.reply(
+                Message::default(),
+                Rcode::REFUSED,
+                Some(InfoCode::PROHIBITED),
+                out,
+            ));
+        }
+        if question.qtype != RecordType::SOA {
+            return replied(client.reply(Message::default(), Rcode::FORMERR, None, out));
+        }
+        self.answers.notify_accepted();
+        let notified = Notified::new(question.name.clone().into_owned(), from);
+        let len = client.authoritative(Message::default(), Rcode::NOERROR, out);
+        Some(len.map_or(Step::Drop, |len| Step::Notify(len, Box::new(notified))))
+    }
+
+    /// The zone whose apex and class are those of `question`: its index in `zones` when it has a version, `None`
+    /// when it has none (a zone of class IN, D215), with its access lists; `None` when no zone is the question's.
+    fn exact(&self, question: &Question<'_>) -> Option<(Option<usize>, &ZoneAccess)> {
+        if let Some(index) = (self.apex(&question.name))
+            .filter(|&index| self.zones[index].class() == question.qclass)
+        {
+            return Some((Some(index), &self.access[index]));
+        }
+        let missing = (self.unavailable)
+            .binary_search_by(|apex| apex.cmp(&question.name))
+            .ok()
+            .filter(|_| question.qclass == Class::IN)?;
+        Some((None, &self.unavailable_access[missing]))
+    }
+}
+
+/// A NOTIFY the authoritative stage answered (RFC 1996 §3.11, D217): the server asks the primaries of the zone
+/// `apex` for its SOA, `from` first, when it is one of them; a zone it is not the secondary of takes no refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Notified {
+    apex: Name<'static>,
+    from: IpAddr,
+}
+
+impl Notified {
+    /// A NOTIFY for the zone of apex `apex` from `from`, as the pipeline takes one.
+    pub const fn new(apex: Name<'static>, from: IpAddr) -> Self {
+        Self { apex, from }
+    }
+
+    /// The apex of the zone notified.
+    #[must_use]
+    pub const fn apex(&self) -> &Name<'static> {
+        &self.apex
+    }
+
+    /// The address the NOTIFY came from.
+    #[must_use]
+    pub const fn from(&self) -> IpAddr {
+        self.from
     }
 }
 

@@ -130,6 +130,7 @@ pub fn serve_query(data: &[u8]) {
             | Step::Resolve(_)
             | Step::Transfer(_) => panic!("a denied client's query goes on"),
             Step::Update(_) => panic!("an update made without zones"),
+            Step::Notify(..) => panic!("a notify taken without zones"),
         }
         let top_level = Pipeline::new(vec![Stage::Plugin(Box::new(TopLevel::new(
             Arc::clone(&BUNDLED),
@@ -199,12 +200,15 @@ static EXAMPLE: LazyLock<Arc<Zone>> = LazyLock::new(|| {
 });
 
 /// The checks of `serve_query` on a pipeline of an authoritative stage then a forward stage, from a client the
-/// access lists deny but the zone's `transfer` list permits: its names are answered, the others refused, none goes
-/// upstream; a transfer (D214), over TCP alone, is a stream of conforming messages under the query's ID that ends.
+/// access lists deny but the zone's `transfer` and `notify` lists permit: its names are answered, the others
+/// refused, none goes upstream; a transfer (D214), over TCP alone, is a stream of conforming messages under the
+/// query's ID that ends; a NOTIFY taken (D217) is answered, and names the zone.
 fn authoritative(data: &[u8], transport: Transport, out: &mut [u8]) {
     let server = SocketAddr::from(([192, 0, 2, 1], 53));
     let local: Network = "127.0.0.1/32".parse().expect("a network");
-    let access = ZoneAccess::default().with(Action::Transfer, [Grant::new([local], None)]);
+    let access = ZoneAccess::default()
+        .with(Action::Transfer, [Grant::new([local], None)])
+        .with(Action::Notify, [Grant::new([local], None)]);
     let zones = Authoritative::guarded([(Arc::clone(&EXAMPLE), access)]).expect("one zone");
     let pipeline = Pipeline::new(vec![
         Stage::Authoritative(zones),
@@ -236,6 +240,11 @@ fn authoritative(data: &[u8], transport: Transport, out: &mut [u8]) {
         }
         // No `update` list permits it (D216).
         Step::Update(_) => panic!("an update made without permission"),
+        // Its `notify` list permits it (D217).
+        Step::Notify(len, notified) => {
+            check_reply(&out[..len], id(), transport);
+            assert_eq!(notified.apex(), EXAMPLE.apex(), "another zone notified");
+        }
     }
 }
 

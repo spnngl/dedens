@@ -134,6 +134,7 @@ pub(crate) fn run_at(
             Step::Resolve(_) => unreachable!("no recurse stage"),
             Step::Transfer(_) => unreachable!("no transfer asked"),
             Step::Update(_) => unreachable!("no UPDATE"),
+            Step::Notify(..) => unreachable!("no NOTIFY"),
         }
     };
     Run {
@@ -252,6 +253,7 @@ pub(crate) fn run_captured_from(
             Step::Resolve(_) => unreachable!("no recurse stage"),
             Step::Transfer(_) => unreachable!("no transfer asked"),
             Step::Update(_) => unreachable!("no UPDATE"),
+            Step::Notify(..) => unreachable!("no NOTIFY"),
         }
     };
     Run {
@@ -285,6 +287,7 @@ pub(crate) fn run_together(
         Step::Resolve(_) => unreachable!("no recurse stage"),
         Step::Transfer(_) => unreachable!("no transfer asked"),
         Step::Update(_) => unreachable!("no UPDATE"),
+        Step::Notify(..) => unreachable!("no NOTIFY"),
     };
     for _ in 0..queries {
         let step = pipeline.query(

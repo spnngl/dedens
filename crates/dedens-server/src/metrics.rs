@@ -21,6 +21,8 @@
 //! - [`TRANSFERS_TOTAL`]`{type, outcome}`: zone transfers out (D214). This stage counts the requests it refuses
 //!   (`outcome=refused`: the transfer list denies the client, or the transport carries no stream), by `type`, `axfr` or
 //!   `ixfr`; the daemon counts the others, as it sends them.
+//! - `dedensd_authoritative_notifies_total{outcome}`: NOTIFY requests of a zone the stage holds (D217), by `accepted` (answered
+//!   NOERROR, a refresh asked) or `refused` (the zone's `notify` list denies the client).
 //!
 //! Handles are taken once, when the forward stage's validator, the access lists, the rate limit, the cookies or the
 //! authoritative stage are built, from the recorder installed then.
@@ -148,6 +150,8 @@ pub(crate) struct Answers {
     unavailable: metrics::Counter,
     refused_axfr: metrics::Counter,
     refused_ixfr: metrics::Counter,
+    notify_accepted: metrics::Counter,
+    notify_refused: metrics::Counter,
 }
 
 /// The counters of the authoritative stage's answers: none without the `metrics` feature.
@@ -159,10 +163,15 @@ pub(crate) struct Answers;
 impl Answers {
     pub(crate) fn new() -> Self {
         const ANSWERS: &str = "dedensd_authoritative_answers_total";
+        const NOTIFIES: &str = "dedensd_authoritative_notifies_total";
         metrics::describe_counter!(
             ANSWERS,
             "Answers of the authoritative stage, by kind: data, nodata, nxdomain, referral, yxdomain, synthesized, \
              open, or unavailable (SERVFAIL for a zone without a version)."
+        );
+        metrics::describe_counter!(
+            NOTIFIES,
+            "NOTIFY requests of a zone served, by outcome: accepted or refused."
         );
         Self {
             data: metrics::counter!(ANSWERS, "kind" => "data"),
@@ -175,7 +184,19 @@ impl Answers {
             unavailable: metrics::counter!(ANSWERS, "kind" => "unavailable"),
             refused_axfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "axfr", "outcome" => "refused"),
             refused_ixfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "ixfr", "outcome" => "refused"),
+            notify_accepted: metrics::counter!(NOTIFIES, "outcome" => "accepted"),
+            notify_refused: metrics::counter!(NOTIFIES, "outcome" => "refused"),
         }
+    }
+
+    /// Counts a NOTIFY answered NOERROR (D217).
+    pub(crate) fn notify_accepted(&self) {
+        self.notify_accepted.increment(1);
+    }
+
+    /// Counts a NOTIFY refused (D217).
+    pub(crate) fn notify_refused(&self) {
+        self.notify_refused.increment(1);
     }
 
     /// Counts a SERVFAIL for a zone without a version (D215).
@@ -232,6 +253,18 @@ impl Answers {
         reason = "the same calls with and without the feature"
     )]
     pub(crate) const fn refused(&self, _: bool) {}
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the same calls with and without the feature"
+    )]
+    pub(crate) const fn notify_accepted(&self) {}
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the same calls with and without the feature"
+    )]
+    pub(crate) const fn notify_refused(&self) {}
 }
 
 /// The counters of queries by cookie.

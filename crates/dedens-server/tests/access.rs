@@ -41,7 +41,8 @@ mod networks {
             | Step::Park(_)
             | Step::Resolve(_)
             | Step::Transfer(_)
-            | Step::Update(_)) => {
+            | Step::Update(_)
+            | Step::Notify(..)) => {
                 unreachable!("{step:?}")
             }
         }
@@ -401,7 +402,8 @@ mod rrl {
             | Step::Park(_)
             | Step::Resolve(_)
             | Step::Transfer(_)
-            | Step::Update(_)) => {
+            | Step::Update(_)
+            | Step::Notify(..)) => {
                 unreachable!("{step:?}")
             }
         }

@@ -209,6 +209,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "notify_answer"
+path = "fuzz_targets/notify_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dnssec_crypto"
 path = "fuzz_targets/dnssec_crypto.rs"
 test = false

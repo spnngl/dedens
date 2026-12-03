@@ -51,6 +51,7 @@ pub mod entropy;
 pub mod exchange;
 pub mod http3;
 pub mod io;
+pub mod notify;
 #[cfg(feature = "odoh")]
 pub mod odoh;
 pub mod quic;

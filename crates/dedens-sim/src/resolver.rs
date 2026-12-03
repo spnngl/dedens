@@ -297,7 +297,8 @@ impl Shared {
         mut deliver: impl AsyncFnMut(&[u8]),
     ) {
         let upstream = match step {
-            Step::Reply(len) => {
+            // No secondary zone is simulated: dedensd's own thread refreshes it (D217).
+            Step::Reply(len) | Step::Notify(len, _) => {
                 self.send(transport, &out[..len], false, &mut deliver).await;
                 return;
             }
@@ -394,8 +395,8 @@ impl Shared {
                     self.send(transport, &out[..len], false, &mut deliver).await;
                     return;
                 }
-                // `receive` does not park: the query was admitted; nor transfers a zone.
-                Step::Drop | Step::Park(_) | Step::Transfer(_) => return,
+                // `receive` does not park: the query was admitted; nor transfers a zone, nor takes a NOTIFY.
+                Step::Drop | Step::Park(_) | Step::Transfer(_) | Step::Notify(..) => return,
                 Step::Upstream(next) => upstream = next,
                 // `receive` answers for a forward stage, never a recurse one.
                 Step::Resolve(_) => recursion(),

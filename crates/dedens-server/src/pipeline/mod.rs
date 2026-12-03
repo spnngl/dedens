@@ -26,7 +26,7 @@ pub use self::signed::VerifiedKey;
 use self::signed::{Keys, Signed};
 pub use self::update::Updating;
 use crate::access::{Access, Denial};
-use crate::authoritative::Authoritative;
+use crate::authoritative::{Authoritative, Notified};
 use crate::budget::Spent;
 use crate::cache::{self, Looked, Read};
 use crate::cookie::{Cookies, Standing};
@@ -110,6 +110,8 @@ pub enum Step {
     Transfer(Box<Transfer>),
     /// Make the update, then hand it to [`Pipeline::updated`] for the reply (D216).
     Update(Box<Updating>),
+    /// Send `out[..len]` to the client, the reply to a NOTIFY, then refresh the zone it names (RFC 1996 §3.11, D217).
+    Notify(usize, Box<Notified>),
 }
 
 /// A client's query to validate that found the allowance spent (D186): made, holding its share's unit (D117), and
@@ -387,7 +389,9 @@ impl Pipeline {
     ///
     /// Then, before the stages, the core replies itself to what they cannot answer (D41): FORMERR to a query it cannot
     /// read, that breaks a rule (D9) or has no question (RFC 1035 §4.1.1, RFC 9619); an UPDATE goes to the zones
-    /// when authoritative stages open the pipeline ([`Step::Update`], D216); NOTIMP to another opcode than QUERY;
+    /// when authoritative stages open the pipeline ([`Step::Update`], D216), and a NOTIFY too: the stage whose zone
+    /// has the question's name as apex answers it ([`Step::Notify`], D217), NOTAUTH when none does, as Knot
+    /// answers (`NS_NEED_ZONE`); NOTIMP to another opcode than QUERY;
     /// BADVERS to an EDNS version above 0 (RFC 6891 §6.1.3). A zone transfer goes to the authoritative
     /// stage of the zone, as [`Step::Transfer`] when permitted (D214); REFUSED when there are no zones, a forwarder
     /// doing no transfer, NOTAUTH when none is the zone's. Responses are dropped, never answered. A reply
@@ -481,8 +485,13 @@ impl Pipeline {
             }
             // An update is made once: its reply is sealed by `Pipeline::updated`, the request verified again.
             (Some(signed), Step::Update(updating)) => signed.admit(updating, &client, out),
+            (Some(signed), Step::Notify(len, notified)) => match signed.seal(&client, len, out) {
+                Step::Reply(len) => Step::Notify(len, notified),
+                step => step,
+            },
             (None, step) => step,
-            // Only replies, transfers and updates come of a signed request: the stages past the zones are refused it.
+            // Only replies, transfers, updates and NOTIFY come of a signed request: the stages past the zones are
+            // refused it.
             (Some(_), _) => Step::Drop,
         }
     }
@@ -505,6 +514,11 @@ impl Pipeline {
             && query.edns().is_none_or(|edns| edns.version == 0)
         {
             return self.update(query, client, from, out);
+        } else if header.opcode == Opcode::NOTIFY
+            && self.zones > 0
+            && query.edns().is_none_or(|edns| edns.version == 0)
+        {
+            return self.notify(client, from, out);
         } else if query.edns().is_some_and(|edns| edns.version > 0) {
             // Before the opcode: a version not implemented is BADVERS whatever the request asks (RFC 6891 §6.1.3).
             Rcode::BADVERS
@@ -561,6 +575,21 @@ impl Pipeline {
             };
             reply(client, Message::default(), rcode, out)
         })
+    }
+
+    /// The answer to a NOTIFY (RFC 1996 §3, D217): FORMERR without a question (§3.7); the authoritative stage's
+    /// whose zone has the question's name as apex; else NOTAUTH, as Knot answers (`NS_NEED_ZONE`, NSD's NXDOMAIN
+    /// being no answer RFC 1996 gives).
+    fn notify(&self, client: &Client<'_>, from: IpAddr, out: &mut [u8]) -> Step {
+        if client.question.is_none() {
+            return reply(client, Message::default(), Rcode::FORMERR, out);
+        }
+        let zones = &self.stages[..self.zones];
+        let step = zones.iter().find_map(|stage| match stage {
+            Stage::Authoritative(zones) => zones.notify(client, from, out),
+            _ => None,
+        });
+        step.unwrap_or_else(|| reply(client, Message::default(), Rcode::NOTAUTH, out))
     }
 
     /// Whether the client at `from` has recursion available, RA (D208): always, but when authoritative stages

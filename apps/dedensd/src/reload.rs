@@ -12,14 +12,15 @@ use dedens_net::tls::{Presented, Trust};
 use dedens_proto::{Rcode, Record};
 use dedens_server::Pipeline;
 
-use crate::config::{Downloads, Listen, unix_seconds};
+use crate::config::{Downloads, Listen, Peers, unix_seconds};
 use crate::download::{self, Fetched, Fetcher, sweep};
 use crate::flights::Flights;
 use crate::lists::Store;
+use crate::notify::Notifier;
 use crate::privileges::Identity;
 use crate::rollover::{self, Probe, Wake};
 use crate::roots::{self, Refresh};
-use crate::secondary::{Secondaries, Secondary};
+use crate::secondary::{Notifies, Secondaries};
 use crate::serve::transfer::Transfers;
 use crate::sync::{self, AtomicU64, Mutex, Ordering, PoisonError};
 use crate::updates::{Asked, Updates};
@@ -41,6 +42,8 @@ pub(crate) struct Current {
     transfers: Transfers,
     /// Where the threads hand updates (D216).
     updates: Updates,
+    /// Where the threads hand the NOTIFY requests taken (D217).
+    notifies: Notifies,
 }
 
 impl Current {
@@ -53,6 +56,7 @@ impl Current {
             probe: Probe::default(),
             transfers: Transfers::default(),
             updates: Updates::default(),
+            notifies: Notifies::default(),
         }
     }
 
@@ -70,6 +74,10 @@ impl Current {
 
     pub(crate) const fn updates(&self) -> &Updates {
         &self.updates
+    }
+
+    pub(crate) const fn notifies(&self) -> &Notifies {
+        &self.notifies
     }
 
     /// Bumped by each [`Current::replace`], after the pipeline is.
@@ -268,14 +276,16 @@ pub(crate) fn control(
     current: Arc<Current>,
     fixed: Fixed,
     mut downloads: Downloads,
-    (mut store, secondaries): (Store, Vec<Secondary>),
+    (mut store, peers): (Store, Peers),
 ) -> io::Result<()> {
     // The server serves: from now on, a zone failing to load keeps its last version (D208).
     store.zones.serve();
     let (hangup, wakes) = mpsc::channel::<Wake>();
     current.probe().connect(hangup.clone());
-    let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone());
-    zones.configure(&downloads.state_dir, secondaries);
+    let mut zones = Secondaries::new(&downloads.state_dir, hangup.clone(), current.notifies());
+    zones.configure(&downloads.state_dir, peers.secondaries);
+    let mut notifier = Notifier::default();
+    notifier.notify(peers.notifications);
     current.updates().connect(hangup.clone());
     hangups(hangup.clone())?;
     thread::Builder::new()
@@ -313,7 +323,7 @@ pub(crate) fn control(
                             &mut text,
                             (&current, &fixed),
                             &mut store,
-                            &mut zones,
+                            (&mut zones, &mut notifier),
                         )?;
                         let every = new.refresh;
                         downloads = new;
@@ -351,7 +361,7 @@ pub(crate) fn control(
                         &mut text,
                         (&current, &fixed),
                         &mut store,
-                        &mut zones,
+                        (&mut zones, &mut notifier),
                     );
                     // Saved, and served unless the reload failed.
                     answer(&mut made);
@@ -500,7 +510,7 @@ fn reload(
     text: &mut String,
     (current, fixed): (&Current, &Fixed),
     store: &mut Store,
-    zones: &mut Secondaries,
+    (zones, notifier): (&mut Secondaries, &mut Notifier),
 ) -> Option<Downloads> {
     let config = file.display();
     let built = guarded("reload", || {
@@ -546,7 +556,8 @@ fn reload(
                 presented.replace(new);
             }
             current.replace(new.pipeline);
-            zones.configure(&new.downloads.state_dir, new.secondaries);
+            zones.configure(&new.downloads.state_dir, new.peers.secondaries);
+            notifier.notify(new.peers.notifications);
             metrics::counter!(RELOADS, "result" => "ok").increment(1);
             tracing::info!(%config, "reloaded");
             Some(new.downloads)

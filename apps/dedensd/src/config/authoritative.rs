@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use dedens_proto::{Name, Question, RecordType};
@@ -18,6 +19,7 @@ use serde::Deserialize;
 use super::Downloads;
 use super::tsig::Keys;
 use crate::lists::Store;
+use crate::notify::{Notification, Target};
 use crate::secondary::{self, Primary, Secondary};
 use crate::zones::State;
 
@@ -59,6 +61,9 @@ struct ZoneFile {
     /// Who may notify the server of a change to the zone.
     #[serde(default)]
     notify: Vec<GrantFile>,
+    /// Whom the server notifies of a change to the zone (D217), up to [`MAX_NOTIFY_TARGETS`].
+    #[serde(default)]
+    notify_to: Vec<RemoteFile>,
     /// Who may update the zone, and what.
     #[serde(default)]
     update: Vec<UpdateFile>,
@@ -78,13 +83,14 @@ struct GrantFile {
 #[serde(deny_unknown_fields)]
 struct SecondaryFile {
     /// Asked in order, up to [`MAX_PRIMARIES`].
-    primaries: Vec<PrimaryFile>,
+    primaries: Vec<RemoteFile>,
 }
 
-/// A primary of a secondary zone, as written: its address, and the key of `keys` signing the queries to it, if any.
+/// A primary of a secondary zone or a server notified of a zone's changes, as written: its address, and the key of
+/// `keys` signing what goes to it, if any.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PrimaryFile {
+struct RemoteFile {
     address: Address,
     key: Option<Domain>,
 }
@@ -94,7 +100,20 @@ struct PrimaryFile {
 /// bound none.
 const MAX_PRIMARIES: usize = 16;
 
-/// A primary's address: an IP address and port, or an IP address, on port 53; neither the port 0 nor the
+/// The most servers notified of a zone's changes: 16 (D115), NSD's `NOTIFY_CONCURRENT_MAX` (`xfrd-notify.h`), the
+/// targets of a zone it sends to at once, so that they all are; a zone has a few secondaries. Knot, NSD and BIND
+/// bound none.
+const MAX_NOTIFY_TARGETS: usize = 16;
+
+/// What the zones of the configuration built ask of other servers: the secondary zones transferred from their
+/// primaries (D215), and the versions to notify targets of (D217).
+#[derive(Debug, Default)]
+pub(crate) struct Peers {
+    pub(crate) secondaries: Vec<Secondary>,
+    pub(crate) notifications: Vec<Notification>,
+}
+
+/// A server's address: an IP address and port, or an IP address, on port 53; neither the port 0 nor the
 /// unspecified address, which no server answers on.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
@@ -173,21 +192,22 @@ impl TryFrom<String> for Domain {
 }
 
 /// The `authoritative` stage `name` of `file`, its zones from `store`, its secondary zones' versions too, their
-/// settings added to `secondaries`, the keys of its access lists and primaries from `keys`; a primary zone with an
-/// `update` list kept in `downloads.state_dir` (D216). A secondary zone without a version is answered SERVFAIL
-/// (D215).
+/// settings added to `peers` with the versions to notify, the keys of its access lists, primaries and targets
+/// from `keys`; a primary zone with an `update` list kept in `downloads.state_dir` (D216). A secondary zone without
+/// a version is answered SERVFAIL (D215), and notifies no one.
 ///
 /// # Errors
 ///
 /// No zone, or more than [`MAX_ZONES`]; a zone given twice; a zone with both or neither of `file` and `secondary`,
 /// with no primary or more than [`MAX_PRIMARIES`]; a secondary zone with an `update` list; a zone that does not
 /// load, at the start or new to the configuration (a zone served keeps its last version, D55); an access list line
-/// without a network or with a key not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks.
+/// without a network or with a key not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks; more than
+/// [`MAX_NOTIFY_TARGETS`] targets, or one with a key not in `keys`.
 pub(super) fn authoritative(
     name: &str,
     file: &AuthoritativeFile,
     keys: &Keys,
-    (downloads, store, secondaries): (&mut Downloads, &mut Store, &mut Vec<Secondary>),
+    (downloads, store, peers): (&mut Downloads, &mut Store, &mut Peers),
 ) -> anyhow::Result<Stage> {
     let count = file.zones.len();
     ensure!(count > 0, "stage `{name}`: `zones` is empty");
@@ -207,8 +227,9 @@ pub(super) fn authoritative(
             context()
         );
         let access = access(zone, keys).with_context(context)?;
+        let targets = targets(zone, keys).with_context(context)?;
         let apex = &zone.name.0;
-        match (&zone.file, &zone.secondary) {
+        let version = match (&zone.file, &zone.secondary) {
             (Some(path), None) => {
                 let dir = secondary::zone_dir(&downloads.state_dir, apex);
                 let state = State {
@@ -219,20 +240,26 @@ pub(super) fn authoritative(
                     .zone(apex, path, state)
                     .with_context(context)?;
                 histories.push((apex, store.zones.history(apex, path)));
-                zones.push((loaded, access));
+                zones.push((Arc::clone(&loaded), access));
+                Some(loaded)
             }
             (None, Some(secondary)) => {
                 let primaries = primaries(secondary, keys).with_context(context)?;
-                secondaries.push(Secondary {
+                peers.secondaries.push(Secondary {
                     apex: apex.clone(),
                     primaries,
                 });
-                match store.zones.secondary(apex) {
-                    Some(version) => zones.push((version, access)),
+                let version = store.zones.secondary(apex);
+                match &version {
+                    Some(version) => zones.push((Arc::clone(version), access)),
                     None => unavailable.push((apex.clone(), access)),
                 }
+                version
             }
             _ => bail!("{}: give one of `file` and `secondary`", context()),
+        };
+        if let Some(version) = version.filter(|_| !targets.is_empty()) {
+            (peers.notifications).push(Notification::new(&version, targets));
         }
     }
     let stage = (Authoritative::guarded(zones))
@@ -245,6 +272,21 @@ pub(super) fn authoritative(
     Ok(Stage::Authoritative(stage))
 }
 
+/// The servers `zone` notifies, their keys from `keys`.
+fn targets(zone: &ZoneFile, keys: &Keys) -> anyhow::Result<Vec<Target>> {
+    let count = zone.notify_to.len();
+    ensure!(
+        count <= MAX_NOTIFY_TARGETS,
+        "`notify_to` lists {count}, over {MAX_NOTIFY_TARGETS}"
+    );
+    (zone.notify_to.iter())
+        .map(|target| {
+            let (address, key) = remote(target, keys, "notify_to")?;
+            Ok(Target { address, key })
+        })
+        .collect()
+}
+
 /// The primaries of `secondary`, their keys from `keys`.
 fn primaries(secondary: &SecondaryFile, keys: &Keys) -> anyhow::Result<Vec<Primary>> {
     let count = secondary.primaries.len();
@@ -255,16 +297,23 @@ fn primaries(secondary: &SecondaryFile, keys: &Keys) -> anyhow::Result<Vec<Prima
     );
     (secondary.primaries.iter())
         .map(|primary| {
-            let key = match &primary.key {
-                None => None,
-                Some(name) => Some(key(keys, name, "primaries")?.clone()),
-            };
-            Ok(Primary {
-                address: primary.address.0,
-                key,
-            })
+            let (address, key) = remote(primary, keys, "primaries")?;
+            Ok(Primary { address, key })
         })
         .collect()
+}
+
+/// The address of `remote` and its key from `keys`, if any, `setting` naming its list.
+fn remote(
+    remote: &RemoteFile,
+    keys: &Keys,
+    setting: &str,
+) -> anyhow::Result<(SocketAddr, Option<Key>)> {
+    let key = match &remote.key {
+        None => None,
+        Some(name) => Some(key(keys, name, setting)?.clone()),
+    };
+    Ok((remote.address.0, key))
 }
 
 /// The key `name` of `keys`, which `setting` names.
@@ -536,8 +585,8 @@ mod tests {
         };
         let both = "secondary: {primaries: [{address: '192.0.2.53'}, {address: '[2001:db8::53]:5353', key: k}]}";
         let config = read(&text(both)).unwrap();
-        let [secondary] = &config.secondaries[..] else {
-            panic!("{:?}", config.secondaries);
+        let [secondary] = &config.peers.secondaries[..] else {
+            panic!("{:?}", config.peers.secondaries);
         };
         assert_eq!(secondary.apex.to_string(), "example.");
         let primaries: Vec<_> = (secondary.primaries.iter())
@@ -613,6 +662,65 @@ mod tests {
         let many = vec!["{address: '192.0.2.53'}"; MAX_PRIMARIES + 1].join(", ");
         let many = error(&format!("secondary: {{primaries: [{many}]}}"));
         assert!(many.contains(&format!("over {MAX_PRIMARIES}")), "{many}");
+    }
+
+    /// D217: a zone's `notify_to` targets are read with their keys, its version notified to them; a zone without
+    /// `notify_to`, or a secondary zone without a version, notifies no one.
+    #[test]
+    fn notify_targets_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = example(dir.path());
+        let keys = "keys:\n  - {name: k, algorithm: hmac-sha256, secret_file: SECRET}\n";
+        let read = |lists: &str| {
+            let text = guarded(dir.path(), &path, keys, lists);
+            crate::config::read(
+                &text,
+                env,
+                (&Pipeline::default(), None),
+                &mut Store::default(),
+            )
+        };
+        let lists = "        notify_to: [{address: '192.0.2.53'}, {address: '[2001:db8::53]:5353', key: k}]\n";
+        let config = read(lists).unwrap();
+        let [notification] = &config.peers.notifications[..] else {
+            panic!("{:?}", config.peers.notifications);
+        };
+        assert_eq!(notification.apex().to_string(), "example.");
+        assert_eq!(notification.serial, 1_081_539_377);
+        let targets: Vec<_> = (notification.targets.iter())
+            .map(|target| {
+                let key = target.key.as_ref().map(|key| key.name().to_string());
+                (target.address.to_string(), key)
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("192.0.2.53:53".to_owned(), None),
+                ("[2001:db8::53]:5353".to_owned(), Some("k.".to_owned()))
+            ]
+        );
+        assert!(read("").unwrap().peers.notifications.is_empty());
+        let secondary = "\n      - {name: example.net, secondary: {primaries: [{address: '192.0.2.53'}]}, notify_to: [{address: '192.0.2.54'}]}\n";
+        let config = read(secondary).unwrap();
+        assert!(
+            config.peers.notifications.is_empty(),
+            "{:?}",
+            config.peers.notifications
+        );
+
+        let error = |lists: &str| format!("{:#}", read(lists).unwrap_err());
+        let unknown = error("        notify_to: [{address: '192.0.2.53', key: other}]\n");
+        assert!(
+            unknown.contains("key `other.` is not in `keys`"),
+            "{unknown}"
+        );
+        let many = vec!["{address: '192.0.2.53'}"; MAX_NOTIFY_TARGETS + 1].join(", ");
+        let many = error(&format!("        notify_to: [{many}]\n"));
+        assert!(
+            many.contains(&format!("over {MAX_NOTIFY_TARGETS}")),
+            "{many}"
+        );
     }
 
     /// [`serving`] `example` from `path` with `keys` and the zone's access lists `lists`, a key file of the captures'

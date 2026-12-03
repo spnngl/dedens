@@ -15,7 +15,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   binding; JSON Schema from the types (schemars); config tests run D36 query files. Reload (SIGHUP, file watch)
   builds the new pipeline, then swaps it (`ArcSwap`); in-flight queries finish on the old one; cache and upstream
   connections survive.
-- D41 (amended by D43, D46, D77, D111, D114, D185, D186, D208, D211, D214, D216) Server core (`dedens-server`), sans-IO as D26: `Pipeline::query` takes the query's
+- D41 (amended by D43, D46, D77, D111, D114, D185, D186, D208, D211, D214, D216, D217) Server core (`dedens-server`), sans-IO as D26: `Pipeline::query` takes the query's
   bytes and transport and returns a step: a reply in the caller's buffer, nothing, or a request for an upstream
   server whose response goes back through `Pipeline::receive`; `apps/dedensd` does the I/O. Before the stages the
   core answers what none should see: responses and bytes shorter than a header are dropped; FORMERR to a query it
@@ -2608,7 +2608,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     record after a refused one kept (a hole breaks the chain); one `Changeset` per RRset (RFC 1995 §4's sequence is
     per version); keeping a changeset over the limit alone and dropping the rest (the oldest of a chain is what
     goes first, NSD).
-- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
+- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
   `authoritative` stage): `dedensd` answers the zones it is the authority for, from `dedens-zone`'s `Zone` (D204,
   D206), in the same pipeline as its other stages (the phase's choice 1: no second binary). The stage holds its
   zones as `Arc<Zone>` sorted by apex in canonical order (RFC 4034 §6.1), no apex twice (`Duplicate`); the zone of a
@@ -2911,7 +2911,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     fallback after a TSIG failure or a limit (Knot does it on all but I/O; an AXFR is then refused the same and
     costs a second connection); the SOA query over TCP after a UDP timeout (the secondary's retry does it).
 
-- D211 (amends D41, D122, D205, D208; amended by D214, D216) Signed requests and zone access lists: `dedensd` verifies the TSIG of a
+- D211 (amends D41, D122, D205, D208; amended by D214, D216, D217) Signed requests and zone access lists: `dedensd` verifies the TSIG of a
   request (RFC 8945, D205's `dedens-tsig`), signs its reply, and says per zone who may transfer it, notify the
   server of it or update it, by network and key. Steps 12 to 15 ask the lists; this step answers nothing new.
   - Keys: top-level `keys:`, a list of `{name, algorithm, secret_file}`, the algorithm one of D205's (any case), the
@@ -3083,7 +3083,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     files of the state directory are steps 13's and 14's, which write them; NOTAUTH for a denied
     client (Knot, D211). Not in this step: XoQ (RFC 9250 §5.7) and the padding of transfers (RFC 9103 §7.9.1,
     §7.10.3: no policy defined).
-- D215 (amends D122, D208, D210; amended by D216) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
+- D215 (amends D122, D208, D210; amended by D216, D217) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
   of the `authoritative` stage is transferred from its primaries, kept up to date by the timers of its SOA (RFC 1034
   §4.3.5) and across restarts in `state_dir`, served as a zone file is (D208).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
@@ -3344,3 +3344,63 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     Signed (above); BADTIME, BADSIG or a plain REFUSED for a copy (BIND's `nsupdate` resends the same bytes, and
     reads BADTIME as clock trouble, a failed update, though it was made); a copy of one pending answered at once
     (the RCODE is not known yet, and a reply of another would be taken for the first's).
+- D217 (amends D41, D208, D211, D215) NOTIFY (RFC 1996, the authoritative phase): the authoritative stage takes a
+  NOTIFY its zone's `notify` list (D211) permits and the zone's secondary refreshes from the notifying primary at
+  once; a primary, or a secondary, sends each new serial of a zone to the servers its `notify_to` lists, and to
+  them alone (as Knot and NSD, not BIND's NS records).
+  - In (amends D41, D211): with zones, a NOTIFY of EDNS version 0 goes to `Authoritative::notify`, not NOTIMP: no
+    question FORMERR; a zone found by its exact apex and class (D214's lookup, a zone without a version included,
+    the one way it gets its first, D215), else NOTAUTH (Knot's `NS_NEED_ZONE`, `process_query.c`; NSD answers
+    NXDOMAIN); the zone's `notify` list next, REFUSED with EDE 18 (NSD, `answer_notify`, `query.c`, and D211's
+    refusals; Knot NOTAUTH); a question type other than SOA FORMERR (Knot's `NS_NEED_QTYPE`, `notify.c`). The
+    reply is NSD's (§4.7): the question, QR and AA, no records, NOERROR, signed when the request was (D211);
+    `Step::Notify(len, Notified)` carries the zone and the client's address to the transport, which sends the
+    reply and hands the `Notified` to `Current`'s `Notifies`. The SOA in the answer section is not read (§3.7: a
+    hint, unsigned; Knot ignores a NOTIFY whose serial it holds, which costs a SOA query here, as NSD's does).
+    Metric `dedensd_authoritative_notifies_total` by outcome (`accepted`, `refused`): `dedens-server` logs
+    nothing, so the refusals §3.10 would log are counted. The NOTIFY is no hint of where the zone comes from
+    beyond its address: the list, not the source, decides whom to trust (§5).
+  - Refresh (amends D215): `Notifies` is a channel of `MAX_NOTIFIED`, 10 000 (one per zone of `MAX_ZONES`; Knot
+    schedules the refresh in the query's thread, NSD passes it to `xfrd` by its IPC, neither bounds one), the
+    excess dropped and logged at debug (the zone's timers refresh it all the same), read by the
+    `dedensd-secondaries` thread beside its commands (`Command::Refresh` and `Secondaries::refresh` are gone). A
+    NOTIFY of a zone it holds makes the zone due now (§3.11) and its next refresh asks first the primary whose
+    address sent it (Knot's `zone_set_preferred_master`, NSD's `request_xfr` match), the others after in their
+    order; one during a refresh makes the zone due again at its end (§4.4, NSD's `notify_serial`): `refreshed_zone`
+    no longer loses it. A NOTIFY of a zone not secondary is answered and dropped.
+  - Out (amends D208): a zone's `notify_to: [{address, key}]`, `MAX_NOTIFY_TARGETS` 16 (D115; NSD sends to 16
+    at once, `NOTIFY_CONCURRENT_MAX`, `xfrd-notify.h`; none bounds the list), port 53 unless written, the key one
+    of `keys:`. The configuration built gives each zone with targets and a version, `Peers::notifications`; the
+    thread reloading holds a `Notifier` of the serial each zone was last sent at: the start sends every zone
+    (§4.1, Knot notifies on load), a reload each whose serial changed (its file, an UPDATE D216, a transfer D215:
+    each is a rebuild, §4.2), a zone dropped is forgotten. Thread `dedensd-notify` (`apps/dedensd/src/notify.rs`,
+    generic over `Io`, D182), started with the first zone: `IN_FLIGHT` 8 zones at once, each to all its targets
+    together, so 128 sockets at most (NSD's `XFRD_MAX_UDP_NOTIFY`, `xfrd.h`; Knot's `background-workers`; BIND's
+    `notify-rate` 20 a second); a new serial of a zone under way aborts it and starts anew (§4.4, NSD's
+    `notify_disable`), one waiting is replaced. `dedens_net::notify::notify` (§4.5): a new random ID, opcode
+    NOTIFY, AA, the SOA question and the zone's SOA in the answer (§3.7, as Knot and NSD), signed with the target's
+    key; over UDP (§3.4), the same message sent `Retries::sends` 5 times, `wait` 3 s apart (NSD's
+    `XFRD_NOTIFY_RETRY_TIMOUT` and `notify-retry`, `options.c`; §3.6 says 60 s; BIND 5 s, twice, then TCP), an
+    answer matched by ID, QR, opcode, its question and, with a key, its TSIG (`answer`; anything else waited past,
+    §3.6), NOERROR acknowledged, NOTIMP the end (§3.12), another RCODE sent again (NSD), none in 15 s given up.
+    Metric `dedensd_authoritative_notifications_total` by outcome (`acknowledged`, `notimp`, `unanswered`,
+    `failed`); logs per target at debug, info for NOTIMP and the unanswered, warn for a request not sent.
+  - Not yet: NOTIFY over TCP (Knot sends over TCP; RFC 1996 §3.4 allows it); the zone's NS records as targets
+    (BIND's default, out of the phase); `also-notify`-like options per server; catalog zones (step 16).
+  - Tests: `dedens-server`'s `tests/notify.rs` Knot's captured NOTIFY requests answered as NSD answered them
+    (header and question; NOTAUTH where NSD says NXDOMAIN), a zone without a version notified, REFUSED with EDE
+    18, FORMERR and NOTAUTH, a signed NOTIFY answered signed (`tests/tsig.rs` one refused signed), the metric;
+    `dedens-net`'s `tests/notify.rs` the request against Knot's captured one, NSD's captured reply acknowledging,
+    the sends again, run out, NOTIMP, answers to another request or from another question waited past, a signed
+    exchange; `dedens-sim`'s `tests/notify.rs` a NOTIFY to `dedensd`'s loop over a cut link sent again until
+    acknowledged and one never answered ending after its sends; `dedensd`'s secondary tests the primary that
+    notified asked first, the NOTIFY during a refresh, the bound; `notify.rs` the serials sent, the counted
+    outcomes, a newer serial ending the one under way, at most `IN_FLIGHT`; the config's `notify_to`;
+    `tests/notify.rs` a primary reloaded reaching a secondary `dedensd` by IXFR within 3 s (its refresh 2 h away)
+    and Knot's captured NOTIFY starting a refresh. Fuzz target `notify_answer`. `just transfer-interop` (outside the
+    gate) has Knot 3.6.2 reach the new serial within 3 s of a reload, notified, unsigned and signed.
+  - Rejected: `notify` for the targets, as Knot names them (taken by D211's list of who may notify); the
+    serial in the NOTIFY compared before a SOA query (§3.7: unsigned, a forger's hint); the zone's NS records
+    (choice 13); silence for a denied NOTIFY (§3.10 says ignore and log; REFUSED with EDE 18 tells the
+    operator, as a denied transfer does); a queue of every target to one socket each without a zone bound (a reload
+    of 10 000 zones with 16 targets would open 160 000 sockets).

@@ -176,13 +176,14 @@ pub(super) async fn answer<N: Io>(
                 Step::Reply(len) | Step::Refresh(len, _) => {
                     (copy_out(&out[..len], transport), None)
                 }
-                // `receive` does not park: the query was admitted; nor does a forward stage resolve or update, nor
-                // an upstream response transfer a zone.
+                // `receive` does not park: the query was admitted; nor does a forward stage resolve, update or take
+                // a NOTIFY, nor an upstream response transfer a zone.
                 Step::Drop
                 | Step::Park(_)
                 | Step::Resolve(_)
                 | Step::Transfer(_)
-                | Step::Update(_) => (None, None),
+                | Step::Update(_)
+                | Step::Notify(..) => (None, None),
                 Step::Upstream(next) => (None, Some(next)),
             }
         };

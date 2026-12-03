@@ -144,11 +144,17 @@ fn recursion() -> Vec<(String, Vec<u8>)> {
 
 /// The zone transfers over TCP of `testdata/authoritative/recordings/` (D203), each message behind its length in two
 /// octets, the request first: the AXFR and IXFR ones, but the unsigned one of the root, too large to vary (D210);
-/// the signed one stays, for the verifier of `transfer_signed`: a flip fails its first MAC, and a cut its last.
+/// the signed one stays, for the verifier of `transfer_signed`: a flip fails its first MAC, and a cut its last. The
+/// NOTIFY ones too, for `notify_answer` (D217).
 fn transfers() -> Vec<(String, Vec<u8>)> {
     Recording::ids()
         .into_iter()
-        .filter(|id| (id.starts_with("axfr-") || id.starts_with("ixfr-")) && id != "axfr-root")
+        .filter(|id| {
+            ["axfr-", "ixfr-", "notify-"]
+                .iter()
+                .any(|kind| id.starts_with(kind))
+                && id != "axfr-root"
+        })
         .filter_map(|id| {
             let messages: Vec<_> = (Recording::read(&id).messages.into_iter())
                 .filter(|packet| packet.transport == Transport::Tcp)
@@ -161,11 +167,16 @@ fn transfers() -> Vec<(String, Vec<u8>)> {
 }
 
 /// The requests of the zone transfers of `transfers`, over any transport, alone: the AXFR and IXFR queries
-/// `serve_query` turns into transfers (D214).
+/// `serve_query` turns into transfers (D214), and the NOTIFY it answers (D217).
 fn transfer_requests() -> Vec<(String, Vec<u8>)> {
     Recording::ids()
         .into_iter()
-        .filter(|id| (id.starts_with("axfr-") || id.starts_with("ixfr-")) && id != "axfr-root")
+        .filter(|id| {
+            ["axfr-", "ixfr-", "notify-"]
+                .iter()
+                .any(|kind| id.starts_with(kind))
+                && id != "axfr-root"
+        })
         .filter_map(|id| {
             let request = (Recording::read(&id).messages.into_iter())
                 .find(|packet| packet.from == Peer::Client)?;
