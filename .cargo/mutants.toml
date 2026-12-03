@@ -34,6 +34,11 @@ exclude_re = [
   # dedensd's entry for the simulation: only dedens-sim's `serving` family calls it, and cargo-mutants runs the tests
   # of the mutated package alone (D182).
   'dedensd/src/(lib|serve/mod)\.rs:\d+:\d+: replace simulated(<N>)? with \(\)$',
+  # Its entry for a secondary, the wakes it hands the task, and `secondary/simulated.rs` whole: only dedens-sim's
+  # `secondary` family runs them (D219).
+  'secondary/simulated\.rs:\d+:\d+: ',
+  'dedensd/src/lib\.rs:\d+:\d+: replace simulated_secondary(<N>)? -> anyhow::Result<\(\)> with Ok\(\(\)\)$',
+  'secondary/mod\.rs:\d+:\d+: replace <impl Wakes for flume::Sender<Wake>>::wake with \(\)$',
   # The recurse stage's loop (D195) asks authoritative servers on port 53 at the root's addresses, which only
   # dedens-sim's Internet serves (its `recurse` tests): the same reason. What `ask` decides is `asked`'s, unit tested
   # with a send given (D195); `ask` adds the transport and the resolution's end only. What `drive` decides of an
