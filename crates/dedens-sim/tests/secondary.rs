@@ -646,7 +646,8 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
         let [first, second] = asked[..] else {
             panic!("two SOA queries to the primary, at {asked:?}: {counters:?}");
         };
-        // The links' latency, up to a second, moves each datagram: the backoff alone would be 15 s at least.
+        // The links' latency, 0 to 100 ms (turmoil's default), moves each datagram, the second 9.9 s after the first
+        // on some seeds: the backoff alone would be 15 s at least.
         assert!(
             (9 * SECOND..12 * SECOND).contains(&second.saturating_sub(first)),
             "the second SOA query {:?} after the first",

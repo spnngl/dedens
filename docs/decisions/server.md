@@ -2360,14 +2360,16 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Test data: the RFC example zones of `testdata/zones/` (RFC 1035 §5.3 with its `$INCLUDE`, RFC 4035 and RFC 5155
     appendix A), each refused in a broken variant by the check naming it. `every_type.zone`, the fuzzing seed, is not
     a zone for the loader: it holds records of the classes CH, HS and CLASS32 and a name outside the zone, so the
-    tests show its refusals and load it with them made right. The root zone's capture is not loaded here (D207's tests load it). Fuzz target `load_zone`; bench `load_dedens` (`crates/dedens-bench/benches/zone.rs`).
+    tests show its refusals and load it with them made right. The root zone's capture is not loaded here (D207's
+    tests load it). Fuzz target `load_zone`; bench `load_dedens` (`crates/dedens-bench/benches/zone.rs`).
   - Rejected: a `Zone` edited in place (a query would see half a change; a lock on the read path); the first or
     last TTL (the file's order would decide); an error for differing TTLs (BIND, NSD and Knot accept them); refusing
     data below a delegation (RFC 1035 §6.1 zones hold glue; a transfer carries occluded data); the checks as a pass
     over a finished `Zone` (the errors would lose their lines).
   - Attack bounds: each bound of the server, D204 to D211 and D214 to D217, the hostile input that reaches it, the
     answer and the metric, and where; none of D212 (the CLI's 2^21 records of a transfer, no test reaches it: a
-    scripted primary would send two million) or D213 (a benchmark) is a server bound. `sim` is `crates/dedens-sim/tests/`, `fuzz` a target of `fuzz/`; every scenario passes on each seed.
+    scripted primary would send two million) or D213 (a benchmark) is a server bound. `sim` is
+    `crates/dedens-sim/tests/`, `fuzz` a target of `fuzz/`; every scenario passes on each seed.
 
     | Bound | Value | Attack: answer (metric) | Test |
     |---|---|---|---|
@@ -2378,7 +2380,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     | Alias chain, name length (D206) | 11 links; 255 bytes | an in-zone CNAME or DNAME loop: shown once, the chain cut at 11; a DNAME past 255 bytes: YXDOMAIN | `crates/dedens-zone/tests/answer.rs` `s4_3_2_a_chain_is_followed_up_to_max_chain_links`, `s4_3_2_a_loop_of_aliases_is_shown_once`, `s2_2_a_dname_that_leads_to_itself_is_a_loop_shown_once`, `s2_2_a_name_made_too_long_is_yxdomain_with_the_dname`; fuzz `zone_answer` asserts the bound |
     | Journal (D207) | 100 MiB, 20 changesets; file 2^30 | changesets past a bound: the oldest dropped; a longer file: left unread | `crates/dedens-zone/tests/journal.rs`; fuzz `journal_read` |
     | Zones, zone file (D208) | 10 000; 2^30 bytes | one more: the configuration refused; a longer file: not loaded | `apps/dedensd/src/config/authoritative.rs` `at_most_max_zones`, `apps/dedensd/src/zones.rs` `a_file_over_the_most_bytes_is_refused` |
-    | Transfer in (D210): time, idle, messages, records, bytes, SOA query | 120 min, 120 s, 2^24, 2^24, 1 GiB, 10 s | each past a smaller bound: `Limit::*`; a primary stalled mid-message: cut at 120 s, transferred at the next try (`refreshes_total{result=failed}` 1, `full` 1); a primary silent: failed at 10 s, the next SOA query 10 s after the first when a NOTIFY waits | `crates/dedens-net/tests/transfer.rs` `limits_each_bound_refuses` (every bound, the time with a short limit: the 120 minutes of a transfer out are D214's, `docs/TODECIDE.md`); sim `secondary.rs` `rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound`, `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; fuzz `transfer_stream` |
+    | Transfer in (D210): time, idle, messages, records, bytes, SOA query | 120 min, 120 s, 2^24, 2^24, 1 GiB, 10 s | each past a smaller bound: `Limit::*`; a primary stalled mid-message: cut at 120 s, transferred at the next try (`refreshes_total{result=failed}` at least 1, `full` 1); a primary silent: failed at 10 s, the next SOA query 10 s after the first when a NOTIFY waits | `crates/dedens-net/tests/transfer.rs` `limits_each_bound_refuses` (every bound, the time with a short limit: the 120 minutes of a transfer out are D214's, `docs/TODECIDE.md`); sim `secondary.rs` `rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound`, `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; fuzz `transfer_stream` |
     | Hostile primary (D210, D215) | | serial going back: not followed; IXFR removing an absent record: refused, the zone kept | `crates/dedens-net/tests/transfer.rs` `rfc1982_serial_going_back_is_refused`, `apps/dedensd/tests/secondary.rs` `rfc1982_3_2_a_primary_behind_is_not_followed`, `crates/dedens-zone/tests/differences.rs` `s4_a_record_to_remove_that_the_zone_lacks_is_refused_with_its_place` |
     | Keys, secret file, list networks (D211) | 1000; 1024 bytes; 1000 | one more: the configuration refused | `apps/dedensd/src/config/authoritative.rs` `at_most_max_list_networks_and_max_keys`, `access_list_and_key_mistakes_are_errors` (the secret file) |
     | Transfers out (D214): at once, per client, write wait, queue | 10, 2 (a /64 for IPv6), 10 s, 128 KiB | five clients start two AXFRs each and read nothing: a third of one (the others not yet started) and an eleventh SERVFAIL, UDP answered meanwhile, the stalled cut 10 s after their first stalled write, then a whole AXFR (`transfers_total` `limited` 2 and the late client's refused asks, `cut` 10, `done` 1) | sim `transfer.rs` `rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut`; `apps/dedensd/src/serve/transfer.rs` `s6_3_3_transfers_are_bounded_per_client_and_in_all`, `a_client_is_an_ipv4_address_or_an_ipv6_64`; `apps/dedensd/src/serve/tcp.rs` `reading_waits_past_128_kib_queued`, `a_queue_that_never_empties_is_written_while_each_write_is_on_time`; `apps/dedensd/tests/transfer.rs` `rfc9103_6_3_3_a_client_that_does_not_read_holds_its_connection_and_its_transfers` |
@@ -2387,16 +2389,17 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     | Secondary (D215): primaries, refreshes at once, timers, bootstrap | 16; 8; clamped; 5 s × tries² up to 7200 s | a hundred NOTIFYs during a refresh from a primary that never answers: two SOA queries in 35 s (`refreshes_total{result=failed}` 2) | sim `secondary.rs` `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; `apps/dedensd/src/secondary/{mod,timers}.rs`, `apps/dedensd/src/config/authoritative.rs` (unit) |
     | UPDATE (D216): waiting, per zone, wait, the request's lines | 100, 8, 30 s, D204's limits | one more waiting: refused; no RCODE within the wait: SERVFAIL; an update past a limit of its line: refused | `apps/dedensd/src/updates.rs` `the_updates_waiting_are_bounded_by_zone_and_together`, `apps/dedensd/src/serve/upstream.rs` `an_update_is_waited_for_a_while`, `crates/dedens-server/tests/update.rs` `d216_an_update_beyond_the_limits_of_its_line_is_refused`; fuzz `update_message` |
     | NOTIFY (D217): waiting, targets, at once (so sockets: 8 × 16 = 128), retries | 10 000, 16, 8 (128), 5 × 3 s | past 10 000 waiting: dropped; a list of 17 targets: the configuration refused; a flood during a refresh: one more refresh, 10 s after the first SOA query (`notifies_total{outcome=accepted}` 100); a target never answering: the sends end after five | `apps/dedensd/src/secondary/mod.rs` `the_notify_requests_waiting_are_bounded`, `apps/dedensd/src/config/authoritative.rs` `notify_targets_are_read`, `apps/dedensd/src/notify.rs` `at_most_in_flight_zones_are_notified_at_once`; sim `notify.rs` `rfc1996_s3_6_a_notify_never_answered_ends_after_its_sends`, `secondary.rs` `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; `crates/dedens-net/tests/notify.rs` `rfc1996_s3_6_the_sends_run_out`; fuzz `notify_answer` |
-    | Rate limit before the HMAC, RRL in front of the zones (D113, D208, D211) | `rrl` rate and burst per network (D113) | a flood of signed requests of an unknown key from one network over UDP: the first answered BADKEY, the others dropped without a TSIG check | `crates/dedens-server/tests/tsig.rs` `d211_a_flood_of_signed_requests_is_limited_before_its_tsig_is_checked` |
+    | Rate limit before the HMAC, RRL in front of the zones (D113, D208, D211) | `rrl` rate and burst per network (D113) | a flood of signed requests with the server's key name and another secret from one network over UDP: the first answered BADSIG, the others slipped, TC set and unsigned, never checked; unsigned queries of a zone over the rate: TC, no answer | `crates/dedens-server/tests/tsig.rs` `d211_a_flood_of_signed_requests_is_limited_before_its_tsig_is_checked`; `crates/dedens-server/tests/access.rs` `rrl::an_authoritative_answer_is_limited_over_the_rate` |
     | Glue (D206): the response's size | the response's size | a referral of a hundred hosts: the addresses collected up to it | `crates/dedens-zone/tests/answer.rs` `s2_the_addresses_of_the_hosts_are_collected_only_up_to_the_size_of_the_response` |
     | Random-subdomain flood, NSEC3 lookup (D113, D117, D209) | | no test: `docs/TODECIDE.md` | |
 
     The corpus runs of step 18, 10 minutes each on the pinned nightly, two at once: `load_zone`, `zone_answer`,
     `journal_read`, `transfer_stream`, `update_message` found nothing; `tsig_verify` crashed in a minute: a request
     signed with bytes after its counted records, a TSIG then found that was not the one appended, fixed in
-    `sign_request` (D205, `SignError::Misplaced`), then 10 minutes more found nothing. The step asked for an hour
-    a target: 10 minutes is a deviation, decided for the time it takes (six targets, two at once, would take three hours), the corpora and the smoke test (`just fuzz-smoke`, every target on its corpus and
-    variants of it) standing for the rest.
+    `sign_request` (D205, `SignError::Misplaced`), then 10 minutes more found nothing. The step asked for an hour a
+    target: 10 minutes is a deviation, decided for the time it takes (six targets, two at once, would take three
+    hours), the corpora and the smoke test (`just fuzz-smoke`, every target on its corpus and variants of it)
+    standing for the rest.
 
 - D205 (amended by D211, D214, D216) TSIG (RFC 8945, `dedens-tsig`): sans-I/O, in a crate of its own: the keys and the signing belong to the
   authoritative server (steps 09 to 15) and to `dedens` (transfers, updates), not to the wire format, and the crate
@@ -2447,9 +2450,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     would take past 65535 bytes and does not shorten it; fitting a UDP response (§5.3: the answer cut, TC set, the
     question and the TSIG kept) is the serving stage's job, D211's `Client::with_key`.
   - Client: `sign_request` gives the `ResponseVerifier` of its response, and `ResponseVerifier::new` the one of a
-    request signed elsewhere. It refuses, `SignError::Misplaced`, a message with bytes after its counted records or a
-    TSIG already: the record it appended would not be the last one `find_tsig` finds, or would hide in the bytes as a
-    label (the crash `tsig_verify` found, step 18); the buffer is left as it was. The response signers do not check:
+    request signed elsewhere. It refuses, `SignError::Misplaced`, a message with bytes after its counted records, a
+    TSIG already, or records that do not decode (the last two before the HMAC is computed): the record it appended
+    would not be the last one `find_tsig` finds, or would hide in the bytes as a label (the crash `tsig_verify`
+    found, step 18); the buffer is left as it was. `Exchange::signed` maps it to `EncodeError::Unsignable`, not to
+    `BufferFull`. The response signers do not check:
     they sign what the encoder built. `verify` takes each message of the response in order: the first must carry a TSIG
     (`Missing`), key and algorithm are the request's (`Key`), a MAC is full length (`MacSize`), the time is within
     the fudge (`BadTime`: no clock adjustment), and not earlier than the one before in the stream
