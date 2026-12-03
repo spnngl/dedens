@@ -17,6 +17,7 @@
 //! file is (D204): its warnings are logged, an error refuses it and the last version stays.
 
 pub(crate) mod disk;
+pub(crate) mod simulated;
 mod timers;
 
 use std::cmp::Ordering;
@@ -83,9 +84,28 @@ pub(crate) struct Primary {
     pub(crate) key: Option<Key>,
 }
 
+/// Where the secondaries' task sends its [`Wake::Zone`]: the reloading thread's channel in the process, the task
+/// serving the zones in the simulator (D219).
+pub(crate) trait Wakes {
+    /// Sends `wake`; dropped when nothing takes it any more.
+    fn wake(&self, wake: Wake);
+}
+
+impl Wakes for mpsc::Sender<Wake> {
+    fn wake(&self, wake: Wake) {
+        let _ = self.send(wake);
+    }
+}
+
+impl Wakes for flume::Sender<Wake> {
+    fn wake(&self, wake: Wake) {
+        let _ = self.send(wake);
+    }
+}
+
 /// What the secondaries' thread is asked.
 #[derive(Debug)]
-enum Command {
+pub(crate) enum Command {
     /// The secondary zones are now these.
     Configure(Vec<Secondary>),
 }
@@ -347,11 +367,11 @@ enum Outcome {
 
 /// The secondaries' task: the zones of the commands received, refreshed as the NOTIFY requests `notified` ask too,
 /// their files in `state_dir`, their versions sent to `wakes`. Ends when the commands' sender drops.
-async fn run<N: Io>(
+pub(crate) async fn run<N: Io>(
     io: N,
     state_dir: PathBuf,
     (commands, notified): (flume::Receiver<Command>, flume::Receiver<Notified>),
-    wakes: mpsc::Sender<Wake>,
+    wakes: impl Wakes,
 ) {
     let mut held = BTreeMap::<Name<'static>, Held>::new();
     let mut refreshing = FuturesUnordered::new();
@@ -423,7 +443,7 @@ async fn run<N: Io>(
                 if let Some(version) =
                     refreshed_zone(&refreshed.apex, zone, refreshed.outcome, (now, draw))
                 {
-                    let _ = wakes.send(Wake::Zone(refreshed.apex, Some(version)));
+                    wakes.wake(Wake::Zone(refreshed.apex, Some(version)));
                 }
             }
         }
@@ -440,7 +460,7 @@ fn configure<N: Io>(
     mut held: BTreeMap<Name<'static>, Held>,
     secondaries: Vec<Secondary>,
     state_dir: &Path,
-    (io, wakes): (&N, &mpsc::Sender<Wake>),
+    (io, wakes): (&N, &impl Wakes),
 ) -> BTreeMap<Name<'static>, Held> {
     let kept = secondaries
         .into_iter()
@@ -450,7 +470,7 @@ fn configure<N: Io>(
             } else {
                 let zone = adopt(&apex, primaries, state_dir, (io.unix_time(), draw(io)));
                 if let Some((version, _)) = &zone.version {
-                    let _ = wakes.send(Wake::Zone(apex.clone(), Some(Arc::clone(version))));
+                    wakes.wake(Wake::Zone(apex.clone(), Some(Arc::clone(version))));
                 }
                 zone
             };
@@ -509,7 +529,7 @@ fn adopt(
 /// Drops the versions of `held` expired at `now` (RFC 1034 §4.3.5), each sent to `wakes` as `None`, and the zone made
 /// due at once with its tries counted from none: the bootstrap, as Knot (`zone_perform_expire`,
 /// `src/knot/zone/zone.c`) and NSD (state `xfrd_zone_expired`, `xfrd_set_timer_retry`) refresh a zone that expired.
-fn expire(held: &mut BTreeMap<Name<'static>, Held>, now: u64, wakes: &mpsc::Sender<Wake>) {
+fn expire(held: &mut BTreeMap<Name<'static>, Held>, now: u64, wakes: &impl Wakes) {
     for (apex, zone) in held {
         if zone
             .version
@@ -520,7 +540,7 @@ fn expire(held: &mut BTreeMap<Name<'static>, Held>, now: u64, wakes: &mpsc::Send
             (zone.next, zone.tries) = (now, 0);
             metrics::counter!(EXPIRED).increment(1);
             tracing::error!(zone = %apex, "secondary zone expired, answered SERVFAIL until transferred again");
-            let _ = wakes.send(Wake::Zone(apex.clone(), None));
+            wakes.wake(Wake::Zone(apex.clone(), None));
         }
     }
 }

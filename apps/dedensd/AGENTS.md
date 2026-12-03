@@ -40,7 +40,9 @@ belongs in `crates/dedens-server` and its sans-IO tests.
 - A secondary zone (D215) is the `dedensd-secondaries` thread's alone, its files in `state_dir/zones/` and its
   timers included: other threads send it commands (`Secondaries`), and it sends each version to the thread reloading
   (`Wake::Zone`), which holds it in `zones::Held` and builds the pipeline again. A version is kept on disk before it
-  is sent; a write that fails is logged, and the version served all the same.
+  is sent; a write that fails is logged, and the version served all the same. `secondary::run` takes the clock,
+  timers and sockets from its `Io`: `secondary/simulated.rs` runs it in `dedens-sim` (D219), whose
+  `crates/dedens-sim/tests/secondary.rs` gets a scenario for a change of its timers or transfers.
 - An updated primary (D216) keeps its files in the same layout (`secondary::zone_dir`, `disk::write_zone`), written by
   the thread reloading, not the secondaries': a `timers` file marks a secondary's directory, which updates neither
   read nor write (a zone that changed kind keeps its old copy). Whoever reads a zone's directory checks that.
