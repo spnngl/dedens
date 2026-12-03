@@ -41,9 +41,14 @@ dedens-dnscrypt.workspace = true
 dedens-dnssec.workspace = true
 dedens-resolver.workspace = true
 dedens-roots.workspace = true
+# The TSIG key of the captures (`secondary`).
+dedens-testkit = { workspace = true, features = ["authoritative"] }
+dedens-tsig.workspace = true
 dedens-zone.workspace = true
 divan.workspace = true
 rand_core.workspace = true
+# Each seed's `state_dir` of a secondary (D219).
+tempfile.workspace = true
 
 [[test]]
 name = "tests"

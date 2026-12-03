@@ -1,0 +1,7 @@
+; RFC 1995 §7: the first of the example's three generations of JAIN.AD.JP., serial 1.
+
+JAIN.AD.JP.         IN SOA NS.JAIN.AD.JP. mohta.jain.ad.jp. (
+                                  1 600 600 3600000 604800)
+                    IN NS  NS.JAIN.AD.JP.
+NS.JAIN.AD.JP.      IN A   133.69.136.1
+NEZU.JAIN.AD.JP.    IN A   133.69.136.5

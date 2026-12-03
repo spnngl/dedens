@@ -1,0 +1,602 @@
+//! `dedensd`'s secondary zones (D215) in the simulator (D219): `dedensd` at [`SECONDARY`] keeps `JAIN.AD.JP.`, the
+//! zone of RFC 1995 §7, transferred from `dedensd` at [`PRIMARY`], which serves its first generation (serial 1)
+//! and, once restarted, its third (serial 3) with the changes from the first (D214). Each scenario breaks one thing
+//! on the way: the NOTIFY, the primary for longer than the expire, the TCP connection of an AXFR, the clocks of a
+//! TSIG key, the secondary itself. `transfer` is the primary's side and `notify` the notifier's; this family is the
+//! secondary's task, its timers and its files, each seed's in a directory of its own.
+
+use std::cell::{Cell, RefCell};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use dedens_net::notify::{Answered, NotifyError, Retries, notify};
+use dedens_net::transfer::stream::StreamError;
+use dedens_net::transfer::{self, TransferError};
+use dedens_proto::rdata::RData;
+use dedens_proto::{Message, Name, Question, Rcode, RecordType, TsigError, Ttl};
+use dedens_server::{
+    Action, Authoritative, Clock, Forward, Grant, History, Pipeline, Server as Upstream, Stage,
+    ZoneAccess,
+};
+use dedens_sim::client::Carrier;
+use dedens_sim::fault::{Fault, Node, Server};
+use dedens_sim::framing;
+use dedens_sim::io::Sim;
+use dedens_sim::resolver::wall_clock;
+use dedens_sim::seed::{self, Rng, Seed};
+use dedens_sim::stub::{CheckError, Outcome, Stub, question};
+use dedens_sim::topology::Topology;
+use dedens_sim::trace::Trace;
+use dedens_testkit::authoritative::TSIG_KEY;
+use dedens_tsig::{Key, Keyring, ResponseError};
+use dedens_zone::{Source, Zone};
+use dedensd::SimulatedZone;
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::{Instant, sleep};
+use turmoil::net::{TcpListener, TcpStream, UdpSocket};
+
+use crate::util::{SECOND, SEEDS, answered};
+
+/// The primary: `NS.JAIN.AD.JP.`, the zone's server (RFC 1995 §7).
+const PRIMARY: IpAddr = IpAddr::V4(Ipv4Addr::new(133, 69, 136, 1));
+
+/// The secondary, at an address for documentation (RFC 5737).
+const SECONDARY: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+
+/// The host that notifies the secondary, or relays its transfers: an address for documentation too.
+const ASIDE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+/// The DNS port.
+const PORT: u16 = 53;
+
+/// The step of the simulation: the latencies of its links are tens of milliseconds.
+const TICK: Duration = Duration::from_millis(10);
+
+/// The stream of the seed of a client's own [`Sim`], past the clients' (1 and up).
+const STREAM: u64 = 9;
+
+/// The default epoch of a run, 2026-01-01 (1 767 225 600 s): the scenario of the expire sets it.
+const EPOCH: Duration = Duration::from_hours(490_896);
+
+/// The zone's apex.
+fn apex() -> Name<'static> {
+    "JAIN.AD.JP.".parse().expect("a name")
+}
+
+/// The generation `n` of the zone, in `testdata/zones/rfc1995_jain_v{n}.zone`, records without a TTL at
+/// `dedensd`'s 3600 seconds (D208).
+fn generation(n: u8) -> Arc<Zone> {
+    loaded(&dedens_testkit::path("zones").join(format!("rfc1995_jain_v{n}.zone")))
+}
+
+/// The zone in the file at `path`.
+fn loaded(path: &Path) -> Arc<Zone> {
+    let name = path.display().to_string();
+    let text = std::fs::read(path).expect("the zone file");
+    let source = Source {
+        name: &name,
+        text: &text,
+        default_ttl: Some(Ttl::from_wire(3600)),
+    };
+    let mut include = |_: &str| Err("no $INCLUDE".to_owned());
+    let loaded = Zone::load(
+        apex(),
+        source,
+        &mut include,
+        &dedens_zone::Limits::default(),
+    );
+    Arc::new(loaded.expect("the zone loads").zone)
+}
+
+/// The access lists permitting `action` to every client, with `key` when given.
+fn everyone(action: Action, key: Option<&Key>) -> ZoneAccess {
+    let networks = [
+        "0.0.0.0/0".parse().expect("a network"),
+        "::/0".parse().expect("a network"),
+    ];
+    ZoneAccess::default().with(action, [Grant::new(networks, key)])
+}
+
+/// An authoritative stage serving `zone`, after the changes of `history`, its transfers open to every client
+/// signing with `key`, or to all without.
+fn serving(zone: &Arc<Zone>, history: History, key: Option<&Key>) -> Pipeline {
+    let access = everyone(Action::Transfer, key);
+    let stage = Authoritative::guarded([(Arc::clone(zone), access)])
+        .expect("one zone")
+        .with_history(&apex(), history);
+    Pipeline::new(vec![Stage::Authoritative(stage)])
+}
+
+/// The primary's pipeline at each start: the first generation, then the third, with the changes from the first, as
+/// a reload keeps them (D214).
+fn primary() -> impl Fn() -> Pipeline {
+    let (first, third) = (generation(1), generation(3));
+    let changes = Zone::diff(&first, &third).expect("the third generation follows the first");
+    let history = History::default().with(changes, third.record_count());
+    let started = Cell::new(false);
+    move || {
+        if started.replace(true) {
+            serving(&third, history.clone(), None)
+        } else {
+            serving(&first, History::default(), None)
+        }
+    }
+}
+
+/// The secondary zone, transferred from `primary` with `key`, NOTIFY permitted from every client.
+fn secondary(primary: IpAddr, key: Option<Key>) -> SimulatedZone {
+    SimulatedZone {
+        apex: apex(),
+        primaries: vec![(SocketAddr::new(primary, PORT), key)],
+        access: everyone(Action::Notify, None),
+    }
+}
+
+/// The questions the clients ask: the SOA record, an address of the third generation and one of the first.
+fn questions() -> [Question<'static>; 3] {
+    [
+        Question::new(apex(), RecordType::SOA),
+        question("JAIN-BB.JAIN.AD.JP.", RecordType::A),
+        question("NEZU.JAIN.AD.JP.", RecordType::A),
+    ]
+}
+
+/// The secondary at [`SECONDARY`] keeping `zone` in `state_dir`, answering as the first or the third generation,
+/// and `dedensd` forwarding to it without a cache.
+fn topology(state_dir: &Path, zone: SimulatedZone) -> Topology {
+    let mut topology = Topology::new()
+        .secondary_at(SECONDARY, state_dir, vec![zone])
+        .resolver(|_| {
+            let to = Upstream::from(SocketAddr::new(SECONDARY, PORT));
+            Pipeline::new(vec![Stage::Forward(Forward::new([to]).expect("a server"))])
+        })
+        .dedensd()
+        .tick(TICK);
+    for zone in [generation(1), generation(3)] {
+        for question in questions() {
+            topology = topology.expecting(answered(&zone, &question));
+        }
+    }
+    topology
+}
+
+/// The directory of the zone's files in `state_dir` (D215).
+fn zone_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("zones").join("jain.ad.jp.")
+}
+
+/// The generation `message` answers from, which the oracle checked is one: the serial of its SOA record, else that
+/// of the address it holds; `None` without either, a SERVFAIL.
+fn version(message: &Message<'_>) -> Option<u32> {
+    let soa =
+        (message.answer.iter().chain(&message.authority)).find_map(|record| match record.data() {
+            RData::Soa(soa) => Some(soa.serial),
+            _ => None,
+        });
+    let address = (message.answer.first()).map(|record| {
+        if record.name == "NEZU.JAIN.AD.JP.".parse::<Name<'_>>().expect("a name") {
+            1
+        } else {
+            3
+        }
+    });
+    soa.or(address)
+}
+
+/// Asks `server` `question` over UDP: the generation of the response, `None` for a SERVFAIL or no response.
+async fn ask(
+    stub: &Stub,
+    server: IpAddr,
+    question: Question<'static>,
+) -> Result<Option<u32>, CheckError> {
+    let query = Message::query(0, question);
+    match stub
+        .ask_query(query, SocketAddr::new(server, PORT), Carrier::Udp)
+        .await?
+    {
+        Outcome::Answered(answer) => Ok(version(&answer.message)),
+        Outcome::Failed(_) | Outcome::Io(_) => Ok(None),
+    }
+}
+
+/// Asks the secondary its SOA record every `every` until it answers `serial`: the time since `start` it did, or
+/// `None` past `until`.
+async fn awaited(
+    stub: &Stub,
+    serial: u32,
+    (start, until, every): (Instant, Duration, Duration),
+) -> Result<Option<Duration>, CheckError> {
+    while start.elapsed() < until {
+        if ask(stub, SECONDARY, Question::new(apex(), RecordType::SOA)).await? == Some(serial) {
+            return Ok(Some(start.elapsed()));
+        }
+        sleep(every).await;
+    }
+    Ok(None)
+}
+
+/// A `state_dir` of its own for a run.
+fn state_dir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+/// The primary restarted at 10 s with the third generation, the secondary notified of it at 12 s from [`ASIDE`]
+/// over a link cut from the start if `lost`, the run `duration` long by steps of `tick`; `check` runs as a client too.
+fn notified<F, Fut>(
+    seed: Seed,
+    state_dir: &Path,
+    (duration, tick, lost): (Duration, Duration, bool),
+    check: F,
+) where
+    F: FnOnce(Stub) -> Fut,
+    Fut: Future<Output = turmoil::Result> + 'static,
+{
+    let mut world = topology(state_dir, secondary(PRIMARY, None))
+        .dedensd_at(PRIMARY, primary())
+        .duration(duration)
+        .tick(tick)
+        .build(seed);
+    world.fault(10 * SECOND, Fault::Crash(Server::Authority(PRIMARY)));
+    world.fault(
+        10 * SECOND + tick,
+        Fault::Bounce(Server::Authority(PRIMARY)),
+    );
+    if lost {
+        world.fault(
+            Duration::ZERO,
+            Fault::Partition(Node::Host(ASIDE), Node::Host(SECONDARY)),
+        );
+    }
+    let soa = generation(3).soa_record();
+    world.client_at(ASIDE, async move |_| {
+        let io = Sim::new(
+            Rc::new(RefCell::new(Rng::new(seed, STREAM))),
+            ASIDE,
+            Trace::new(),
+        );
+        sleep(12 * SECOND).await;
+        let outcome = notify(
+            &io,
+            SocketAddr::new(SECONDARY, PORT),
+            &soa,
+            None,
+            Retries::default(),
+        )
+        .await;
+        if lost {
+            assert!(
+                matches!(outcome, Err(NotifyError::Unanswered(None))),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Ok(Answered::Acknowledged)), "{outcome:?}");
+        }
+        Ok(())
+    });
+    world.client(check);
+    world.run().expect("the run passes its checks");
+}
+
+/// RFC 1996 §3.11: the NOTIFY has the secondary refresh at once, by IXFR from its serial (RFC 1995 §4), journaled
+/// (D215): the third generation is served within a second, where its refresh timer says 540 s at the earliest.
+#[test]
+fn rfc1996_s3_11_a_notify_brings_the_new_version_by_ixfr() {
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let text = zone_dir(dir.path()).join("zone");
+        notified(
+            seed,
+            dir.path(),
+            (20 * SECOND, TICK, false),
+            async move |stub| {
+                let start = Instant::now();
+                let first = awaited(&stub, 1, (start, 10 * SECOND, 10 * TICK)).await?;
+                assert!(first.is_some(), "the first generation transferred");
+                sleep((12 * SECOND).saturating_sub(start.elapsed())).await;
+                let third = awaited(&stub, 3, (start, 13 * SECOND, 10 * TICK)).await?;
+                assert!(
+                    third.is_some(),
+                    "the third generation transferred on the NOTIFY"
+                );
+                // An AXFR writes the zone's text again; the changes of an IXFR go to the journal.
+                let kept = loaded(&text).soa().serial;
+                assert_eq!(kept, 1, "the text kept, the changes journaled");
+                Ok(())
+            },
+        );
+    });
+}
+
+/// RFC 1995 §4, RFC 1034 §4.3.5: through a resolver, each answer of the secondary is of the first generation or of
+/// the third, never of both nor of the second, and none of the first follows one of the third: the version changes
+/// at once, between two answers.
+#[test]
+fn rfc1995_s4_a_resolver_sees_the_old_version_or_the_new_never_a_mix() {
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        notified(
+            seed,
+            dir.path(),
+            (20 * SECOND, TICK, false),
+            async move |stub| {
+                let mut last = None;
+                let start = Instant::now();
+                for question in questions().into_iter().cycle() {
+                    if start.elapsed() > 15 * SECOND {
+                        break;
+                    }
+                    if let Outcome::Answered(answer) = stub.ask(question, Carrier::Udp).await? {
+                        let seen = version(&answer.message);
+                        assert!(seen >= last, "{seen:?} after {last:?}");
+                        last = seen.or(last);
+                    }
+                    sleep(5 * TICK).await;
+                }
+                assert_eq!(last, Some(3), "the third generation reached");
+                Ok(())
+            },
+        );
+    });
+}
+
+/// RFC 1034 §4.3.5: the NOTIFY lost, the secondary refreshes at its timer, the SOA's 600 s less up to a tenth
+/// (D215), and moves to the third generation then.
+#[test]
+fn rfc1034_s4_3_5_a_lost_notify_is_caught_up_by_the_refresh_timer() {
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        // Ten minutes by steps of a second: the links take up to 100 ms, delivered at the next step.
+        notified(
+            seed,
+            dir.path(),
+            (630 * SECOND, SECOND, true),
+            async move |stub| {
+                let start = Instant::now();
+                let first = awaited(&stub, 1, (start, 10 * SECOND, SECOND)).await?;
+                assert!(first.is_some(), "the first generation transferred");
+                let third = awaited(&stub, 3, (start, 620 * SECOND, 5 * SECOND)).await?;
+                let third = third.expect("the third generation transferred at the refresh");
+                assert!(third >= 540 * SECOND, "{third:?}");
+                Ok(())
+            },
+        );
+    });
+}
+
+/// RFC 1034 §4.3.5: a secondary whose primary is gone past the zone's expire answers SERVFAIL, then serves the zone
+/// again once the primary is back. The expire is 3 600 000 s, 41 days: a first run, 41 days less a minute before
+/// the second, transfers the zone; the second starts the secondary again from its files, the primary cut until
+/// 90 s.
+#[test]
+fn rfc1034_s4_3_5_a_zone_past_its_expire_answers_servfail_until_transferred_again() {
+    // The SOA expire, 3 600 000 s.
+    let expire = Duration::from_hours(1000);
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let mut world = topology(dir.path(), secondary(PRIMARY, None))
+            .dedensd_at(PRIMARY, primary())
+            .epoch(UNIX_EPOCH + EPOCH - expire + 60 * SECOND)
+            .duration(5 * SECOND)
+            .build(seed);
+        world.client(async move |stub| {
+            let first = awaited(&stub, 1, (Instant::now(), 4 * SECOND, TICK)).await?;
+            assert!(first.is_some(), "the first generation transferred");
+            Ok(())
+        });
+        world.run().expect("the first run passes its checks");
+        let mut world = topology(dir.path(), secondary(PRIMARY, None))
+            .dedensd_at(PRIMARY, primary())
+            .epoch(UNIX_EPOCH + EPOCH)
+            .duration(180 * SECOND)
+            .tick(10 * TICK)
+            .build(seed);
+        let link = (Node::Host(PRIMARY), Node::Host(SECONDARY));
+        world.fault(Duration::ZERO, Fault::Partition(link.0, link.1));
+        world.fault(90 * SECOND, Fault::Repair(link.0, link.1));
+        world.client(async move |stub| {
+            let start = Instant::now();
+            let soa = || Question::new(apex(), RecordType::SOA);
+            // SERVFAIL until the secondaries' task has read the files, its first step (docs/TODECIDE.md).
+            let read = awaited(&stub, 1, (start, SECOND, 10 * TICK)).await?;
+            assert!(read.is_some(), "read from its files");
+            sleep((59 * SECOND).saturating_sub(start.elapsed())).await;
+            assert_eq!(
+                ask(&stub, SECONDARY, soa()).await?,
+                Some(1),
+                "before its expire"
+            );
+            sleep(2 * SECOND).await;
+            assert_eq!(
+                ask(&stub, SECONDARY, soa()).await?,
+                None,
+                "after its expire"
+            );
+            let again = awaited(&stub, 1, (start, 170 * SECOND, SECOND)).await?;
+            let again = again.expect("transferred again");
+            assert!(again > 90 * SECOND, "{again:?}");
+            Ok(())
+        });
+        world.run().expect("the second run passes its checks");
+    });
+}
+
+/// Relays to [`PRIMARY`] what comes to [`ASIDE`]: each datagram and its response, then the first TCP connection,
+/// an AXFR, cut halfway through the response, then the second whole. Returns once that one ends.
+async fn cutting() -> turmoil::Result {
+    let bound = SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT));
+    let (udp, tcp) = (
+        UdpSocket::bind(bound).await?,
+        TcpListener::bind(bound).await?,
+    );
+    let primary = SocketAddr::new(PRIMARY, PORT);
+    let mut buf = vec![0; 65_535];
+    let mut connections = 0;
+    loop {
+        tokio::select! {
+            biased;
+            accepted = tcp.accept() => {
+                let (mut from, _) = accepted?;
+                let mut to = TcpStream::connect(primary).await?;
+                framing::write(&mut to, &framing::read(&mut from).await?).await?;
+                let response = framing::read(&mut to).await?;
+                connections += 1;
+                if connections == 1 {
+                    let length = u16::try_from(response.len())?.to_be_bytes();
+                    from.write_all(&length).await?;
+                    from.write_all(&response[..response.len() / 2]).await?;
+                    // Dropped: the connection closes in the middle of the message.
+                    continue;
+                }
+                framing::write(&mut from, &response).await?;
+                // The secondary reads the end of the transfer before closing.
+                let _ = framing::read(&mut from).await;
+                return Ok(());
+            }
+            received = udp.recv_from(&mut buf) => {
+                let (len, from) = received?;
+                let relay = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+                relay.send_to(&buf[..len], primary).await?;
+                let mut response = vec![0; 65_535];
+                if let Ok(received) = tokio::time::timeout(SECOND, relay.recv_from(&mut response)).await {
+                    let (len, _) = received?;
+                    udp.send_to(&response[..len], from).await?;
+                }
+            }
+        }
+    }
+}
+
+/// RFC 5936 §2.3: an AXFR whose connection closes before its end is no transfer, the zone stays unavailable; the
+/// secondary asks again on a new connection, its retry timer later, not at once and not without end, and gets it.
+#[test]
+fn rfc5936_s2_3_a_transfer_cut_mid_axfr_is_tried_again_on_a_new_connection() {
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let mut world = topology(dir.path(), secondary(ASIDE, None))
+            .dedensd_at(PRIMARY, primary())
+            .duration(70 * SECOND)
+            .build(seed);
+        world.client_at(ASIDE, async |_| cutting().await);
+        world.client(async move |stub| {
+            let soa = || Question::new(apex(), RecordType::SOA);
+            let start = Instant::now();
+            assert_eq!(
+                ask(&stub, SECONDARY, soa()).await?,
+                None,
+                "nothing transferred yet"
+            );
+            let first = awaited(&stub, 1, (start, 60 * SECOND, 5 * TICK)).await?;
+            let first = first.expect("transferred on the second connection");
+            // The retry is due 5 s after the cut at the earliest, the cut a 10 s timeout after the start at least.
+            assert!(first > 5 * SECOND, "{first:?}");
+            Ok(())
+        });
+        world.run().expect("the run passes its checks");
+    });
+}
+
+/// RFC 8945 §5.2.3: the primary's clock 600 s ahead for the first 10 s, past the fudge of 300 s (D205), it
+/// answers the signed queries BADTIME, and the secondary transfers nothing; once the clocks agree, the zone, at its
+/// next try: the third is due 50 s after the start at the latest (D215's backoff).
+#[test]
+fn rfc8945_s5_2_3_a_clock_past_the_fudge_is_badtime_and_no_transfer() {
+    let key = Key::from_base64(
+        format!("{}.", TSIG_KEY.name).parse().expect("a name"),
+        TSIG_KEY.algorithm.parse().expect("hmac-sha256"),
+        TSIG_KEY.secret,
+    )
+    .expect("a valid secret");
+    let fixed = (EPOCH + 10 * SECOND).as_secs();
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let zone = zone_dir(dir.path()).join("zone");
+        let (signing, first) = (key.clone(), generation(1));
+        let mut world = topology(dir.path(), secondary(PRIMARY, Some(key.clone())))
+            .dedensd_at(PRIMARY, move || {
+                let wall = wall_clock();
+                let skewed: Clock = Arc::new(move || {
+                    let now = wall();
+                    if now < fixed { now + 600 } else { now }
+                });
+                let keys = Keyring::new([signing.clone()]).expect("one key");
+                serving(&first, History::default(), Some(&signing)).with_keys(keys, skewed)
+            })
+            .duration(60 * SECOND)
+            .build(seed);
+        let asking = key.clone();
+        world.client_at(ASIDE, async move |_| {
+            let io = Sim::new(
+                Rc::new(RefCell::new(Rng::new(seed, STREAM))),
+                ASIDE,
+                Trace::new(),
+            );
+            let refused =
+                transfer::soa(&io, SocketAddr::new(PRIMARY, PORT), &apex(), Some(&asking)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(TransferError::Stream(StreamError::Tsig {
+                        error: ResponseError::Refused {
+                            error: TsigError::BADTIME,
+                            authenticated: true,
+                        },
+                        rcode: Rcode::NOTAUTH,
+                    }))
+                ),
+                "{refused:?}"
+            );
+            Ok(())
+        });
+        world.client(async move |stub| {
+            let start = Instant::now();
+            while start.elapsed() < 9 * SECOND {
+                let soa = Question::new(apex(), RecordType::SOA);
+                assert_eq!(
+                    ask(&stub, SECONDARY, soa).await?,
+                    None,
+                    "transferred while skewed"
+                );
+                sleep(SECOND).await;
+            }
+            assert!(!zone.exists(), "no zone written while skewed");
+            let first = awaited(&stub, 1, (start, 55 * SECOND, SECOND)).await?;
+            assert!(first.is_some(), "transferred once the clocks agree");
+            Ok(())
+        });
+        world.run().expect("the run passes its checks");
+    });
+}
+
+/// D215: a secondary restarted while its primary is cut off serves the version its files keep, where without them
+/// it would answer SERVFAIL until a transfer.
+#[test]
+fn rfc1034_s4_3_5_a_restarted_secondary_serves_the_zone_from_its_files() {
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let mut world = topology(dir.path(), secondary(PRIMARY, None))
+            .dedensd_at(PRIMARY, primary())
+            .duration(20 * SECOND)
+            .build(seed);
+        let link = (Node::Host(PRIMARY), Node::Host(SECONDARY));
+        world.fault(5 * SECOND, Fault::Partition(link.0, link.1));
+        world.fault(6 * SECOND, Fault::Crash(Server::Authority(SECONDARY)));
+        world.fault(7 * SECOND, Fault::Bounce(Server::Authority(SECONDARY)));
+        world.client(async move |stub| {
+            let start = Instant::now();
+            let first = awaited(&stub, 1, (start, 4 * SECOND, TICK)).await?;
+            assert!(first.is_some(), "the first generation transferred");
+            sleep((8 * SECOND).saturating_sub(start.elapsed())).await;
+            let soa = Question::new(apex(), RecordType::SOA);
+            assert_eq!(
+                ask(&stub, SECONDARY, soa).await?,
+                Some(1),
+                "read from its files"
+            );
+            Ok(())
+        });
+        world.run().expect("the run passes its checks");
+    });
+}

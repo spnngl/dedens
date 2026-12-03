@@ -27,6 +27,9 @@ scenario. A run must replay from its seed; these rules keep it so.
 - A `Conduct` of an authoritative server changes a captured response as broken servers do, never invents one; a new
   one goes in D189's list, and a response `Answers::derived` makes is a capture changed, with no bytes made up. A topology of authoritative servers alone sets a `resolver` pipeline: the default one
   forwards, and panics with no upstream server.
+- A secondary (`Topology::secondary_at`, D219) writes real files: each seed gets a `state_dir` of its own
+  (`tempfile`), shared only by the runs that test a restart. Its zones are RFC example zones or captures, never
+  invented; a new version comes from the primary restarted (`Fault::Crash` then `Bounce` of `Server::Authority`).
 - A scenario that changes the cache's `min_ttl` or `stale_answer_ttl` sets the oracle's `Rules::floor` and
   `stale_ttl` to match.
 

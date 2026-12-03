@@ -155,7 +155,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   against 7.2 s; dnssec 10.9 s against 2.0 s), so at 2.5 five families of nine and the binary failed. At 7 a family
   may take 14 s and the binary 70 s, about 30% over that run's slowest. Rejected: a larger scale, which hides more of
   a slowdown.
-- D182 (amends D133, D134, D181) `dedensd`'s serving loop of UDP and TCP goes behind D134's seam, so that a simulation
+- D182 (amends D133, D134, D181; amended by D219) `dedensd`'s serving loop of UDP and TCP goes behind D134's seam, so that a simulation
   runs it on its network and clock, which the driver of D133 leaves out.
   - `crates/dedens-net/src/io.rs`: `Io` gains `Listener` (a bound TCP listener's `accept`) and `detach` (a task
     nobody waits for: a query's, a connection's); `Udp` gains `recv_multi` (a stream of `Datagram`s, data and peer:
@@ -289,3 +289,42 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   A family over its 2 s still runs fewer seeds (D133). Rejected: fewer seeds in the heaviest families (`dnssec`,
   `crash`, `baseline`, `recursion`), each within its own budget, so the cut would buy time no family overspent; a
   budget growing with the number of families, which would never fail on the binary.
+
+- D219 (amends D182; builds on D202, D215, D217) `dedens-sim` runs `dedensd`'s secondary zones: their task (D215), on
+  a simulated host's network, clock and seed, transferring captured or RFC zones from `dedensd` primaries, in a family
+  of its own, `secondary`, within D202's budgets.
+  - Entry: `dedensd::simulated_secondary` (`#[doc(hidden)]`, `secondary/simulated.rs`) runs `secondary::run`, the
+    task of the process, beside D182's loops; each version the task sends is served by a pipeline of the secondary
+    zones alone, swapped in `Current` (`Current::replace`), built as `config::authoritative` builds it (the zones
+    without a version SERVFAIL). The task takes its wakes through a `Wakes` trait (`mpsc` in the process, `flume`
+    here); `serve::simulated` takes the `Current`, so that the NOTIFYs the loop takes reach the task. D182's
+    reload stays out. `Topology::secondary_at(addr, state_dir, zones)` hosts it; `Server::Authority(addr)` crashes
+    and bounces any authoritative host.
+  - Topology: the primary is `Topology::dedensd_at`, its pipeline built at each start: a new version is the primary
+    restarted (`Crash`, `Bounce`), its build giving the next one with the changes from the last as a reload keeps them
+    (`Zone::diff`, `History`, D214). Hosts at the zone's own addresses (`NS.JAIN.AD.JP.`), others RFC 5737's.
+  - Zone data: captured zones or the RFC's examples only, never invented: `testdata/zones/rfc1995_jain_v1.zone` and
+    `v3`, the first and third generations of RFC 1995 §7's `JAIN.AD.JP.` (IXFR from 1 to 3: the condensed changes).
+    Its timers are the RFC's (refresh and retry 600 s, expire 3 600 000 s): a scenario spans them by steps of a second
+    (the lost NOTIFY's ten minutes) or by two runs sharing a `state_dir`, the second's epoch 41 days later (the
+    expire).
+  - `state_dir`: a temporary directory per seed (`tempfile`), real files: the task's `disk.rs` and D207's journal go
+    through `std::fs`. Rejected: turmoil's `unstable-fs`, which they would reach only through a file seam in
+    `dedensd`, for no scenario of this step (a crash mid-write is not simulated).
+  - Start: the secondary binds its ports, then waits the clients' `start` (5 ms, or two steps) before its task and
+    loops run: turmoil starts the hosts in no fixed order, and the first refresh's SOA query over UDP, lost to a
+    primary not bound yet, waited D210's 10 s (`SOA_TIMEOUT`), 4 seeds in 200 (found by `just sim 200 secondary`).
+  - Scenarios (`crates/dedens-sim/tests/secondary.rs`): a NOTIFY brings the third generation by IXFR, the zone's text
+    kept at serial 1, the changes journaled (RFC 1996 §3.11); a resolver through the secondary sees the first
+    generation or the third, never the second nor a mix, never the first after the third (RFC 1995 §4); a NOTIFY lost,
+    the refresh timer catches up (540 to 600 s); past the expire with the primary cut off SERVFAIL, then the zone
+    again at a retry once the primary is back (RFC 1034 §4.3.5); an AXFR whose TCP connection a relay cuts mid-message
+    leaves the zone unavailable, tried again on a new connection at the retry, not at once (RFC 5936 §2.3); a primary's
+    clock 600 s ahead answers the signed SOA query BADTIME (RFC 8945 §5.2.3), nothing transferred nor written until
+    the clocks agree; a secondary restarted while its primary is cut off serves the version of its files. `transfer`
+    stays the primary's side, `notify` the notifier's: nothing in them is repeated here.
+  - Found: a restarted secondary answers SERVFAIL until its task has read its files, the task's first step, where
+    Knot and NSD load before serving: docs/TODECIDE.md. No bug in the transfers, the timers or the journal.
+  - Time (`just sim-time`, Apple M5, 2026-12-03): `secondary` 1.16 s of its 2 s; the crate 15.7 s, over its 12 s
+    before this step too (main 15.1 to 15.3 s, `transfer` alone 6.0 s): docs/TODECIDE.md. The lost NOTIFY at 10 ms
+    steps took 8.3 s, 0.4 s at 1 s.

@@ -1,12 +1,15 @@
 //! What the families share: the seeds of `just check`, the timeouts of the stub and of a forward stage, the
-//! upstream servers most scenarios ask, and the counts of their events most scenarios check.
+//! upstream servers most scenarios ask, the counts of their events most scenarios check, and what a zone of
+//! `dedensd` answers.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
-use dedens_proto::Transport;
+use dedens_proto::{Flags, Header, MAX_MESSAGE_LEN, Message, Question, Transport};
+use dedens_sim::oracle::Expected;
 use dedens_sim::trace::{Event, What};
 use dedens_sim::upstream::Answers;
+use dedens_zone::{Dnssec, Zone};
 
 /// The seeds of `just check`; `DEDENS_SIM_SEED` and `DEDENS_SIM_RUNS` replace them.
 pub(crate) const SEEDS: &[u64] = &[0, 1, 7, 42, 2026];
@@ -58,6 +61,21 @@ pub(crate) fn served_by(events: &[Event], host: IpAddr) -> usize {
 /// Times the resolver started asking an upstream server, over any transport.
 pub(crate) fn forwarded(events: &[Event]) -> usize {
     count(events, |event| matches!(event.what, What::Forwarded { .. }))
+}
+
+/// What `zone` answers to `question`, as `dedensd` serving it sends it.
+pub(crate) fn answered(zone: &Zone, question: &Question<'static>) -> Expected {
+    let answer = zone.answer(question);
+    let mut message = Message {
+        header: Header {
+            flags: Flags::QR,
+            ..Header::default()
+        },
+        questions: vec![question.clone()],
+        ..Message::default()
+    };
+    answer.fill(zone, &mut message, MAX_MESSAGE_LEN, Dnssec::Without);
+    Expected::of(&message.into_owned())
 }
 
 /// How many of `events` `what` picks.

@@ -170,9 +170,7 @@ impl Resolver {
     /// A socket that fails to bind.
     pub async fn serve_dedensd(&self, host: IpAddr) -> turmoil::Result {
         let io = Sim::new(Rc::clone(&self.rng), host, self.trace.clone());
-        let port = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, PORT));
-        let udp = dedens_net::io::Io::udp_bind(&io, port).await?;
-        let tcp = SimListener::bind(port).await?;
+        let (udp, tcp) = bind(&io).await?;
         let pipeline = (self.build)(&self.upstreams);
         let trust = self.trust.clone().unwrap_or_default();
         #[cfg(feature = "dnscrypt")]
@@ -188,7 +186,35 @@ impl Resolver {
         dedensd::simulated(io, udp, tcp, pipeline, trust).await;
         Ok(())
     }
+}
 
+/// The UDP socket and the TCP listener of port 53 on `io`'s host.
+async fn bind(io: &Sim) -> turmoil::Result<(<Sim as dedens_net::io::Io>::Udp, SimListener)> {
+    let port = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, PORT));
+    let udp = dedens_net::io::Io::udp_bind(io, port).await?;
+    Ok((udp, SimListener::bind(port).await?))
+}
+
+/// The software of an authoritative host serving the secondary `zones` kept in `state_dir`, as `dedensd` does: its
+/// secondaries' task and its loop of UDP and TCP on port 53, on `io`, until the host crashes (D219). Both start
+/// `start` after the ports are bound, as the clients do: the queries of the first refresh would be lost to a
+/// primary not bound yet, those of a client wait in the bound ports.
+///
+/// # Errors
+///
+/// A socket that fails to bind, or zones `dedensd` refuses.
+pub(crate) async fn serve_secondary(
+    io: Sim,
+    (state_dir, start): (std::path::PathBuf, std::time::Duration),
+    zones: Vec<dedensd::SimulatedZone>,
+) -> turmoil::Result {
+    let (udp, tcp) = bind(&io).await?;
+    tokio::time::sleep(start).await;
+    dedensd::simulated_secondary(io, udp, tcp, state_dir, zones).await?;
+    Ok(())
+}
+
+impl Resolver {
     /// The software of the resolver host: serves port 53 until the host crashes.
     ///
     /// # Errors
