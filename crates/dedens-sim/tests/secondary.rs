@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,7 +35,7 @@ use dedens_testkit::authoritative::TSIG_KEY;
 use dedens_tsig::{Key, Keyring, ResponseError};
 use dedens_zone::{Source, Zone};
 use dedensd::SimulatedZone;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{Instant, sleep};
 use turmoil::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -426,9 +427,18 @@ fn rfc1034_s4_3_5_a_zone_past_its_expire_answers_servfail_until_transferred_agai
     });
 }
 
+/// How the relay of [`cutting`] breaks its first AXFR, halfway through the response.
+enum Cut {
+    /// The connection closed.
+    Closed,
+    /// The connection kept open, nothing more sent: the secondary must close it by its own bound, which must be
+    /// within this range from the stall.
+    Stalled(Range<Duration>),
+}
+
 /// Relays to [`PRIMARY`] what comes to [`ASIDE`]: each datagram and its response, then the first TCP connection,
-/// an AXFR, cut halfway through the response, then the second whole. Returns once that one ends.
-async fn cutting() -> turmoil::Result {
+/// an AXFR, broken by `cut` halfway through the response, then the second whole. Returns once that one ends.
+async fn cutting(cut: Cut) -> turmoil::Result {
     let bound = SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT));
     let (udp, tcp) = (
         UdpSocket::bind(bound).await?,
@@ -450,7 +460,13 @@ async fn cutting() -> turmoil::Result {
                     let length = u16::try_from(response.len())?.to_be_bytes();
                     from.write_all(&length).await?;
                     from.write_all(&response[..response.len() / 2]).await?;
-                    // Dropped: the connection closes in the middle of the message.
+                    if let Cut::Stalled(within) = &cut {
+                        let stalled = Instant::now();
+                        // The secondary sends nothing more: the read ends when it closes.
+                        let _ = from.read(&mut [0]).await;
+                        assert!(within.contains(&stalled.elapsed()), "{:?}", stalled.elapsed());
+                    }
+                    // Dropped, if not by the secondary: the connection closes in the middle of the message.
                     continue;
                 }
                 framing::write(&mut from, &response).await?;
@@ -482,7 +498,7 @@ fn rfc5936_s2_3_a_transfer_cut_mid_axfr_is_tried_again_on_a_new_connection() {
             .dedensd_at(PRIMARY, primary())
             .duration(70 * SECOND)
             .build(seed);
-        world.client_at(ASIDE, async |_| cutting().await);
+        world.client_at(ASIDE, async |_| cutting(Cut::Closed).await);
         world.client(async move |stub| {
             let soa = || Question::new(apex(), RecordType::SOA);
             let start = Instant::now();
@@ -498,6 +514,108 @@ fn rfc5936_s2_3_a_transfer_cut_mid_axfr_is_tried_again_on_a_new_connection() {
             Ok(())
         });
         world.run().expect("the run passes its checks");
+    });
+}
+
+/// The bound: a message of a transfer read within `Limits::idle` (120 s, D210), as the secondary transfers (D215).
+/// The attack: a primary stalls an AXFR halfway through its first message, the connection kept open. The answer:
+/// the secondary closes it 120 s later, the zone still unavailable, and transfers it at its next try, D215's
+/// backoff 5 s to 15 s later. The metric: `refreshes_total` by result, `failed` 1, `full` 1.
+#[test]
+fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
+    let idle = 120 * SECOND;
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let mut world = topology(dir.path(), secondary(ASIDE, None))
+            .dedensd_at(PRIMARY, primary())
+            .duration(idle + 30 * SECOND)
+            // A step of 100 ms: the links' latency is under it.
+            .tick(10 * TICK)
+            .build(seed);
+        // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier.
+        let stall = 119 * SECOND..idle;
+        world.client_at(ASIDE, async move |_| cutting(Cut::Stalled(stall)).await);
+        world.client(async move |stub| {
+            let start = Instant::now();
+            sleep(110 * SECOND).await;
+            let soa = Question::new(apex(), RecordType::SOA);
+            assert_eq!(
+                ask(&stub, SECONDARY, soa).await?,
+                None,
+                "transferred while stalled"
+            );
+            let first = awaited(&stub, 1, (start, idle + 25 * SECOND, SECOND)).await?;
+            let first = first.expect("transferred on the second connection");
+            assert!(first > idle + 5 * SECOND, "{first:?}");
+            Ok(())
+        });
+        let (_, counters) = world.run_counted().expect("the run passes its checks");
+        for (result, count) in [("failed", 1), ("full", 1)] {
+            let name = format!("dedensd_authoritative_refreshes_total{{result={result}}}");
+            assert_eq!(counters.get(&name), Some(&count), "{counters:?}");
+        }
+    });
+}
+
+/// The bound: one refresh of a zone at a time, the NOTIFY requests received meanwhile one more refresh once it
+/// ends (RFC 1996 §4.4, D217). The attack: a hundred NOTIFY requests from a permitted address while the secondary
+/// refreshes from a primary that never answers, each refresh ended by `SOA_TIMEOUT` (10 s, D210). The answer: each
+/// NOTIFY acknowledged, and two SOA queries to the primary in 35 s, the first refresh's and the one after it, the
+/// next on the bootstrap backoff past 40 s (D215). The metric: `refreshes_total{result=failed}` 2,
+/// `notifies_total{outcome=accepted}` 100.
+#[test]
+fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
+    const FLOOD: u64 = 100;
+    seed::each(SEEDS, |seed| {
+        let dir = state_dir();
+        let mut world = topology(dir.path(), secondary(PRIMARY, None))
+            .duration(35 * SECOND)
+            .build(seed);
+        let asked = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&asked);
+        world.sim().host(PRIMARY, move || {
+            let counted = Rc::clone(&counted);
+            async move {
+                let socket =
+                    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT))).await?;
+                let mut buf = vec![0; 65_535];
+                loop {
+                    socket.recv_from(&mut buf).await?;
+                    counted.set(counted.get() + 1);
+                }
+            }
+        });
+        let soa = generation(1).soa_record();
+        world.client_at(ASIDE, async move |_| {
+            let io = Sim::new(
+                Rc::new(RefCell::new(Rng::new(seed, STREAM))),
+                ASIDE,
+                Trace::new(),
+            );
+            let start = Instant::now();
+            sleep(SECOND).await;
+            for _ in 0..FLOOD {
+                let to = SocketAddr::new(SECONDARY, PORT);
+                let outcome = notify(&io, to, &soa, None, Retries::default()).await;
+                assert!(matches!(outcome, Ok(Answered::Acknowledged)), "{outcome:?}");
+            }
+            assert!(
+                start.elapsed() < 10 * SECOND,
+                "the flood within the first refresh"
+            );
+            // The run lasts as long as its clients.
+            tokio::time::sleep_until(start + 34 * SECOND).await;
+            Ok(())
+        });
+        let (_, counters) = world.run_counted().expect("the run passes its checks");
+        assert_eq!(
+            asked.get(),
+            2,
+            "the SOA queries to the primary: {counters:?}"
+        );
+        let failed = counters.get("dedensd_authoritative_refreshes_total{result=failed}");
+        let accepted = counters.get("dedensd_authoritative_notifies_total{outcome=accepted}");
+        assert_eq!((failed, accepted), (Some(&2), Some(&FLOOD)), "{counters:?}");
     });
 }
 
