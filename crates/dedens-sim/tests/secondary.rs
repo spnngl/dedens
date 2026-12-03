@@ -447,7 +447,7 @@ struct Stall {
 /// Relays to [`PRIMARY`] what comes to [`ASIDE`]: each datagram and its response, then the first TCP connection,
 /// an AXFR, broken by `cut` halfway through the response, then the second whole. Returns once that one ends.
 async fn cutting(cut: Cut) -> turmoil::Result {
-    let begun = Instant::now();
+    let launched = Instant::now();
     let bound = SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT));
     let (udp, tcp) = (
         UdpSocket::bind(bound).await?,
@@ -470,10 +470,10 @@ async fn cutting(cut: Cut) -> turmoil::Result {
                     from.write_all(&length).await?;
                     from.write_all(&response[..response.len() / 2]).await?;
                     if let Cut::Stalled(seen) = &cut {
-                        let began = begun.elapsed();
+                        let began = launched.elapsed();
                         // The secondary sends nothing more: the read ends when it closes.
                         let _ = from.read(&mut [0]).await;
-                        seen.set(Some(Stall { began, closed: begun.elapsed() }));
+                        seen.set(Some(Stall { began, closed: launched.elapsed() }));
                     }
                     // Dropped, if not by the secondary: the connection closes in the middle of the message.
                     continue;
@@ -569,7 +569,7 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
             .expect("a failed try");
         let full = counters.get("dedensd_authoritative_refreshes_total{result=full}");
         // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier.
-        let held = stall.closed - stall.began;
+        let held = stall.closed.saturating_sub(stall.began);
         assert!(
             (119 * SECOND..idle).contains(&held),
             "closed after {held:?}"
@@ -581,7 +581,7 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
             ..Duration::from_secs(5 * failed * failed + (5 * (failed + 1)).min(30));
         let after = landed.saturating_sub(stall.closed);
         assert!(
-            backoff.start - SECOND <= after && after < backoff.end + 2 * SECOND,
+            backoff.start.saturating_sub(SECOND) <= after && after < backoff.end + 2 * SECOND,
             "transferred {after:?} after the cut, {failed} failed: {counters:?}"
         );
         assert_eq!(full, Some(&1), "{counters:?}");
@@ -609,13 +609,13 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
         world.sim().host(PRIMARY, move || {
             let counted = Rc::clone(&counted);
             async move {
-                let begun = Instant::now();
+                let launched = Instant::now();
                 let socket =
                     UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT))).await?;
                 let mut buf = vec![0; 65_535];
                 loop {
                     socket.recv_from(&mut buf).await?;
-                    counted.borrow_mut().push(begun.elapsed());
+                    counted.borrow_mut().push(launched.elapsed());
                 }
             }
         });
@@ -648,9 +648,9 @@ fn rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh() {
         };
         // The links' latency, up to a second, moves each datagram: the backoff alone would be 15 s at least.
         assert!(
-            (9 * SECOND..12 * SECOND).contains(&(second - first)),
+            (9 * SECOND..12 * SECOND).contains(&second.saturating_sub(first)),
             "the second SOA query {:?} after the first",
-            second - first
+            second.saturating_sub(first)
         );
         let failed = counters.get("dedensd_authoritative_refreshes_total{result=failed}");
         let accepted = counters.get("dedensd_authoritative_notifies_total{outcome=accepted}");
