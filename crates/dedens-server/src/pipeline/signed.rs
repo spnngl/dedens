@@ -41,8 +41,9 @@ type Seen = VecDeque<(u64, Box<[u8]>, Answer)>;
 enum Answer {
     /// The update waits for the thread making it: a copy is dropped, the client keeps waiting for the reply.
     Pending,
-    /// The update was made, and answered with this RCODE: a copy is answered the same, and not made again.
-    Made(Rcode),
+    /// The update was made, and answered with this RCODE and extended error: a copy is answered the same, and not
+    /// made again.
+    Made(Rcode, Option<InfoCode>),
 }
 
 impl Replays {
@@ -66,14 +67,14 @@ impl Replays {
         None
     }
 
-    /// Records that `request`, remembered, was answered `rcode`.
-    fn made(&self, request: &Request<'_>, rcode: Rcode) {
+    /// Records that `request`, remembered, was answered `rcode` and `error`.
+    fn made(&self, request: &Request<'_>, rcode: Rcode, error: Option<InfoCode>) {
         let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let found = keys
             .get_mut(request.key().name())
             .and_then(|seen| seen.iter_mut().find(|(_, mac, _)| **mac == *request.mac()));
         if let Some((.., answer)) = found {
-            *answer = Answer::Made(rcode);
+            *answer = Answer::Made(rcode, error);
         }
     }
 }
@@ -189,7 +190,7 @@ impl Keys {
 impl<'k> Signed<'k> {
     /// The update `updating` of this request, admitted unless the server saw it already (D216), its MAC the
     /// same, and not made again: a copy of one waiting for its reply is dropped, the client's wait goes on; a copy
-    /// of one made is answered what the first was, RCODE and no more, signed now. The time the request was
+    /// of one made is answered what the first was, RCODE and extended error, signed now. The time the request was
     /// verified at is kept for the reply.
     pub(super) fn admit(
         &self,
@@ -203,8 +204,8 @@ impl<'k> Signed<'k> {
                 Step::Update(updating)
             }
             Some(Answer::Pending) => Step::Drop,
-            Some(Answer::Made(rcode)) => {
-                let Some(len) = client.reply(Message::default(), rcode, None, out) else {
+            Some(Answer::Made(rcode, error)) => {
+                let Some(len) = client.reply(Message::default(), rcode, error, out) else {
                     return Step::Drop;
                 };
                 self.seal(client, len, out)
@@ -212,9 +213,9 @@ impl<'k> Signed<'k> {
         }
     }
 
-    /// Records that the update of this request was made and answered `rcode`, for the copies of it.
-    pub(super) fn made(&self, rcode: Rcode) {
-        self.replays.made(&self.request, rcode);
+    /// Records that the update of this request was made and answered `rcode` and `error`, for the copies of it.
+    pub(super) fn made(&self, rcode: Rcode, error: Option<InfoCode>) {
+        self.replays.made(&self.request, rcode, error);
     }
 
     /// The key the request is signed with.

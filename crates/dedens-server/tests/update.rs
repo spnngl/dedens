@@ -220,6 +220,63 @@ fn rfc8945_s5_2_3_a_signed_update_seen_is_not_admitted_again() {
     ));
 }
 
+/// RFC 8945 §5.2.3, RFC 8914, D216: a copy of a signed UPDATE made is answered the extended error of the first's
+/// reply too: REFUSED with EDE 14, the reply to an update the queue had no room for.
+#[test]
+fn rfc8914_a_copy_of_a_signed_update_made_gets_the_extended_error_of_the_first() {
+    let key = key();
+    let (request, transport) = captured("update-signed");
+    let time = dedens_proto::find_tsig(&request)
+        .expect("well formed")
+        .expect("signed")
+        .tsig
+        .time_signed();
+    let mut message = Message::decode(&request).expect("a message").message;
+    message
+        .additional
+        .retain(|record| record.rtype() != RecordType::TSIG);
+    message.edns = Some(dedens_proto::edns::Edns::default());
+    let mut request = message.to_vec().expect("a message");
+    sign_request(&key, &mut request, time).expect("signed");
+    let mac = dedens_proto::find_tsig(&request)
+        .expect("well formed")
+        .expect("signed")
+        .tsig
+        .mac()
+        .to_vec();
+    let pipeline = server(time);
+    let (Step::Update(updating), _) = step(&pipeline, &request, transport) else {
+        unreachable!("an update");
+    };
+    let mut out = vec![0; 65535];
+    let Step::Reply(len) = pipeline.updated(
+        &updating,
+        Rcode::REFUSED,
+        Some(InfoCode::NOT_READY),
+        &mut out,
+    ) else {
+        unreachable!("a reply");
+    };
+    let first = out[..len].to_vec();
+    let (step, copy) = step(
+        &server(time).with_replays_of(&pipeline),
+        &request,
+        transport,
+    );
+    assert!(matches!(step, Step::Reply(_)), "{step:?}");
+    for reply in [first, copy] {
+        let mut verifier = ResponseVerifier::new(&key, &mac);
+        assert_eq!(verifier.verify(&reply, time).ok(), Some(Verified::Signed));
+        let reply = decode(&reply);
+        assert_eq!(reply.rcode(), Rcode::REFUSED);
+        let options = reply.edns.expect("our OPT record").options;
+        assert!(
+            matches!(&options[..], [EdnsOption::Ede(e)] if e.code == InfoCode::NOT_READY),
+            "{options:?}"
+        );
+    }
+}
+
 /// The captured signed update `request` with the ID of the request plus `plus`, signed with the captures'' key at
 /// `time`.
 fn resigned(request: &[u8], plus: u16, time: u64) -> Vec<u8> {

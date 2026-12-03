@@ -15,8 +15,8 @@ use crate::reply::Client;
 
 /// An UPDATE the pipeline admitted (D216): well formed, of a zone a stage serves, from a client its access list
 /// permits. The server makes it on the last version of the zone, whichever version the pipeline that admitted it
-/// serves, one update of a zone at a time (RFC 2136 §3.7),
-/// stores the result before the reply (§3.5), then hands it to [`Pipeline::updated`] with the RCODE.
+/// serves, one update of a zone at a time (RFC 2136 §3.7), stores the result before the reply (§3.5), then hands it to
+/// [`Pipeline::updated`] with the RCODE.
 #[derive(Debug)]
 #[must_use]
 pub struct Updating {
@@ -151,7 +151,7 @@ impl Pipeline {
         };
         match &signed {
             Some(signed) => {
-                signed.made(rcode);
+                signed.made(rcode, error);
                 signed.seal(&client, len, out)
             }
             None => Step::Reply(len),
