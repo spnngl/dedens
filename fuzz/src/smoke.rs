@@ -315,7 +315,8 @@ fn edge_cases() -> Vec<(String, Vec<u8>)> {
             [header([0, 1, 0, 0, 0, 0, 0, 0]), vec![63; 300]].concat(),
         ),
         // `tsig_verify`: a byte past the counted records, the length of a label that takes in the owner of the TSIG
-        // appended, whose name is then not the key's: the corpus run's crash of 2026-12-03.
+        // appended, whose name is then not the key's: the corpus run's crash of 2026-12-03, now `sign_request`'s
+        // `Misplaced`.
         (
             "label into the appended tsig".into(),
             [&include_bytes!("../../testdata/proto/a.bin")[..], &[9]].concat(),

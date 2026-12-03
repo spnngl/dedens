@@ -2440,7 +2440,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     would take past 65535 bytes and does not shorten it; fitting a UDP response (§5.3: the answer cut, TC set, the
     question and the TSIG kept) is the serving stage's job, D211's `Client::with_key`.
   - Client: `sign_request` gives the `ResponseVerifier` of its response, and `ResponseVerifier::new` the one of a
-    request signed elsewhere. `verify` takes each message of the response in order: the first must carry a TSIG
+    request signed elsewhere. It refuses, `SignError::Misplaced`, a message with bytes after its counted records or a
+    TSIG already: the record it appended would not be the last one `find_tsig` finds, or would hide in the bytes as a
+    label (the crash `tsig_verify` found, step 18); the buffer is left as it was. The response signers do not check:
+    they sign what the encoder built. `verify` takes each message of the response in order: the first must carry a TSIG
     (`Missing`), key and algorithm are the request's (`Key`), a MAC is full length (`MacSize`), the time is within
     the fudge (`BadTime`: no clock adjustment), and not earlier than the one before in the stream
     (`TimeDecreased`, as Knot's `prev_time_signed`). Unsigned messages between signed ones are accepted, up to
