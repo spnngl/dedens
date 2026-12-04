@@ -478,8 +478,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `probe.py` in the loader: the clocks are one.
   - On a Mac, the engine's Linux VM (`podman machine`) is the machine: `compare.sh` accepts Darwin, the CPU recorded is
     the host's and the kernel the VM's, and the load average of the host at the start and the end is in the result:
-    the numbers are indicative, the other work on the machine shares the cores of the VM. The run of record is on the
-    VPS of D183, left to the user.
+    the numbers are indicative, the other work on the machine shares the cores of the VM.
+  - The run of record is the bench machine of the authoritative speed-up (`docs/benchmarks.md`: 4 vCPU AMD EPYC-Milan,
+    Fedora CoreOS, a k3s control plane beside), not D183's VPS: `just bench-compare authoritative` and
+    `authoritative-dnssec` at 1 and 2 server cores, `DEDENS_ROUNDS=3`, and an A/A run (`DEDENS_SERVERS="dedensd
+    dedensd"`) for the noise. Its podman is root (`sudo podman`, no subordinate IDs for a rootless one), which pins with
+    `--cpuset-cpus` and refuses `--userns keep-id`: `compare.py` asks the engine and passes the caller's ids with `--user`
+    instead, as for docker. The host has no Python: a standalone CPython and `just` on the `PATH` run the harness. At 2 server cores the loader has 2 and Knot's and NSD's rates are floors.
   - A regression: recorded, not a gate. A run is read against the last of the same hardware: `dedensd`'s saturation
     rate against Knot's and NSD's in the same run, the memory after loading, the load time. A drop of more than a
     tenth of `dedensd`'s own rate, or a gap to the slower of the two that widens, is a `docs/TODECIDE.md` entry or a

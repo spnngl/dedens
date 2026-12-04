@@ -3,7 +3,7 @@
 # its own cores, all forwarding to one neutral Knot DNS: `just bench-compare <mode> [cores]`. Builds what it runs
 # (the working tree's dedensd, the others at the versions below), then compare/compare.py measures and prints a
 # table per configuration (shipped, lean), and writes target/compare/results/<time>-<mode>.json. On a Mac, the
-# engine's Linux VM (`podman machine`) is the Linux: the numbers are indicative, the VPS's are the record (D213).
+# engine's Linux VM (`podman machine`) is the Linux: the numbers are indicative, a Linux host's are the record (D213). A root podman (`sudo`) pins with cpusets.
 # authoritative, authoritative-dnssec: dedensd, Knot and NSD each serving the root zone capture and a generated
 # 100k-record zone from files, no upstream, answers compared with Knot's (D213); they build no TelltaleDNS, Unbound
 # or CoreDNS. DEDENS_ZONES ("root big"): `root`, `big` or both.
