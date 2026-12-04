@@ -13,7 +13,9 @@ use std::net::Ipv4Addr;
 use dedens_bench::CASES;
 use dedens_proto::edns::{Cookie, EdnsOption};
 use dedens_proto::rdata::{Mx, RData};
-use dedens_proto::{Class, Decoded, Message, Name, Query, Question, Record, RecordType, Ttl};
+use dedens_proto::{
+    Class, Decoded, MAX_KEY_LEN, Message, Name, Query, Question, Record, RecordType, Ttl,
+};
 use dedens_testkit::captured;
 use divan::Bencher;
 use domain::base::message_builder::StaticCompressor;
@@ -422,6 +424,20 @@ fn name_cmp(bencher: Bencher<'_, '_>, shape: &str) {
         ),
     };
     bencher.bench_local(|| black_box(&a).cmp(black_box(&b)));
+}
+
+/// The lookup key of a name (`Name::key`), which a zone makes once for the name asked and bisects its nodes'
+/// keys with (D206): a name of 4 labels, one of about 200 bytes, and a name decoded with pointers.
+#[divan::bench(args = ["short", "long", "packed"])]
+fn name_key(bencher: Bencher<'_, '_>, shape: &str) {
+    let encoded = full_message(spread).to_vec().expect("encodes");
+    let decoded = Message::decode(&encoded).expect("decodes").message;
+    let name = match shape {
+        "short" => spread(1, 0),
+        "long" => long(1),
+        _ => decoded.answer[5].name.clone(),
+    };
+    bencher.bench_local(|| black_box(&name).key(&mut [0; MAX_KEY_LEN]).len());
 }
 
 /// A lookup by name in a `HashMap`, a hit: what the validator's key cache does for each table it asks.

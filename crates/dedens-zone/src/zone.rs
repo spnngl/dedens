@@ -4,10 +4,11 @@ use dedens_proto::rdata::{RData, Soa};
 use dedens_proto::{Class, Name, Record, RecordType, Ttl};
 
 use crate::denial::Denial;
+use crate::keys::Keys;
 use crate::{Node, RrSet};
 
 /// A zone: every name at or below its apex with the `RRset`s there, in canonical order (RFC 4034 §6.1), found by
-/// binary search (D206).
+/// binary search of their keys (D206).
 ///
 /// Immutable: a change is a new `Zone` the server swaps in whole (D204), so a query reads one version from its
 /// start to its end without a lock. Every name between a name and the apex is a node, an empty non-terminal when
@@ -19,6 +20,8 @@ pub struct Zone {
     pub(crate) soa: Soa<'static>,
     pub(crate) soa_ttl: Ttl,
     pub(crate) nodes: Vec<(Name<'static>, Node)>,
+    /// The key of each node's name, in the same order.
+    pub(crate) keys: Keys,
     pub(crate) records: usize,
     /// The NSEC or NSEC3 chain the proofs come from (D209).
     pub(crate) denial: Denial,
@@ -52,13 +55,13 @@ impl Zone {
     /// The node of `name`, if the zone has it: with a record, or as an empty non-terminal.
     #[must_use]
     pub fn node(&self, name: &Name<'_>) -> Option<&Node> {
-        find(&self.nodes, name).map(|(_, node)| node)
+        self.find(name).map(|(_, node)| node)
     }
 
     /// The node of `name` with the name as the zone stores it, in the case of the zone file.
     #[must_use]
     pub fn find(&self, name: &Name<'_>) -> Option<(&Name<'static>, &Node)> {
-        find(&self.nodes, name)
+        find(&self.nodes, &self.keys, name)
     }
 
     /// The `RRset` of the SOA record, at the apex: the first name in canonical order, as every other name is
@@ -146,11 +149,13 @@ pub struct At {
     record: usize,
 }
 
-/// The entry of `name` in `nodes`, which are in canonical order.
+/// The entry of `name` in `nodes`, whose names have `keys`.
 pub(crate) fn find<'n>(
     nodes: &'n [(Name<'static>, Node)],
+    keys: &Keys,
     name: &Name<'_>,
 ) -> Option<(&'n Name<'static>, &'n Node)> {
-    let at = nodes.binary_search_by(|(key, _)| key.cmp(name)).ok()?;
-    nodes.get(at).map(|(key, node)| (key, node))
+    nodes
+        .get(keys.position(name)?)
+        .map(|(name, node)| (name, node))
 }

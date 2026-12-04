@@ -69,7 +69,7 @@ pub use codes::{
 pub use error::{DecodeError, DecodeErrorKind, EncodeError};
 pub use header::{Flags, HEADER_LEN, Header};
 pub use message::{Decoded, Encoded, Message, Section, Violation, ttl_offsets};
-pub use name::{Labels, MAX_LABEL_LEN, MAX_LABELS, MAX_NAME_LEN, Name, NameError};
+pub use name::{Labels, MAX_KEY_LEN, MAX_LABEL_LEN, MAX_LABELS, MAX_NAME_LEN, Name, NameError};
 pub use query::Query;
 pub use question::Question;
 pub use record::{DecodedRecord, GenericRecord, Record, Ttl, WireRdata};
