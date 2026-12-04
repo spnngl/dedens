@@ -23,7 +23,9 @@ pub const MAX_LABEL_LEN: usize = 63;
 /// (RFC 1035 §2.3.4).
 #[cfg_attr(verus_only, verus_verify)]
 pub const MAX_LABELS: usize = MAX_NAME_LEN / 2;
-/// Longest [`Name::key`]: every byte of the longest name escaped, at most two key bytes for each wire byte.
+/// Room for any [`Name::key`]: two key bytes for each wire byte. The longest key is 504 bytes: four labels of 63,
+/// 63, 63 and 61 bytes of 0 or 1, each byte written as two and each label ended by one (`name::tests`), so this is
+/// a bound with 6 bytes to spare, not a tight one.
 pub const MAX_KEY_LEN: usize = 2 * MAX_NAME_LEN;
 /// Most compression pointers followed in one name: one per label of the longest name.
 #[cfg_attr(verus_only, verus_verify)]
@@ -268,7 +270,9 @@ impl<'a> Name<'a> {
         let mut len = 0;
         let mut slots = buf.iter_mut().rev();
         let mut put = |byte| {
-            if let Some(slot) = slots.next() {
+            let slot = slots.next();
+            debug_assert!(slot.is_some(), "a key is at most {MAX_KEY_LEN} bytes");
+            if let Some(slot) = slot {
                 *slot = byte;
                 len += 1;
             }
@@ -1143,21 +1147,8 @@ mod tests {
         assert_eq!(packed.reborrow().to_string(), "example.");
     }
 
-    /// RFC 4034 §6.1: the example order, whose labels all differ only past the first byte, in case or in depth.
-    #[test]
-    fn rfc4034_canonical_order() {
-        let sorted = [
-            "example.",
-            "a.example.",
-            "yljkjljk.a.example.",
-            "Z.a.example.",
-            "zABC.a.EXAMPLE.",
-            "z.example.",
-            "\\001.z.example.",
-            "*.z.example.",
-            "\\200.z.example.",
-        ]
-        .map(parse);
+    /// `sorted`, in canonical order, whose names `Name::cmp` and the byte order of `Name::key` both put as listed.
+    fn assert_sorted(sorted: &[Name<'_>]) {
         for (i, a) in sorted.iter().enumerate() {
             for (j, b) in sorted.iter().enumerate() {
                 assert_eq!(a.cmp(b), i.cmp(&j), "{a} against {b}");
@@ -1169,6 +1160,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// RFC 4034 §6.1: the example order, whose labels all differ only past the first byte, in case or in depth.
+    #[test]
+    fn rfc4034_canonical_order() {
+        assert_sorted(
+            &[
+                "example.",
+                "a.example.",
+                "yljkjljk.a.example.",
+                "Z.a.example.",
+                "zABC.a.EXAMPLE.",
+                "z.example.",
+                "\\001.z.example.",
+                "*.z.example.",
+                "\\200.z.example.",
+            ]
+            .map(parse),
+        );
+    }
+
+    /// A label is ended by a byte below every other, and 0 and 1 are escaped, so that a label sorts before the
+    /// longer ones it starts, and by itself, whatever follows it: Knot's `knot_dname_lf`, with no escape, orders
+    /// `a\000.` before `x.a.`, which the root-first labels put after (`a` against `a\000`).
+    #[test]
+    fn a_label_sorts_before_the_longer_ones_it_starts() {
+        assert_sorted(&["a.", "x.a.", "a\\000.", "a\\001.", "ab."].map(parse));
+    }
+
+    /// The most labels, 127 of one byte (255 bytes), where `a.` repeated is told from itself with one label
+    /// changed to a byte below it, a byte of the escape, or a byte above it, in the leaf, the middle and the root
+    /// label: keys and canonical order agree whichever label differs, both ways round.
+    #[test]
+    fn names_of_127_labels_order_as_their_labels() {
+        let with = |at: usize, byte: u8| {
+            let labels = (0..MAX_LABELS).map(|i| if i == at { byte } else { b'a' });
+            let labels: Vec<_> = labels.map(|byte| [byte]).collect();
+            Name::from_labels(labels.iter().map(<[u8; 1]>::as_slice)).expect("255 bytes")
+        };
+        let (leaf, middle, root) = (0, MAX_LABELS / 2, MAX_LABELS - 1);
+        let sorted = [
+            with(root, 0),
+            with(root, 1),
+            with(middle, 0),
+            with(leaf, 0),
+            with(leaf, b'a'),
+            with(leaf, b'b'),
+            with(middle, b'b'),
+            with(root, b'b'),
+        ];
+        assert!(sorted.iter().all(|name| name.label_count() == MAX_LABELS));
+        assert_sorted(&sorted);
     }
 
     #[test]
