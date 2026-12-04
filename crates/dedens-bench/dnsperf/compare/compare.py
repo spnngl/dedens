@@ -143,7 +143,10 @@ class Engine:
     def __init__(self, name, work, image, cpus):
         self.name, self.work, self.image, self.cpus = name, work, image, cpus
         podman = pathlib.Path(name).name == "podman"
-        self.user = ["--userns=keep-id"] if podman else ["--user", f"{os.getuid()}:{os.getgid()}"]
+        # keep-id maps the user into a rootless podman's containers; a root podman (`sudo`, for cpusets) refuses it.
+        rootless = podman and subprocess.run([name, "info", "--format", "{{.Host.Security.Rootless}}"], check=True,
+                                             capture_output=True, text=True).stdout.strip() == "true"
+        self.user = ["--userns=keep-id"] if rootless else ["--user", f"{os.getuid()}:{os.getgid()}"]
         self.rm = ["rm", "-f", "-t", "0"] if podman else ["rm", "-f"]
         # Rootless podman has no cpuset controller unless delegated: taskset in the container instead.
         probe = subprocess.run([name, "run", "--rm", "--cpuset-cpus", cpus["server"], image, "true"],
