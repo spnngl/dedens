@@ -1053,9 +1053,9 @@ bench:
   47 MB, `read_dedens` 9.1 ms, the same ratio of 7 as before.
 - Left: the root referral's allocations (the message's `Vec`s grow by push), and the `Name` order, whose comparison
   is most of a lookup: names of more than 100 labels take 5-60 µs, 17 comparisons each scanning every label of both
-  names, the wire form being leaf-first. A cheaper `Name::cmp` (offsets in `[u8; 128]` arrays) measured 30% less
-  on short names (NXDOMAIN 1.04 → 0.71 µs) and 10-20% less on long ones (growth 57 → 48 µs); a canonical key per
-  node, as Knot's, would stop at the first differing byte. Neither is done: `docs/TODECIDE.md`.
+  names, the wire form being leaf-first. The cheaper `Name::cmp` (offsets in `[u8; 127]` arrays) is done, "`Name::cmp`
+  from label offsets (step 01)" below; a canonical key per node, as Knot's, would stop at the first differing byte:
+  `docs/TODECIDE.md`.
 
 ### Answering with DO (D209)
 
@@ -2828,3 +2828,45 @@ What this points to, by expected gain: name comparison (`docs/TODECIDE.md`'s two
 node and a cheaper `Name::cmp`: 3.2 µs on names of 2 to 4 labels, not only on long ones), the hosts' addresses found
 at load instead of a bisection each per query (1.8 µs with the root's referrals), the closest encloser without a
 second bisection, then the allocations of a reply. Compression, decoding and the pipeline are each under 6 %.
+
+
+### `Name::cmp` from label offsets (step 01)
+
+D204's comparison changed: two names stored uncompressed read their labels root first through the offsets of their
+length bytes (a `[u8; 127]` array each), bytes compared before any lowercasing; a name with pointers is walked in
+place, both names' labels counted and then paired leaf first at the same depth. It replaces arrays of label slices
+filled and reversed, 8 for names of up to 8 labels after a `labels().nth(8)` scan. The old order is the oracle of a
+property test.
+
+Micro-benches on the bench machine, `main` against the step, two interleaved rounds (medians of each, divan), in the
+harness's `rust` image (rustc 1.100.1, musl), load 3.4 to 3.6 (k3s and the build):
+
+| Bench | `main` | Step 01 |
+|---|---|---|
+| `name_cmp` short (2 labels) / case / long (102) / with pointers | 42 / 58 / 800 / 46-51 ns | 31 / 46 / 560 / 35 ns |
+| `answer_zone` `nothing.example.` (NXDOMAIN) | 2.59-2.61 µs | 1.48-1.72 µs |
+| `answer_zone` `h4000.example.` / `deep` / `growth` | 0.65-1.02 / 9.2-9.4 / 115-123 µs | 0.48-0.63 / 5.7-5.9 / 74-76 µs |
+| `lookup_sorted_vec` | 620-820 ns | 450-505 ns |
+| `reply_ptr` / `ptr_missing` | 3.0 / 3.3 µs | 1.75 / 1.65 µs |
+| `reply_root` `nothing.invalid.` / `root_long` / `www.example.com.` | 1.21 / 7.5 / 12.5 µs | 1.01-1.09 / 4.4-4.6 / 11.4-11.6 µs |
+
+Tried and dropped, same runs: a name with pointers copied into a zeroed 255-byte buffer before reading its offsets
+(with pointers 46 → 90 ns); two-byte offsets into the message for every name, through `Labels` (short 42 → 63 ns,
+`lookup_sorted_vec` 620 → 980 ns); the walk by depth for every name (short 42 → 45 ns, `growth` 115 → 159 µs).
+
+End to end, `just bench-compare <mode> 1` as for step 00, `main` (`292693b3`) then the step, one after the other
+(`2026-12-04T163425Z-authoritative.json`, `164600Z-authoritative.json`, `165258Z-authoritative-dnssec.json`,
+`165956Z-authoritative-dnssec.json`); thousands of queries a second, medians of 3, and CPU µs a query at the common
+rate:
+
+| Run (load at start) | Knot | NSD | `dedensd` | `dedensd` / Knot | CPU µs, Knot / `dedensd` |
+|---|---|---|---|---|---|
+| `authoritative`, `main` (1.3) | 98.4 (97.0-102.9) | 91.9 | 70.3 (69.8-74.5) | 0.715 | 10.6 / 14.9 |
+| `authoritative`, step 01 (2.7) | 100.0 (99.4-102.1) | 93.2 | 72.0 (69.9-74.7) | 0.721 | 10.9 / 13.9 |
+| `authoritative-dnssec`, `main` (2.8) | 92.8 (88.2-92.9) | 84.3 | 64.1 (61.5-65.1) | 0.691 | 11.3 / 16.6 |
+| `authoritative-dnssec`, step 01 (2.5) | 89.9 (85.6-91.4) | 83.3 | 66.2 (63.4-68.0) | 0.736 | 10.9 / 15.0 |
+
+The rates move inside the A/A noise (1.10): `dedensd` 1.02 and 1.03 faster, its ratio to Knot 1.01 and 1.07. Its CPU
+a query at the common rate drops by 1.0 and 1.6 µs where Knot's moves by 0.3 and 0.4, the 1.2 to 1.8 µs step 00's
+profile put on the fill and reverse; the saturation rates do not show it beyond the noise. Kept for the CPU a query
+and the micro-benches, whose rounds agree.

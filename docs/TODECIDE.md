@@ -351,13 +351,8 @@ Open questions, each with its proposed default. Once answered, record the outcom
   6 µs, a DNAME that grows 57 µs) against 1 µs for a short one. The key costs about the name's length in memory per
   node. Default: keep the bisection as it is; alternative: the keys. The bench machine's profile (`docs/benchmarks.md`,
   "Where `dedensd`'s time goes against Knot's") shows `Name::cmp` at 17 % of the server's core, 55 % of its user
-  time, on names of 2 to 4 labels: the keys are wanted for short names too.
-- A cheaper `Name::cmp` (D206): reading the label offsets of both names into `[u8; 128]` arrays from the flat wire
-  form instead of two `[&[u8]; MAX_LABELS]` arrays and the `labels().nth(SHORT)` scans measured 30% less on short
-  names (NXDOMAIN 1.04 → 0.71 µs, wildcard 783 → 567 ns) and 10-20% less on long ones (growth 57 → 48 µs);
-  `Packed` names would keep the old code. Default: a separate performance change, with its own bench; it also helps the keys above
-  when they are not built. The profile above puts the fill and reverse of the arrays and the `nth(SHORT)` scans at 12
-  of `Name::cmp`'s 17 %.
+  time, on names of 2 to 4 labels: the keys are wanted for short names too. That profile predates the cheaper
+  `Name::cmp` (D204, step 01 of the speed-up), which reads label offsets instead of filling and reversing arrays.
 - An NSEC3 owner deeper than one label below the apex (D206): RFC 5155 §3 and §7.1 put the hash as a single label
   under the zone name, and the load warns (`WarningKind::Nsec3Owner`) of any other. Knot keeps every NSEC3 record in
   a tree of its own, whatever the owner; dedens marks only the node that holds them, so an empty non-terminal that
