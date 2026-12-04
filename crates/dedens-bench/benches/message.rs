@@ -398,6 +398,32 @@ fn name_hash(bencher: Bencher<'_, '_>, shape: &str) {
     bencher.bench_local(|| hasher.hash_one(black_box(&name)));
 }
 
+/// The canonical order of two names (RFC 4034 §6.1), what a zone's bisection compares: names of 4 labels that
+/// differ at the third from the root, a name against itself in capitals, names of 102 labels that differ at the
+/// last, and two names decoded with pointers.
+#[divan::bench(args = ["short", "case", "long", "packed"])]
+fn name_cmp(bencher: Bencher<'_, '_>, shape: &str) {
+    let encoded = full_message(spread).to_vec().expect("encodes");
+    let decoded = Message::decode(&encoded).expect("decodes").message;
+    let capitals: Vec<_> = spread(1, 0)
+        .labels()
+        .map(<[u8]>::to_ascii_uppercase)
+        .collect();
+    let (a, b) = match shape {
+        "short" => (spread(1, 0), spread(2, 0)),
+        "case" => (
+            spread(1, 0),
+            Name::from_labels(capitals.iter().map(Vec::as_slice)).expect("valid name"),
+        ),
+        "long" => (deep_hit(1, 0), deep_hit(2, 0)),
+        _ => (
+            decoded.answer[5].name.clone(),
+            decoded.answer[7].name.clone(),
+        ),
+    };
+    bencher.bench_local(|| black_box(&a).cmp(black_box(&b)));
+}
+
 /// A lookup by name in a `HashMap`, a hit: what the validator's key cache does for each table it asks.
 #[divan::bench(args = ["short", "long"])]
 fn name_map_get(bencher: Bencher<'_, '_>, shape: &str) {
