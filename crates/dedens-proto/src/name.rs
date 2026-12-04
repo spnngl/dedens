@@ -237,35 +237,32 @@ impl<'a> Name<'a> {
     /// How many labels, counted from the root, this name and `other` share, whatever the case.
     #[must_use]
     pub fn shared_labels(&self, other: &Name<'_>) -> usize {
-        self.root_first(other, |a, b| {
-            a.zip(b)
+        if let (Some(a), Some(b)) = (self.flat(), other.flat()) {
+            return (RootFirst::new(a).zip(RootFirst::new(b)))
                 .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
-                .count()
+                .count();
+        }
+        let (pairs, _) = self.aligned(other);
+        // Leaf first: the labels shared from the root are the run of equal pairs at the end.
+        pairs.fold(0, |shared, (x, y)| {
+            if x.eq_ignore_ascii_case(y) {
+                shared + 1
+            } else {
+                0
+            }
         })
     }
 
-    /// `f` of the labels of this name and of `other`, each from the root: the order canonical comparison walks
-    /// them in. A name stored uncompressed is read where it is, one with pointers from a copy.
-    fn root_first<R>(
-        &self,
-        other: &Name<'_>,
-        f: impl FnOnce(RootFirst<'_>, RootFirst<'_>) -> R,
-    ) -> R {
-        // Assigned only for a name with pointers: zeroing a buffer costs as much as the comparison.
-        let (mut ours, mut theirs);
-        let a = if let Some(wire) = self.flat() {
-            wire
-        } else {
-            ours = [0; MAX_NAME_LEN];
-            self.to_wire(&mut ours)
-        };
-        let b = if let Some(wire) = other.flat() {
-            wire
-        } else {
-            theirs = [0; MAX_NAME_LEN];
-            other.to_wire(&mut theirs)
-        };
-        f(RootFirst::new(a), RootFirst::new(b))
+    /// The labels of this name and of `other` as many from the root, paired leaf first, and how the counts of
+    /// labels compare: the walk for a name with pointers, which has no wire form to index (see [`RootFirst`]).
+    fn aligned<'s, 'o>(
+        &'s self,
+        other: &'o Name<'_>,
+    ) -> (impl Iterator<Item = (&'s [u8], &'o [u8])>, Ordering) {
+        let (ours, theirs) = (self.label_count(), other.label_count());
+        let common = ours.min(theirs);
+        let pairs = (self.labels().skip(ours - common)).zip(other.labels().skip(theirs - common));
+        (pairs, ours.cmp(&theirs))
     }
 
     /// The same name, owning its bytes.
@@ -832,13 +829,21 @@ impl Eq for Name<'_> {}
 /// that runs out of labels first. It agrees with [`Eq`]: names equal whatever the case compare equal.
 impl Ord for Name<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.root_first(other, |a, b| {
+        if let (Some(a), Some(b)) = (self.flat(), other.flat()) {
+            let (a, b) = (RootFirst::new(a), RootFirst::new(b));
             let depths = a.len().cmp(&b.len());
-            a.zip(b)
+            return (a.zip(b))
                 .map(|(x, y)| canonical_label(x, y))
                 .find(|ord| ord.is_ne())
-                .unwrap_or(depths)
-        })
+                .unwrap_or(depths);
+        }
+        let (pairs, depths) = self.aligned(other);
+        // Leaf first: the last pair that differs is the nearest the root, the one that orders the names.
+        pairs
+            .map(|(x, y)| canonical_label(x, y))
+            .filter(|ord| ord.is_ne())
+            .last()
+            .unwrap_or(depths)
     }
 }
 
@@ -856,7 +861,10 @@ fn canonical_label(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-/// The labels of an uncompressed wire form from the root, read through the offset of each.
+/// The labels of an uncompressed wire form from the root, read through the offset of each: the walk canonical
+/// comparison takes (RFC 4034 §6.1) with no labels copied or reversed. A name with pointers is not read so: its
+/// offsets would need two bytes each and its copy a buffer to clear, either slower on the bench machine than
+/// [`Name::aligned`]'s walks (`docs/benchmarks.md`).
 struct RootFirst<'w> {
     wire: &'w [u8],
     /// Offset of each label's length byte, most specific first; the first `left` are still to read. A byte
