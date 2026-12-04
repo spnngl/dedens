@@ -8,6 +8,7 @@ use dedens_proto::{
 };
 
 use crate::denial::{Chain, Denial, Links, Params, owner_hash_of};
+use crate::keys::Keys;
 use crate::zone::find;
 use crate::{
     Bound, ErrorKind, Kind, Limits, Node, Place, Report, RrSet, Warning, WarningKind, Zone,
@@ -380,9 +381,10 @@ impl<'l> Builder<'l> {
         self.check_names();
         let chain = self.check_chain();
         let (mut nodes, delegations) = self.nodes();
-        self.check_glue(&nodes, delegations);
+        let keys = Keys::new(nodes.iter().map(|(name, _)| name));
+        self.check_glue(&nodes, &keys, delegations);
         let denial = Denial::new(chain, &mut nodes, self.apex.label_count());
-        let soa = find(&nodes, &self.apex).and_then(|(_, apex)| {
+        let soa = find(&nodes, &keys, &self.apex).and_then(|(_, apex)| {
             let set = apex.rrset(RecordType::SOA)?;
             match set.rdatas().first()?.data() {
                 RData::Soa(soa) => Some((soa.into_owned(), set.ttl())),
@@ -390,7 +392,8 @@ impl<'l> Builder<'l> {
             }
         });
         let apex = &self.apex;
-        let has_ns = find(&nodes, apex).is_some_and(|(_, n)| n.rrset(RecordType::NS).is_some());
+        let has_ns =
+            find(&nodes, &keys, apex).is_some_and(|(_, n)| n.rrset(RecordType::NS).is_some());
         if soa.is_none() {
             self.error(None, ErrorKind::NoSoa);
         }
@@ -418,6 +421,7 @@ impl<'l> Builder<'l> {
                 soa,
                 soa_ttl,
                 nodes,
+                keys,
                 records: self.records,
                 denial,
             },
@@ -753,10 +757,15 @@ impl<'l> Builder<'l> {
     }
 
     /// Delegations whose name servers inside the delegated domain have no address in the zone (RFC 9471 §2).
-    fn check_glue(&mut self, nodes: &[(Name<'static>, Node)], delegations: Vec<Delegation>) {
+    fn check_glue(
+        &mut self,
+        nodes: &[(Name<'static>, Node)],
+        keys: &Keys,
+        delegations: Vec<Delegation>,
+    ) {
         for d in delegations {
             for target in d.targets {
-                let has_address = find(nodes, &target).is_some_and(|(_, n)| {
+                let has_address = find(nodes, keys, &target).is_some_and(|(_, n)| {
                     n.rrset(RecordType::A).is_some() || n.rrset(RecordType::AAAA).is_some()
                 });
                 if !has_address {

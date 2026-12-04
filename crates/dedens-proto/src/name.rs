@@ -23,6 +23,8 @@ pub const MAX_LABEL_LEN: usize = 63;
 /// (RFC 1035 §2.3.4).
 #[cfg_attr(verus_only, verus_verify)]
 pub const MAX_LABELS: usize = MAX_NAME_LEN / 2;
+/// Longest [`Name::key`]: every byte of the longest name escaped, at most two key bytes for each wire byte.
+pub const MAX_KEY_LEN: usize = 2 * MAX_NAME_LEN;
 /// Most compression pointers followed in one name: one per label of the longest name.
 #[cfg_attr(verus_only, verus_verify)]
 const MAX_POINTERS: usize = MAX_LABELS;
@@ -251,6 +253,40 @@ impl<'a> Name<'a> {
                 0
             }
         })
+    }
+
+    /// The lookup key: the labels from the root, lowercased, each ended by a 0 byte, and the bytes 0 and 1 within
+    /// one written `1 1` and `1 2`. Keys compare as byte strings in canonical order (RFC 4034 §6.1), the order
+    /// of `Name::cmp`, so a sorted table of keys is searched by `memcmp` (D206). The root's key is empty.
+    ///
+    /// Knot's `knot_dname_lf` ends each label the same way with no escape: there `a\000.` sorts before `x.a.`,
+    /// which canonical order puts first.
+    #[must_use]
+    pub fn key<'b>(&self, buf: &'b mut [u8; MAX_KEY_LEN]) -> &'b [u8] {
+        // Written from the end of `buf` back, in one pass over the labels, leaf first: no label offsets to gather
+        // for a pass from the root, and a name with pointers read in its message.
+        let mut len = 0;
+        let mut slots = buf.iter_mut().rev();
+        let mut put = |byte| {
+            if let Some(slot) = slots.next() {
+                *slot = byte;
+                len += 1;
+            }
+        };
+        for label in self.labels() {
+            // The label's end: below every byte a label is written with, so a label sorts before the longer
+            // ones it starts.
+            put(0);
+            for &byte in label.iter().rev() {
+                if byte <= 1 {
+                    put(byte + 1);
+                    put(1);
+                } else {
+                    put(byte.to_ascii_lowercase());
+                }
+            }
+        }
+        buf.get(MAX_KEY_LEN - len..).unwrap_or_default()
     }
 
     /// The labels of this name and of `other` as many from the root, paired leaf first, and how the counts of
@@ -1125,6 +1161,12 @@ mod tests {
         for (i, a) in sorted.iter().enumerate() {
             for (j, b) in sorted.iter().enumerate() {
                 assert_eq!(a.cmp(b), i.cmp(&j), "{a} against {b}");
+                let mut keys = ([0; MAX_KEY_LEN], [0; MAX_KEY_LEN]);
+                assert_eq!(
+                    a.key(&mut keys.0).cmp(b.key(&mut keys.1)),
+                    i.cmp(&j),
+                    "{a} against {b}"
+                );
             }
         }
     }
@@ -1133,6 +1175,28 @@ mod tests {
     fn the_root_sorts_first() {
         assert!(Name::root() < parse("a."));
         assert_eq!(Name::root().cmp(&Name::root()), Ordering::Equal);
+        assert_eq!(Name::root().key(&mut [0; MAX_KEY_LEN]), b"");
+    }
+
+    #[test]
+    fn keys_end_labels_and_escape_their_ends() {
+        let mut buf = [0; MAX_KEY_LEN];
+        assert_eq!(
+            parse("Lake.Example.COM.").key(&mut buf),
+            b"com\0example\0lake\0"
+        );
+        assert_eq!(
+            parse("a\\000\\001\\002.").key(&mut buf),
+            b"a\x01\x01\x01\x02\x02\0"
+        );
+        let longest = Name::from_labels(
+            [[0; 63].as_slice(); 3]
+                .into_iter()
+                .chain([[0; 61].as_slice()]),
+        );
+        let longest = longest.expect("255 bytes");
+        // The 250 bytes of its labels each escaped, and 4 label ends: within the bound.
+        assert_eq!(longest.key(&mut buf).len(), 2 * 250 + 4);
     }
 
     #[test]

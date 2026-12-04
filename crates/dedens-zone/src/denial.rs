@@ -7,7 +7,7 @@ use core::ptr;
 use dedens_dnssec::crypto::nsec3_hash;
 use dedens_dnssec::denial::owner_hash;
 use dedens_proto::rdata::{Nsec3, Nsec3Param, RData};
-use dedens_proto::{Name, Nsec3HashAlgorithm, RecordType};
+use dedens_proto::{MAX_KEY_LEN, Name, Nsec3HashAlgorithm, RecordType};
 
 use crate::answer::{Entry, Match};
 use crate::{Kind, Node, Zone};
@@ -334,7 +334,8 @@ impl Zone {
     /// first of all, always is for a name below it.
     fn nsec_covering<'a>(&'a self, owners: &[usize], name: &Name<'_>) -> Option<Entry<'a>> {
         // The place of the name, or of the first node after it: a node asked for has no NSEC of its own.
-        let (Ok(before) | Err(before)) = self.nodes.binary_search_by(|(key, _)| key.cmp(name));
+        let key = &mut [0; MAX_KEY_LEN];
+        let (Ok(before) | Err(before)) = self.keys.search(name.key(key), self.nodes.len());
         let owner = owners.partition_point(|&at| at < before).checked_sub(1)?;
         self.entry(*owners.get(owner)?)
     }

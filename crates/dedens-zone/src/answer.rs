@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use dedens_proto::{Class, MAX_NAME_LEN, Name, Question, Rcode, RecordType};
+use dedens_proto::{Class, MAX_KEY_LEN, Name, Question, Rcode, RecordType};
 
 use crate::{Kind, Node, RrSet, Zone};
 
@@ -179,7 +179,12 @@ enum Located<'a> {
     /// The zone has the name, and nothing hides it.
     Exact(Entry<'a>),
     /// The zone has no such name: its closest encloser, a node that is neither a cut nor occluded.
-    Absent(Entry<'a>),
+    Absent {
+        /// The closest encloser.
+        encloser: Entry<'a>,
+        /// The length of its key, which starts the name's.
+        key: usize,
+    },
     /// The name is below this delegation point or DNAME owner, the outermost: it is hidden by it, whatever the
     /// zone holds there (RFC 1034 §4.2.1, RFC 6672 §2.4).
     Cut(Entry<'a>),
@@ -242,21 +247,21 @@ impl Zone {
         self.nodes.get(at).map(|(name, node)| Entry { name, node })
     }
 
-    /// Where `name`, which is within the zone, is: one bisection for a name the zone has, at most two for one it
-    /// lacks, and no walk, whatever the depth of the name or of the zone, which a client picks. The wildcard of an
-    /// absent name is one more, in [`Zone::step`].
+    /// Where the name of `key`, which is within the zone, is: one bisection for a name the zone has, at most two
+    /// for one it lacks, and no walk, whatever the depth of the name or of the zone, which a client picks. The
+    /// wildcard of an absent name is one more, in [`Zone::step`].
     ///
     /// A name the zone has is hidden when it is `Kind::Occluded`, whose `cut` is the node to refer to. For one
     /// it lacks, the lookup ends where the name would sort, and its closest encloser is the ancestor it shares
-    /// the most labels with the node before: that node's subtree holds every name between the encloser and the
-    /// name, and every ancestor of a node is a node (D204). The encloser's own `Kind` says whether a cut is
-    /// above the name.
+    /// the most labels with the node before, the labels their keys start with: that node's subtree holds every
+    /// name between the encloser and the name, and every ancestor of a node is a node (D204). The encloser's own
+    /// `Kind` says whether a cut is above the name.
     ///
     /// A proof-only node is no name and no encloser (RFC 5155 §7.2.8, [`Node::is_proof_only`]): asked for, it
     /// is absent; as the encloser of a name below it, its parent takes its place, at the cost of no more
     /// bisection when the parent is the apex, and one more otherwise.
-    fn locate<'a>(&'a self, name: &Name<'_>) -> Option<Located<'a>> {
-        let at = match self.nodes.binary_search_by(|(key, _)| key.cmp(name)) {
+    fn locate<'a>(&'a self, key: &[u8]) -> Option<Located<'a>> {
+        let at = match self.keys.search(key, self.nodes.len()) {
             Ok(at) => {
                 let entry = self.entry(at)?;
                 // The server acts as if the owner of an NSEC3 record did not exist (RFC 5155 §7.2.8), as Knot
@@ -271,37 +276,38 @@ impl Zone {
             }
             Err(at) => at,
         };
-        let previous = self.entry(at.checked_sub(1)?)?;
-        let mut shared = previous.name.shared_labels(name);
-        if shared == previous.name.label_count() && previous.node.is_proof_only() {
+        let before = at.checked_sub(1)?;
+        let (previous, previous_key) = (self.entry(before)?, self.keys.get(before)?);
+        // The key of the ancestor: the whole labels both keys start with.
+        let common = previous_key
+            .iter()
+            .zip(key)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut ancestor = labels_end(key.get(..common)?);
+        if ancestor == previous_key.len() && previous.node.is_proof_only() {
             // Nothing is below it but the name, which is absent: its parent, which has it as a child so is not
             // proof-only, is the closest encloser (RFC 5155 §7.2.8). The apex holds the SOA, so is never
-            // proof-only and the count does not underflow.
-            shared = shared.saturating_sub(1);
+            // proof-only and has no label to drop.
+            ancestor = labels_end(key.get(..ancestor.checked_sub(1)?)?);
         }
-        let encloser = if shared == previous.name.label_count() {
+        let encloser = if ancestor == previous_key.len() {
             previous
-        } else if shared == self.apex.label_count() {
+        } else if ancestor == self.keys.get(0)?.len() {
             // The usual one for a name a client invents: the apex, the first node.
             self.entry(0)?
         } else {
-            // The ancestor of `name` of `shared` labels: the name's last ones, cut from its wire bytes. It sorts
-            // before the node before `name`, which it is the ancestor of.
-            let mut buf = [0; MAX_NAME_LEN];
-            let wire = name.to_wire(&mut buf);
-            let mut from = 0;
-            for _ in shared..name.label_count() {
-                from += usize::from(*wire.get(from)?) + 1;
-            }
-            let ancestor = Name::from_uncompressed(wire.get(from..)?).ok()?;
-            let (name, node) = crate::zone::find(self.nodes.get(..at)?, &ancestor)?;
-            Entry { name, node }
+            // It sorts before the node before the name, which it is the ancestor of.
+            self.entry(self.keys.search(key.get(..ancestor)?, at).ok()?)?
         };
         Some(match encloser.node.kind() {
             Kind::Occluded { cut } => Located::Cut(self.entry(cut)?),
             Kind::Delegation => Located::Cut(encloser),
             _ if encloser.node.is_dname_owner() => Located::Cut(encloser),
-            _ => Located::Absent(encloser),
+            _ => Located::Absent {
+                encloser,
+                key: ancestor,
+            },
         })
     }
 
@@ -323,26 +329,24 @@ impl Zone {
         }
     }
 
-    /// The wildcard that answers for a name whose closest encloser is `encloser`: not a proof-only node, which is
-    /// no name (RFC 5155 §7.2.8).
-    fn wildcard<'a>(&'a self, encloser: &Name<'_>) -> Option<Entry<'a>> {
-        let mut buf = [0; MAX_NAME_LEN];
-        let wire = encloser.to_wire(&mut buf);
-        let mut star = [0; MAX_NAME_LEN];
-        let len = wire.len() + 2;
-        let star = star.get_mut(..len)?;
-        star.get_mut(..2)?.copy_from_slice(b"\x01*");
-        star.get_mut(2..)?.copy_from_slice(wire);
-        let (name, node) = self
-            .find(&Name::from_uncompressed(star).ok()?)
-            .filter(|(_, node)| !node.is_proof_only())?;
-        Some(Entry { name, node })
+    /// The wildcard that answers for a name whose closest encloser has the key `encloser`: not a proof-only node,
+    /// which is no name (RFC 5155 §7.2.8).
+    fn wildcard<'a>(&'a self, encloser: &[u8]) -> Option<Entry<'a>> {
+        let mut star = [0; MAX_KEY_LEN];
+        let (label, len) = (b"*\0", encloser.len());
+        let star = star.get_mut(..len + label.len())?;
+        star.get_mut(..len)?.copy_from_slice(encloser);
+        star.get_mut(len..)?.copy_from_slice(label);
+        let at = self.keys.search(star, self.nodes.len()).ok()?;
+        self.entry(at).filter(|entry| !entry.node.is_proof_only())
     }
 
-    /// What `name`, within the zone, leads to when `qtype` is asked: at most three bisections of `name`, two in
-    /// [`Zone::locate`] and one for the wildcard.
+    /// What `name`, within the zone, leads to when `qtype` is asked: its key made once, and at most three
+    /// bisections of it, two in [`Zone::locate`] and one for the wildcard.
     fn step<'a>(&'a self, name: Name<'a>, qtype: RecordType) -> Step<'a> {
-        let at = match self.locate(&name) {
+        let mut buf = [0; MAX_KEY_LEN];
+        let key = name.key(&mut buf);
+        let at = match self.locate(key) {
             Some(Located::Cut(cut)) if cut.node.kind() == Kind::Delegation => {
                 return Step::End(End::Referral { cut });
             }
@@ -360,17 +364,19 @@ impl Zone {
                 // `locate` gives a name below a cut as `Cut`.
                 Kind::Occluded { .. } => return Step::End(End::NotAuth),
             },
-            Some(Located::Absent(encloser)) => match self.wildcard(encloser.name) {
-                // A wildcard that is a delegation point refers, as Knot's does; RFC 4592 §4.2 leaves it open. Its
-                // DS is data, as at any delegation point.
-                Some(source)
-                    if source.node.kind() == Kind::Delegation && qtype != RecordType::DS =>
-                {
-                    return Step::End(End::Referral { cut: source });
+            Some(Located::Absent { encloser, key: len }) => {
+                match key.get(..len).and_then(|key| self.wildcard(key)) {
+                    // A wildcard that is a delegation point refers, as Knot's does; RFC 4592 §4.2 leaves it open. Its
+                    // DS is data, as at any delegation point.
+                    Some(source)
+                        if source.node.kind() == Kind::Delegation && qtype != RecordType::DS =>
+                    {
+                        return Step::End(End::Referral { cut: source });
+                    }
+                    Some(source) => Match::Wildcard { source, encloser },
+                    None => return Step::End(End::NxDomain { name, encloser }),
                 }
-                Some(source) => Match::Wildcard { source, encloser },
-                None => return Step::End(End::NxDomain { name, encloser }),
-            },
+            }
             // `locate` gives `None` for a name before the apex, which is within the zone so never, and for an
             // ancestor it does not find, which every ancestor of a node being a node (D204) rules out. Refusing
             // is the safe answer.
@@ -452,4 +458,13 @@ impl Zone {
             None => End::NoData { name, at },
         })
     }
+}
+
+/// The length of the labels a key's `prefix` holds whole: up to its last label end, the one 0 byte of a key
+/// ([`Name::key`]).
+fn labels_end(prefix: &[u8]) -> usize {
+    prefix
+        .iter()
+        .rposition(|&byte| byte == 0)
+        .map_or(0, |end| end + 1)
 }

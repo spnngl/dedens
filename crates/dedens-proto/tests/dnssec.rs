@@ -13,8 +13,8 @@ use dedens_proto::rdata::{
     Dnskey, Nsec3, Nsec3Error, Nsec3Param, RData, TypeBitmap, TypeBitmapError,
 };
 use dedens_proto::{
-    Class, DigestType, MAX_NAME_LEN, Message, Name, Nsec3HashAlgorithm, Question, Record,
-    RecordType, SecAlgorithm, Ttl, ZoneEntry, ZoneReader,
+    Class, DigestType, MAX_KEY_LEN, MAX_NAME_LEN, Message, Name, Nsec3HashAlgorithm, Question,
+    Record, RecordType, SecAlgorithm, Ttl, ZoneEntry, ZoneReader,
 };
 use proptest::prelude::*;
 
@@ -374,10 +374,11 @@ fn s5_3_algorithm_and_digest_type_are_read_by_name_or_number() {
     round_trips(&unknown);
 }
 
-/// A label byte: letters of both cases, the bytes beside them, and bytes text escapes, so that the labels of two
-/// names often match, differ in case only, or one is a prefix of the other.
+/// A label byte: letters of both cases, the bytes beside them, bytes text escapes, and the bytes `Name::key`
+/// escapes and escapes with, so that the labels of two names often match, differ in case only, or one is a prefix
+/// of the other.
 fn label_byte() -> impl Strategy<Value = u8> {
-    prop::sample::select(b"aAbBzZ@[`{.\\*\x00\x7f\x80\xff".as_slice())
+    prop::sample::select(b"aAbBzZ@[`{.\\*\x00\x01\x02\x03\x7f\x80\xff".as_slice())
 }
 
 /// Labels of 1 to 63 bytes, mostly short.
@@ -449,8 +450,9 @@ fn encoded(a: &Name<'static>, b: &Name<'static>) -> Vec<u8> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
-    /// §6.1: `Ord` of `Name` is the order of the labels from the root, lowercased, and `shared_labels` the
-    /// labels they share from the root, whatever the names' case, depth and form.
+    /// §6.1: `Ord` of `Name` is the order of the labels from the root, lowercased, and so is the byte order of
+    /// their keys; `shared_labels` is the labels they share from the root, whatever the names' case, depth and
+    /// form.
     #[test]
     fn s6_1_names_order_as_their_labels_from_the_root((a, b) in related()) {
         let wire = encoded(&a, &b);
@@ -460,6 +462,8 @@ proptest! {
             let (ours, theirs) = (root_first(x), root_first(y));
             let expected = ours.cmp(&theirs);
             prop_assert_eq!(x.cmp(y), expected, "{} against {}", x, y);
+            let mut keys = ([0; MAX_KEY_LEN], [0; MAX_KEY_LEN]);
+            prop_assert_eq!(x.key(&mut keys.0).cmp(y.key(&mut keys.1)), expected, "{} against {}", x, y);
             prop_assert_eq!(x == y, expected == Ordering::Equal);
             let shared = ours.iter().zip(&theirs).take_while(|(l, r)| l == r).count();
             prop_assert_eq!(x.shared_labels(y), shared, "{} against {}", x, y);
