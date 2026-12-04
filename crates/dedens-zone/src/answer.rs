@@ -183,7 +183,7 @@ enum Located<'a> {
         /// The closest encloser.
         encloser: Entry<'a>,
         /// The length of its key, which starts the name's.
-        key: usize,
+        key_len: usize,
     },
     /// The name is below this delegation point or DNAME owner, the outermost: it is hidden by it, whatever the
     /// zone holds there (RFC 1034 §4.2.1, RFC 6672 §2.4).
@@ -261,7 +261,7 @@ impl Zone {
     /// is absent; as the encloser of a name below it, its parent takes its place, at the cost of no more
     /// bisection when the parent is the apex, and one more otherwise.
     fn locate<'a>(&'a self, key: &[u8]) -> Option<Located<'a>> {
-        let at = match self.keys.search(key, self.nodes.len()) {
+        let at = match self.keys.search(key) {
             Ok(at) => {
                 let entry = self.entry(at)?;
                 // The server acts as if the owner of an NSEC3 record did not exist (RFC 5155 §7.2.8), as Knot
@@ -298,7 +298,7 @@ impl Zone {
             self.entry(0)?
         } else {
             // It sorts before the node before the name, which it is the ancestor of.
-            self.entry(self.keys.search(key.get(..ancestor)?, at).ok()?)?
+            self.entry(self.keys.search_before(key.get(..ancestor)?, at).ok()?)?
         };
         Some(match encloser.node.kind() {
             Kind::Occluded { cut } => Located::Cut(self.entry(cut)?),
@@ -306,7 +306,7 @@ impl Zone {
             _ if encloser.node.is_dname_owner() => Located::Cut(encloser),
             _ => Located::Absent {
                 encloser,
-                key: ancestor,
+                key_len: ancestor,
             },
         })
     }
@@ -337,7 +337,7 @@ impl Zone {
         let star = star.get_mut(..len + label.len())?;
         star.get_mut(..len)?.copy_from_slice(encloser);
         star.get_mut(len..)?.copy_from_slice(label);
-        let at = self.keys.search(star, self.nodes.len()).ok()?;
+        let at = self.keys.search(star).ok()?;
         self.entry(at).filter(|entry| !entry.node.is_proof_only())
     }
 
@@ -364,8 +364,8 @@ impl Zone {
                 // `locate` gives a name below a cut as `Cut`.
                 Kind::Occluded { .. } => return Step::End(End::NotAuth),
             },
-            Some(Located::Absent { encloser, key: len }) => {
-                match key.get(..len).and_then(|key| self.wildcard(key)) {
+            Some(Located::Absent { encloser, key_len }) => {
+                match key.get(..key_len).and_then(|key| self.wildcard(key)) {
                     // A wildcard that is a delegation point refers, as Knot's does; RFC 4592 §4.2 leaves it open. Its
                     // DS is data, as at any delegation point.
                     Some(source)

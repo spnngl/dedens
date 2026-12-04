@@ -335,7 +335,7 @@ impl Zone {
     fn nsec_covering<'a>(&'a self, owners: &[usize], name: &Name<'_>) -> Option<Entry<'a>> {
         // The place of the name, or of the first node after it: a node asked for has no NSEC of its own.
         let key = &mut [0; MAX_KEY_LEN];
-        let (Ok(before) | Err(before)) = self.keys.search(name.key(key), self.nodes.len());
+        let (Ok(before) | Err(before)) = self.keys.search(name.key(key));
         let owner = owners.partition_point(|&at| at < before).checked_sub(1)?;
         self.entry(*owners.get(owner)?)
     }
