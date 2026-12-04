@@ -147,7 +147,8 @@ class Engine:
         rootless = podman and subprocess.run([name, "info", "--format", "{{.Host.Security.Rootless}}"], check=True,
                                              capture_output=True, text=True).stdout.strip() == "true"
         self.user = ["--userns=keep-id"] if rootless else ["--user", f"{os.getuid()}:{os.getgid()}"]
-        self.rm = ["rm", "-f", "-t", "0"] if podman else ["rm", "-f"]
+        # -v: the anonymous volumes an image declares (Knot's) go with its container, not left behind each run.
+        self.rm = ["rm", "-f", "-v", "-t", "0"] if podman else ["rm", "-f", "-v"]
         # Rootless podman has no cpuset controller unless delegated: taskset in the container instead.
         probe = subprocess.run([name, "run", "--rm", "--cpuset-cpus", cpus["server"], image, "true"],
                                check=False, capture_output=True)
