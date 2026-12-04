@@ -2684,9 +2684,7 @@ million queries of the mix of D213 (765 NOERROR and 235 NXDOMAIN in the 1 000 of
 answered with the right rcodes and the same answers as Knot's by all three before any run counts. Both modes serve
 the same signed zones; `authoritative-dnssec` sets DO (`dnsperf -D`), so each answer carries its RRSIGs and proofs.
 
-**Not the run of record.** The run of record is the VPS of D183 and is left to the user (`just bench-compare
-authoritative 1`, `authoritative 3`, then `authoritative-dnssec` the same, on Linux with rootless podman); nothing
-below compares with D183's numbers. These ran on a Mac under `podman machine`, while other agents built and tested
+**Not the run of record**, which is the bench machine's below. These ran on a Mac under `podman machine`, while other agents built and tested
 in the same machine: the host's load average was 20 to 44 in the first of the three runs, 11 to 22 in the others
 (the JSON has it at the start and the end), so a number moves by a third from one run to the next and the ratios are
 indicative. The runs are the files `2026-11-23T172559Z-authoritative.json`, `171701Z-authoritative-dnssec.json` and
@@ -2746,3 +2744,87 @@ first run.
 What `dedensd` is behind on, and what the comparison says of features (transfers, XoT, NOTIFY, UPDATE, catalog zones,
 signing: not yet), is [`comparison/authoritative.md`](comparison/authoritative.md). The speed gap, 2 to 3 times Knot's and
 NSD's CPU a query, is `docs/TODECIDE.md`'s entry: this step measures and does not optimise.
+
+### The run of record: the bench machine (step 00 of the speed-up)
+
+Machine: an OVH VPS, x86_64, 4 vCPUs (AMD EPYC-Milan), 15 GiB, Fedora CoreOS, Linux 7.2.11-200.fc44, podman 5.8.9 as
+root (`pinning`: `cpuset`), a k3s control plane running beside (its load average 0.4 idle; the result files have it at
+the start and the end of each run). `dedensd` is `main` at `db6f19dc` with this step's harness change (D213: a root
+podman); Knot 3.6.2 and NSD 4.15.4 as above. `sudo env DEDENS_CONTAINER=podman DEDENS_ROUNDS=3 just bench-compare
+<mode> <cores>`: 3 rounds of 10 s; at 1 core the server has core 0 and the loader 1-3, at 2 cores 0-1 and 2-3. The
+files are `2026-12-04T104332Z-authoritative.json`, `105552Z-authoritative-dnssec.json`, `113305Z-authoritative.json`
+and `114223Z-authoritative-dnssec.json`. No run was void (0 of 21 each).
+
+Saturation, thousands of queries a second, medians (range) of 3; CPU µs a query (user) at saturation:
+
+| Run (load at start) | Knot | NSD | `dedensd` | `dedensd` / Knot |
+|---|---|---|---|---|
+| `authoritative`, 1 core (2.8) | 96.3 (93.5-102.2), 6.6 (0.9) | 88.6 (85.3-97.0), 7.4 (0.9) | 70.9 (67.1-73.4), 10.7 (4.5) | 0.74 |
+| `authoritative-dnssec`, 1 core (2.9) | 92.0 (91.5-98.4), 7.2 (1.4) | 87.2 (85.5-89.5), 8.0 (1.5) | 64.6 (64.6-65.7), 11.9 (5.4) | 0.70 |
+| `authoritative`, 2 cores (1.0) | 153.2 (148.7-154.7), 7.9 (1.1) | 155.2 (149.7-158.6), 8.6 (1.2) | 115.2 (94.6-116.0), 12.2 (5.0) | 0.75 |
+| `authoritative-dnssec`, 2 cores (1.2) | 148.1 (122.5-158.7), 8.5 (1.6) | 147.5 (142.0-150.8), 9.2 (1.6) | 120.7 (105.0-123.7), 12.9 (5.6) | 0.82 |
+
+- At the common rate (35 473 q/s at 1 core, 32 293 signed): CPU µs a query Knot 10.8 (user 1.4), NSD 10.7 (1.4),
+  `dedensd` 14.7 (4.9); signed 12.1 (2.0), 11.4 (1.9), 15.7 (5.7). Latency average / p99 / p99.9, ms: Knot 0.05 /
+  0.35 / 2.24, NSD 0.06 / 0.54 / 2.17, `dedensd` 0.06 / 0.53 / 2.11; at half its own rate `dedensd` 0.10 / 1.34 /
+  4.03 against Knot's 0.06 / 0.50 / 1.57. At 2 cores (57 609 q/s) `dedensd`'s run had 1.14 / 11.0 / 15.4 ms where its
+  half-rate runs, at the same rate, had 0.13 / 2.17 / 8.45: one run, not repeated.
+- The gap is user time: `dedensd` spends 3.5 to 4 µs a query more than Knot in user space and no more in the kernel.
+  At 1 core the cgroup sees `dedensd` busy 0.76 of its core and Knot and NSD 0.55 to 0.60, the rest the loopback's
+  softirq work; at 2 cores the loader has 2 cores at 72 to 75 % and Knot's and NSD's rates are floors (they are not
+  busier than 0.57 of their cores), `dedensd`'s too at 0.67 to 0.76.
+- Knot and NSD lose about 1 300 queries a saturation run (0.08 %), `dedensd` none, as on the Mac.
+- Memory and start as on the Mac: MiB idle / loaded Knot 58 / 58, NSD 81-85 / 82-86, `dedensd` 225-226 / 95-99;
+  start 510-730 ms, 460-490 and 950-990.
+
+The noise, an A/A run (`DEDENS_SERVERS="knot dedensd dedensd"`: the mode needs Knot, the reference; 1 core, 3
+rounds, load 1.3 at the start, `2026-12-04T115040Z-authoritative.json`): the two `dedensd` 68.6 (68.1-73.6) and 71.1
+(70.5-71.6) thousand q/s, 1.04 apart in medians and 1.08 between two runs; Knot 99.1 (94.6-99.8), 1.03 from its
+first run's 96.3. A difference under 1.10 between two runs on this machine is noise, inside the 1.15 the
+speed-up's steps hold a gain to.
+
+### Where `dedensd`'s time goes against Knot's (step 00)
+
+Each server alone on core 0 at a fixed 30 000 q/s, 20 s, the loader on cores 1-3 (`dnsperf -T 3 -c 8 -q 500`, the
+mode's corpus), CPU from the container's cgroup; then `perf stat` and `perf trace -s` on the process and `perf record
+-F 999 -C 0` (D138: sampled), from a privileged container of Fedora 44's `perf` for this kernel, the host's sysctls
+untouched. `dedensd` built as `DEDENS_PERF` builds it (line tables, symbols) plus `-C force-frame-pointers=yes`,
+unwound by frame pointer: DWARF unwinding lost most of its Rust frames. The VM traps PMU writes, so `perf stat`'s
+task-clock is inflated; the cgroup is the CPU.
+
+| A query, 30 000 q/s, 1 core | Knot | `dedensd` | Knot, DO | `dedensd`, DO |
+|---|---|---|---|---|
+| user, µs | 0.76 | 5.83 | 1.65 | 6.59 |
+| system, µs | 10.32 | 8.76 | 9.66 | 9.63 |
+| syscalls (`perf trace`) | 1.11: `recvmmsg`, `sendmmsg`, `epoll_wait`, 2.7 queries a batch | 1.07: a `sendto` a reply (D123), 0.07 `io_uring_enter` (multishot receive) | 1.12 | 0.94 |
+| context switches | 0.29 | 0.20 | 0.29 | 0.15 |
+
+The whole gap is user time, 5.1 µs (4.9 with DO); `dedensd`'s kernel time is lower than Knot's. Two thirds of the
+core's busy samples are the kernel for both: the send (`udp_sendmsg` and the loopback delivery, about half), the
+host's nftables rules (9 to 12 %) and audit (2 to 4 %), which any server on this machine pays.
+
+`dedensd`'s user time by group, inclusive share of the core's busy samples (1 % about 0.19 µs a query), without DO:
+
+| Group | Share | µs a query | Functions |
+|---|---|---|---|
+| decode | 0.3 % | 0.06 | `Query::read` |
+| zone choice | 0.8 % | 0.15 | `Authoritative::holder` |
+| zone lookup | 12.9 % | 2.4 | `Zone::answer`: `locate`'s one to three bisections, the wildcard's 0.9 % |
+| answer building | 11.0 % | 2.1 | `Answer::fill`: `reply::additional` 9.6 % (a `Zone::find` a host 6.1 %), `reply::records` 2.1 % (`RData::decode` 1.2 %), `Vec` growth 1.3 % |
+| encoding, compression | 5.4 % | 1.0 | `Message::encode_into` 4.3 %, of which `put_name_found` 1.6 % and `suffix_hashes` 0.4 % |
+| allocation | about 2 % | 0.4 | mimalloc, within the groups above |
+| runtime | about 1.7 % | 0.3 | the UDP loop and the executor |
+| `Name::cmp`, across the groups | 16.9 % | 3.2 | `root_first`'s fill and reverse of label arrays 10.8 %, `labels().nth(SHORT)` 2.1 %, the comparison 1.3 %; called by the bisections of `locate` and of the glue |
+
+With DO: `Name::cmp` 17.1 %, `Zone::answer` 12.1, `additional` 8.9, encoding 6.1, proofs 1.3 (`prove_no_name`).
+Knot's user code, for scale, is 13 % of its core's samples in all: `ns_find_branch` 1.8 %, `process_query_put_rr`
+1.3, `zone_tree_get_less_or_equal` 0.6 (its trie on `knot_dname_lf` keys), `compr_put_dname` 0.5.
+
+Allocations a query, divan's `AllocProfiler` (`crates/dedens-bench`, `server` and `zone`, Apple M5): a host's A 2
+(352 B), an MX with its additional 4, an NXDOMAIN 2, a root referral 17 (5 of them growths); with DO 6 to 8, a
+signed referral 21.
+
+What this points to, by expected gain: name comparison (`docs/TODECIDE.md`'s two leads, a canonical lookup key per
+node and a cheaper `Name::cmp`: 3.2 µs on names of 2 to 4 labels, not only on long ones), the hosts' addresses found
+at load instead of a bisection each per query (1.8 µs with the root's referrals), the closest encloser without a
+second bisection, then the allocations of a reply. Compression, decoding and the pipeline are each under 6 %.

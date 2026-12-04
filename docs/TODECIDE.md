@@ -349,12 +349,15 @@ Open questions, each with its proposed default. Once answered, record the outcom
   is converted once. `Name::cmp` reads both names label by label from the wire form, leaf first, so each of the 17
   comparisons of a bisection scans every label of both: names of more than 100 labels cost 5-60 µs (a deep cut
   6 µs, a DNAME that grows 57 µs) against 1 µs for a short one. The key costs about the name's length in memory per
-  node. Default: keep the bisection as it is; alternative: the keys, when a bench of `dedensd` shows long names.
+  node. Default: keep the bisection as it is; alternative: the keys. The bench machine's profile (`docs/benchmarks.md`,
+  "Where `dedensd`'s time goes against Knot's") shows `Name::cmp` at 17 % of the server's core, 55 % of its user
+  time, on names of 2 to 4 labels: the keys are wanted for short names too.
 - A cheaper `Name::cmp` (D206): reading the label offsets of both names into `[u8; 128]` arrays from the flat wire
   form instead of two `[&[u8]; MAX_LABELS]` arrays and the `labels().nth(SHORT)` scans measured 30% less on short
   names (NXDOMAIN 1.04 → 0.71 µs, wildcard 783 → 567 ns) and 10-20% less on long ones (growth 57 → 48 µs);
   `Packed` names would keep the old code. Default: a separate performance change, with its own bench; it also helps the keys above
-  when they are not built.
+  when they are not built. The profile above puts the fill and reverse of the arrays and the `nth(SHORT)` scans at 12
+  of `Name::cmp`'s 17 %.
 - An NSEC3 owner deeper than one label below the apex (D206): RFC 5155 §3 and §7.1 put the hash as a single label
   under the zone name, and the load warns (`WarningKind::Nsec3Owner`) of any other. Knot keeps every NSEC3 record in
   a tree of its own, whatever the owner; dedens marks only the node that holds them, so an empty non-terminal that
@@ -637,9 +640,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
 - The authoritative stage's speed (D213, step 11): on one core `dedensd` answers at a third to six tenths of the rate of Knot and
   NSD (`docs/benchmarks.md`, "Authoritative service against Knot and NSD") and spends 2 to 3 times their CPU a query,
   mostly in user time, and its peak memory while loading the 268 000-record signed zone is almost three times its
-  steady state. Not profiled: the step measures. Default: as is. Alternative: profile `serve_authoritative` and
-  the load under the `dnsperf` run (UDP path, `Zone::answer`'s allocations, the `Vec`s of the load), then a step with
-  its own bench, as D183 did.
+  steady state. On the bench machine (step 00 of the speed-up) the ratio is 0.70 to 0.82 and the gap is user time
+  alone, 5 µs a query: name comparison 3.2, the glue's bisections 1.2, allocations 0.4; the kernel side is cheaper
+  than Knot's. Default: as is. Alternative: the speed-up phase's steps, the ranking of `docs/benchmarks.md`. The
+  load's peak memory is not profiled yet.
 - A DNAME has no text form in `dedens-proto` (`crates/dedens-proto/src/text/mod.rs`): a zone file with one fails
   ("write its RDATA as \# length hex"), so the bench's generated zone writes the generic form, and Knot's or NSD's
   signed zone files, which use the mnemonic, cannot be loaded as they are. Default: as is. Alternative: a text form
