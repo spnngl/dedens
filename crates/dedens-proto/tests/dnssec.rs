@@ -4,14 +4,19 @@
 //! - RFC 5155: NSEC3 (§3) and NSEC3PARAM (§4) records, with the example zone of Appendix A.
 //! - RFC 7344 §3: CDS and CDNSKEY records, with the delete form of RFC 8078 §4.
 
+use std::cmp::Ordering;
 use std::fs;
+use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
 
 use dedens_proto::rdata::{
     Dnskey, Nsec3, Nsec3Error, Nsec3Param, RData, TypeBitmap, TypeBitmapError,
 };
 use dedens_proto::{
-    DigestType, Nsec3HashAlgorithm, Record, RecordType, SecAlgorithm, ZoneEntry, ZoneReader,
+    Class, DigestType, MAX_NAME_LEN, Message, Name, Nsec3HashAlgorithm, Question, Record,
+    RecordType, SecAlgorithm, Ttl, ZoneEntry, ZoneReader,
 };
+use proptest::prelude::*;
 
 use crate::util::{decode_record, encode_record, rdata_wire, record_wire};
 
@@ -367,6 +372,99 @@ fn s5_3_algorithm_and_digest_type_are_read_by_name_or_number() {
     assert!(by_name.to_string().ends_with("DS\t1 5 1 aa"));
     let unknown = parse("a. 60 DS 1 200 200 AA");
     round_trips(&unknown);
+}
+
+/// A label byte: letters of both cases, the bytes beside them, and bytes text escapes, so that the labels of two
+/// names often match, differ in case only, or one is a prefix of the other.
+fn label_byte() -> impl Strategy<Value = u8> {
+    prop::sample::select(b"aAbBzZ@[`{.\\*\x00\x7f\x80\xff".as_slice())
+}
+
+/// Labels of 1 to 63 bytes, mostly short.
+fn labels(count: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Vec<u8>>> {
+    let label = prop_oneof![
+        3 => prop::collection::vec(label_byte(), 1..=2),
+        1 => prop::collection::vec(label_byte(), 1..=63),
+    ];
+    prop::collection::vec(label, count)
+}
+
+/// The name of the labels, the first ones dropped to fit 255 bytes: up to the limits of RFC 1035 §2.3.4.
+fn fitted(labels: &[Vec<u8>]) -> Name<'static> {
+    let mut len = 1;
+    let kept = labels
+        .iter()
+        .rev()
+        .take_while(|label| {
+            len += label.len() + 1;
+            len <= MAX_NAME_LEN
+        })
+        .count();
+    Name::from_labels(labels[labels.len() - kept..].iter().map(Vec::as_slice)).expect("fits")
+}
+
+/// Two names of a few labels of their own over a common suffix of up to 127 labels, written in another case in
+/// the second: the root, prefixes, case and the longest names.
+fn related() -> impl Strategy<Value = (Name<'static>, Name<'static>)> {
+    (labels(0..=3), labels(0..=3), labels(0..=127), any::<u128>()).prop_map(
+        |(ours, theirs, shared, flips)| {
+            let flipped = shared.iter().enumerate().map(|(i, label)| {
+                let flip = flips >> (i % 128) & 1 == 1;
+                label
+                    .iter()
+                    .map(|&b| {
+                        if flip && b.is_ascii_alphabetic() {
+                            b ^ 0x20
+                        } else {
+                            b
+                        }
+                    })
+                    .collect()
+            });
+            let a = fitted(&[ours, shared.clone()].concat());
+            let b = fitted(&theirs.into_iter().chain(flipped).collect::<Vec<_>>());
+            (a, b)
+        },
+    )
+}
+
+/// The labels from the root, lowercased: compared as sequences of unsigned bytes, RFC 4034 §6.1's order, the
+/// way `Name::cmp` did before it read label offsets (D204).
+fn root_first(name: &Name<'_>) -> Vec<Vec<u8>> {
+    let mut labels: Vec<_> = name.labels().map(<[u8]>::to_ascii_lowercase).collect();
+    labels.reverse();
+    labels
+}
+
+/// A message asking for `a` and answering with `b`, which the encoder compresses against `a`: decoded, `b` is
+/// read through pointers.
+fn encoded(a: &Name<'static>, b: &Name<'static>) -> Vec<u8> {
+    let mut message = Message::query(1, Question::new(a.clone(), RecordType::A));
+    let ttl = Ttl::new(60).expect("in range");
+    let rdata = RData::A(Ipv4Addr::LOCALHOST);
+    message.answer = vec![Record::new(b.clone(), Class::IN, ttl, &rdata)];
+    message.to_vec().expect("encodes")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    /// §6.1: `Ord` of `Name` is the order of the labels from the root, lowercased, and `shared_labels` the
+    /// labels they share from the root, whatever the names' case, depth and form.
+    #[test]
+    fn s6_1_names_order_as_their_labels_from_the_root((a, b) in related()) {
+        let wire = encoded(&a, &b);
+        let message = Message::decode(&wire).expect("decodes").message;
+        let (flat, packed) = (&message.questions[0].name, &message.answer[0].name);
+        for (x, y) in [(&a, &b), (&b, &a), (&a, &a), (flat, packed), (packed, &a), (packed, packed)] {
+            let (ours, theirs) = (root_first(x), root_first(y));
+            let expected = ours.cmp(&theirs);
+            prop_assert_eq!(x.cmp(y), expected, "{} against {}", x, y);
+            prop_assert_eq!(x == y, expected == Ordering::Equal);
+            let shared = ours.iter().zip(&theirs).take_while(|(l, r)| l == r).count();
+            prop_assert_eq!(x.shared_labels(y), shared, "{} against {}", x, y);
+        }
+    }
 }
 
 // --- RFC 5155 ---

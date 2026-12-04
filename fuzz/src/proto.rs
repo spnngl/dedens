@@ -148,7 +148,7 @@ fn as_dedens_reads(mut message: HickoryMessage) -> HickoryMessage {
 }
 
 /// A domain name in presentation format: what reads displays as text that reads back to the same name, byte for
-/// byte.
+/// byte, and sorts after each of its ancestors, whose labels it shares (RFC 4034 §6.1).
 ///
 /// # Panics
 ///
@@ -171,6 +171,12 @@ pub fn parse_name(data: &[u8]) {
         format!("{name:?}"),
         "`{shown}` from `{text}`"
     );
+    assert!(again.cmp(&name).is_eq(), "`{shown}` from `{text}`");
+    for depth in 0..name.label_count() {
+        let ancestor = name.ancestor(depth);
+        assert!(ancestor < name, "`{ancestor}` before `{shown}`");
+        assert_eq!(name.shared_labels(&ancestor), depth, "`{shown}`");
+    }
 }
 
 /// A zone file: every record it yields is written as text and read back to the same record, names byte for

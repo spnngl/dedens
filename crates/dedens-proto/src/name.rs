@@ -27,10 +27,6 @@ pub const MAX_LABELS: usize = MAX_NAME_LEN / 2;
 #[cfg_attr(verus_only, verus_verify)]
 const MAX_POINTERS: usize = MAX_LABELS;
 
-/// Labels the canonical comparison buffers on the stack for most names: the `www.example.co.uk.` shapes, with room
-/// to spare. A longer name takes the buffers of `MAX_LABELS`.
-const SHORT: usize = 8;
-
 /// A label that cannot be part of a [`Name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -241,34 +237,35 @@ impl<'a> Name<'a> {
     /// How many labels, counted from the root, this name and `other` share, whatever the case.
     #[must_use]
     pub fn shared_labels(&self, other: &Name<'_>) -> usize {
-        if self.labels().nth(SHORT).is_none() && other.labels().nth(SHORT).is_none() {
-            self.shared_within::<SHORT>(other)
+        self.root_first(other, |a, b| {
+            a.zip(b)
+                .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+                .count()
+        })
+    }
+
+    /// `f` of the labels of this name and of `other`, each from the root: the order canonical comparison walks
+    /// them in. A name stored uncompressed is read where it is, one with pointers from a copy.
+    fn root_first<R>(
+        &self,
+        other: &Name<'_>,
+        f: impl FnOnce(RootFirst<'_>, RootFirst<'_>) -> R,
+    ) -> R {
+        // Assigned only for a name with pointers: zeroing a buffer costs as much as the comparison.
+        let (mut ours, mut theirs);
+        let a = if let Some(wire) = self.flat() {
+            wire
         } else {
-            self.shared_within::<MAX_LABELS>(other)
-        }
-    }
-
-    /// [`Name::shared_labels`] of two names of at most `N` labels.
-    fn shared_within<const N: usize>(&self, other: &Name<'_>) -> usize {
-        let (mut a, mut b) = ([&[][..]; N], [&[][..]; N]);
-        let (a, b) = (self.root_first(&mut a), other.root_first(&mut b));
-        a.iter()
-            .zip(b)
-            .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
-            .count()
-    }
-
-    /// The labels written into `buf`, least specific first: the order canonical comparison walks them in. A name
-    /// of more labels than `N` is cut: callers check the count.
-    fn root_first<'b, const N: usize>(&'b self, buf: &'b mut [&'b [u8]; N]) -> &'b [&'b [u8]] {
-        let mut count = 0;
-        for (slot, label) in buf.iter_mut().zip(self.labels()) {
-            *slot = label;
-            count += 1;
-        }
-        let labels = buf.get_mut(..count).unwrap_or_default();
-        labels.reverse();
-        labels
+            ours = [0; MAX_NAME_LEN];
+            self.to_wire(&mut ours)
+        };
+        let b = if let Some(wire) = other.flat() {
+            wire
+        } else {
+            theirs = [0; MAX_NAME_LEN];
+            other.to_wire(&mut theirs)
+        };
+        f(RootFirst::new(a), RootFirst::new(b))
     }
 
     /// The same name, owning its bytes.
@@ -835,36 +832,73 @@ impl Eq for Name<'_> {}
 /// that runs out of labels first. It agrees with [`Eq`]: names equal whatever the case compare equal.
 impl Ord for Name<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Most names have a few labels: a small buffer, as filling one of `MAX_LABELS` costs more than the
-        // comparison (a map of 100 000 names, D204).
-        if self.labels().nth(SHORT).is_none() && other.labels().nth(SHORT).is_none() {
-            self.cmp_within::<SHORT>(other)
-        } else {
-            self.cmp_within::<MAX_LABELS>(other)
-        }
+        self.root_first(other, |a, b| {
+            let depths = a.len().cmp(&b.len());
+            a.zip(b)
+                .map(|(x, y)| canonical_label(x, y))
+                .find(|ord| ord.is_ne())
+                .unwrap_or(depths)
+        })
     }
 }
 
-impl Name<'_> {
-    /// Canonical order of two names of at most `N` labels.
-    fn cmp_within<const N: usize>(&self, other: &Self) -> Ordering {
-        let (mut a, mut b) = ([&[][..]; N], [&[][..]; N]);
-        let (a, b) = (self.root_first(&mut a), other.root_first(&mut b));
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| {
-                if x == y {
-                    Ordering::Equal
-                } else {
-                    x.iter()
-                        .map(u8::to_ascii_lowercase)
-                        .cmp(y.iter().map(u8::to_ascii_lowercase))
-                }
-            })
-            .find(|ord| ord.is_ne())
-            .unwrap_or_else(|| a.len().cmp(&b.len()))
+/// Order of two labels as lowercase unsigned bytes (RFC 4034 §6.1): bytes that are equal need no lowercasing, and
+/// labels of one name nearly always differ from another's at their first byte or not at all.
+fn canonical_label(a: &[u8], b: &[u8]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// The labels of an uncompressed wire form from the root, read through the offset of each.
+struct RootFirst<'w> {
+    wire: &'w [u8],
+    /// Offset of each label's length byte, most specific first; the first `left` are still to read. A byte
+    /// each, as a wire form is at most 255 bytes: the array costs as little to clear as it can.
+    starts: [u8; MAX_LABELS],
+    left: usize,
+}
+
+impl<'w> RootFirst<'w> {
+    fn new(wire: &'w [u8]) -> Self {
+        let mut starts = [0; MAX_LABELS];
+        let mut left = 0;
+        let mut at = 0;
+        while let Some(&len) = wire.get(at)
+            && len != 0
+            && let Some(slot) = starts.get_mut(left)
+            && let Ok(start) = u8::try_from(at)
+        {
+            *slot = start;
+            left += 1;
+            at += 1 + usize::from(len);
+        }
+        Self { wire, starts, left }
     }
 }
+
+impl<'w> Iterator for RootFirst<'w> {
+    type Item = &'w [u8];
+
+    fn next(&mut self) -> Option<&'w [u8]> {
+        self.left = self.left.checked_sub(1)?;
+        let start = usize::from(*self.starts.get(self.left)?) + 1;
+        let len = usize::from(*self.wire.get(start - 1)?);
+        self.wire.get(start..start + len)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl ExactSizeIterator for RootFirst<'_> {}
 
 impl PartialOrd for Name<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -1094,20 +1128,19 @@ mod tests {
     }
 
     #[test]
-    fn names_of_more_labels_than_the_short_buffers_order_the_same() {
-        // Above `SHORT` labels, alone or against a short name.
+    fn deep_names_order_from_the_root() {
         let deep = parse("a.b.c.d.e.f.g.h.i.example.");
         let deeper = parse("b.b.c.d.e.f.g.h.i.example.");
         assert_eq!(deep.label_count(), 10);
         assert!(deep < deeper);
         assert!(parse("example.") < deep);
         assert!(deep < parse("z.example."));
-        assert!(deep.ancestor(SHORT) < deep);
+        assert!(deep.ancestor(8) < deep);
         assert_eq!(deep.cmp(&deep.clone()), Ordering::Equal);
     }
 
     #[test]
-    fn names_of_more_labels_than_the_short_buffers_share_labels_from_the_root() {
+    fn deep_names_share_labels_from_the_root() {
         let deep = parse("a.b.c.d.e.f.g.h.i.example.");
         let short = parse("x.i.EXAMPLE.");
         assert_eq!(deep.shared_labels(&short), 2);

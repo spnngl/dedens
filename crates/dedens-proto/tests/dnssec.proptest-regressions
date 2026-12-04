@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 59b306f732f21f1022c19e7f8f286624172ac12dd1a6742e82336f949477d7d2 # shrinks to (a, b) = (Name(a.), Name(A.))
