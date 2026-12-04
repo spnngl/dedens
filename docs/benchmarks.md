@@ -1054,8 +1054,8 @@ bench:
 - Left: the root referral's allocations (the message's `Vec`s grow by push), and the `Name` order, whose comparison
   is most of a lookup: names of more than 100 labels take 5-60 µs, 17 comparisons each scanning every label of both
   names, the wire form being leaf-first. The cheaper `Name::cmp` (offsets in `[u8; 127]` arrays) is done, "`Name::cmp`
-  from label offsets (step 01)" below; a canonical key per node, as Knot's, would stop at the first differing byte:
-  `docs/TODECIDE.md`.
+  from label offsets (step 01)" below, and the bisections now compare a canonical key per node, as Knot's, which
+  stops at the first differing byte: "A lookup key per node (step 02)" below.
 
 ### Answering with DO (D209)
 
@@ -2775,7 +2775,8 @@ Saturation, thousands of queries a second, medians (range) of 3; CPU µs a query
   busier than 0.57 of their cores), `dedensd`'s too at 0.67 to 0.76.
 - Knot and NSD lose about 1 300 queries a saturation run (0.08 %), `dedensd` none, as on the Mac.
 - Memory and start as on the Mac: MiB idle / loaded Knot 58 / 58, NSD 81-85 / 82-86, `dedensd` 225-226 / 95-99;
-  start 510-730 ms, 460-490 and 950-990.
+  start 510-730 ms, 460-490 and 950-990. Since step 02's lookup keys, `dedensd` 229 / 95, 5 MB more for the signed
+  `big.example.` ("A lookup key per node" below).
 
 The noise, an A/A run (`DEDENS_SERVERS="knot dedensd dedensd"`: the mode needs Knot, the reference; 1 core, 3
 rounds, load 1.3 at the start, `2026-12-04T115040Z-authoritative.json`): the two `dedensd` 68.6 (68.1-73.6) and 71.1
@@ -2870,3 +2871,56 @@ The rates move inside the A/A noise (1.10): `dedensd` 1.02 and 1.03 faster, its 
 a query at the common rate drops by 1.0 and 1.6 µs where Knot's moves by 0.3 and 0.4, the 1.2 to 1.8 µs step 00's
 profile put on the fill and reverse; the saturation rates do not show it beyond the noise. Kept for the CPU a query
 and the micro-benches, whose rounds agree.
+
+### A lookup key per node (step 02)
+
+D206's bisections compare byte strings: each node's lookup key (`Name::key`: the labels from the root, lowercased,
+each ended by a 0 byte, the bytes 0 and 1 escaped), one buffer for the zone built by `Builder::finish`, and the
+name asked keyed once a step, its closest encloser's key and its wildcard's slices of that key. `Name::cmp`, step
+01's, is left to the load's sort.
+
+Micro-benches on the bench machine as for step 01, `main` (`d6d52ffb`) against the step, two interleaved rounds,
+load 1.2 to 1.6:
+
+| Bench | `main` | Step 02 |
+|---|---|---|
+| `name_key` short / long (102 labels) / with pointers | none | 24 / 162 / 24-25 ns |
+| `lookup_sorted_vec` (100 000 names) | 450-475 ns | 113-115 ns |
+| `answer_zone` `h4000.example.` / `nothing.example.` (NXDOMAIN) / `www.h4002.example.` (CNAME) | 0.51-0.71 / 1.48-1.49 / 1.19-1.21 µs | 0.17 / 0.25-0.26 / 0.51-0.54 µs |
+| `answer_zone` `deep` / `deep_cut` / `long` / `growth` | 5.8 / 7.8-7.9 / 12.7 / 83-89 µs | 1.06 / 1.34 / 1.51 / 36 µs |
+| `reply_zone` `h4000.example.` / `nothing.example.` / `growth` | 669 ns / 1.77 µs / 103-106 µs | 349-359 ns / 549-559 ns / 55 µs |
+| `reply_mx` `mx-auth` / `mx-cut` / `mx-many` | 91-93 / 622-633 / 32 µs | 65 / 172-173 / 32 µs |
+| `reply_ptr` `ptr` / `ptr_missing` | 1.72-2.43 / 1.62-2.26 µs | 0.89 / 0.63-0.69 µs |
+| `reply_root` `nothing.invalid.` / `root_long` / `www.example.com.` | 1.01-1.03 / 4.4-4.5 / 11.1-11.2 µs | 0.46 / 1.19-1.20 / 6.3-6.4 µs |
+| `reply_signed` DO `nsec3_nxdomain` / `root_nsec_nxdomain` / `root_ds_referral` | 2.25 / 2.18-2.20 / 11.4-11.7 µs | 1.48 / 1.14-1.15 / 6.6-6.8 µs |
+| `load_dedens` / `load_nsec3` / `apply_nsec3` / `update_dedens` | 194-197 / 485-491 / 375-379 / 125 ms | 202-203 / 495 / 385-387 / 131-132 ms |
+
+A key costs a pass over the name (24 ns for 2 labels against 31 for one `Name::cmp`); then each of a bisection's
+17 comparisons is a `memcmp` stopping at the first byte that differs, where `Name::cmp` paired every label. The
+load takes 1 to 5 % more: the keys written after the nodes are sorted.
+
+End to end, `just bench-compare <mode> 1` as before, `main` then the step (`2026-12-04T185525Z-authoritative.json`,
+`192835Z-authoritative-dnssec.json`, `194011Z-authoritative-dnssec.json`, `194706Z-authoritative.json`):
+
+| Run (load at start) | Knot | NSD | `dedensd` | `dedensd` / Knot | CPU µs, Knot / `dedensd` (user) |
+|---|---|---|---|---|---|
+| `authoritative`, `main` (1.0) | 104.7 (102.7-106.1) | 92.3 | 73.0 (68.0-75.4) | 0.70 | 9.8 / 13.8 (4.4) |
+| `authoritative`, step 02 (3.6) | 99.8 (91.4-104.4) | 89.6 | 81.6 (80.7-86.1) | 0.82 | 10.4 / 11.9 (3.0) |
+| `authoritative-dnssec`, `main` (1.4) | 90.4 (88.3-91.9) | 87.3 | 66.1 (59.8-66.5) | 0.73 | 11.2 / 15.6 (5.5) |
+| `authoritative-dnssec`, step 02 (2.4) | 95.5 (94.9-96.1) | 83.5 | 75.1 (74.6-77.7) | 0.79 | 11.4 / 13.4 (3.8) |
+
+`dedensd`'s rate rises 1.12 and 1.14 times, its ranges apart from `main`'s, and its CPU a query at the common rate
+drops by 1.9 and 2.2 µs (user 1.4 and 1.6) where Knot's moves by 0.6 and 0.2: past the A/A noise (1.10), rounds
+agreeing.
+
+Profile at 30 000 q/s as step 00's (`dedensd` alone on core 0, 20 s, frame pointers; the cgroup's user and system
+split is sampled by tick, so the user code's share is taken from `perf`'s samples): CPU a query 14.4 µs on `main`
+(`dedensd`'s own code 31 % of the core's samples, 4.4 µs), 12.4 µs with the step (23 %, 2.9 µs). `Name::cmp`, 16 % of
+the samples on `main` (2.3 µs), is gone from the profile; `memcmp` takes 2.7 % and `Zone::answer` 3.2 % inclusive
+(12.1 % on `main`). The binary links musl, whose `memcmp` reads a byte at a time.
+
+Memory, a `dedensd` started on one zone (3 starts each, the RSS once it listens, its peak the same): the root zone
+25.9 → 26.1-26.3 MB, the signed `big.example.` (268 362 records) 228.4-228.6 → 233.4 MB, 2.2 % more; the unsigned
+`big.example.` the harness keeps is the signer's input, its DNAMEs in text form, which `dedensd` reads only in the
+generic form (`crates/dedens-bench/AGENTS.md`), so `load_dedens`'s allocation profile stands for 100 000 records: the same peak (48.21 MB), 0.47 MB
+more allocated and kept (54.62 → 55.09 MB). In the harness, MiB idle / loaded 226 / 95 → 229 / 95.

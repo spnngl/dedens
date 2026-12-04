@@ -344,15 +344,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
 - A wildcard that is a delegation (`*.a NS ns.x.`, D206): dedens refers, as Knot; RFC 4592 §4.2 leaves a wildcard
   owning NS undefined (§4.2.1's discarded notions include treating it as data). Default: refer; alternative: answer
   NS data as for any type.
-- A canonical lookup key per node (D206, `docs/benchmarks.md`): Knot's `knot_dname_lf`, the labels root-first and
-  lowercased, so that the bisection compares with `memcmp`, stops at the first byte that differs, and the name asked
-  is converted once. `Name::cmp` reads both names label by label from the wire form, leaf first, so each of the 17
-  comparisons of a bisection scans every label of both: names of more than 100 labels cost 5-60 µs (a deep cut
-  6 µs, a DNAME that grows 57 µs) against 1 µs for a short one. The key costs about the name's length in memory per
-  node. Default: keep the bisection as it is; alternative: the keys. The bench machine's profile (`docs/benchmarks.md`,
-  "Where `dedensd`'s time goes against Knot's") shows `Name::cmp` at 17 % of the server's core, 55 % of its user
-  time, on names of 2 to 4 labels: the keys are wanted for short names too. That profile predates the cheaper
-  `Name::cmp` (D204, step 01 of the speed-up), which reads label offsets instead of filling and reversing arrays.
 - An NSEC3 owner deeper than one label below the apex (D206): RFC 5155 §3 and §7.1 put the hash as a single label
   under the zone name, and the load warns (`WarningKind::Nsec3Owner`) of any other. Knot keeps every NSEC3 record in
   a tree of its own, whatever the owner; dedens marks only the node that holds them, so an empty non-terminal that
