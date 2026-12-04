@@ -2332,7 +2332,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   reader hands it back to the caller); the journal's file is D207's. Layout: a sorted `Vec` of names in canonical order (a `BTreeMap` first, D206) (`Name` orders so, RFC 4034 §6.1,
   moved from `denial`, which amends D74 where the order was private), each `Node` with its `RRset`s by type, RDATA
   already wire bytes, the RRSIGs apart by the type they cover, a `Kind` (authoritative, delegation point, occluded,
-  empty non-terminal) and the wildcard and DNAME owner marks. Every ancestor of a name down to the apex is a node
+  empty non-terminal) and the wildcard and DNAME owner marks; beside the nodes, each one's lookup key, which the
+  searches compare (D206). Every ancestor of a name down to the apex is a node
   (RFC 4592 §2.2.2). An `RRset` has one TTL and its duplicates merged. A sequence and not a trie: answering needs a
   lookup and a predecessor in canonical order (NSEC), which a sorted sequence gives; D206 replaced the first
   layout, a `BTreeMap`, by a `Vec`, measured.
@@ -2362,7 +2363,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     any lowercasing; a name with pointers is walked in place, both names' labels counted then paired leaf first at
     the same depth, the last pair that differs ordering them. It replaced arrays of label slices filled then
     reversed, 8 for short names, which cost the bisections most of their time (`docs/benchmarks.md`). The old order
-    is the oracle of a property test (`crates/dedens-proto/tests/dnssec.rs`).
+    is the oracle of a property test (`crates/dedens-proto/tests/dnssec.rs`). The load sorts with it; a loaded
+    zone's searches compare keys instead (D206, step 02).
   - Test data: the RFC example zones of `testdata/zones/` (RFC 1035 §5.3 with its `$INCLUDE`, RFC 4035 and RFC 5155
     appendix A), each refused in a broken variant by the check naming it. `every_type.zone`, the fuzzing seed, is not
     a zone for the loader: it holds records of the classes CH, HS and CLASS32 and a name outside the zone, so the
@@ -2509,10 +2511,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the node before it (the apex, the first node, without a second bisection; the node before itself when it is the
     ancestor), and that node's kind says whether a cut is above the name: the cut of an `Occluded` node, or the node
     itself when a delegation or a DNAME owner. The cut is the outermost: the names below it answer as it does, a
-    delegation a referral and a DNAME the synthesis (RFC 6672 §2.4: data below a DNAME is occluded). The time is
-    that of a bisection of names of the length asked, 17 comparisons of up to 127 labels, with nothing allocated: a
-    client picks the length, and a walk from the apex that looked up each ancestor of a name cost 120 bisections for
-    120 labels, 490 µs (`docs/benchmarks.md`). A node that holds only NSEC3 records and has no node below it
+    delegation a referral and a DNAME the synthesis (RFC 6672 §2.4: data below a DNAME is occluded). The
+    bisections compare lookup keys (Layout), the name asked keyed once a step, its closest encloser's key and its
+    wildcard's slices of it; the time is that of the key, made in one pass over the name, and 17 `memcmp` of up to
+    504 bytes, with nothing allocated: a client picks the length, and a walk from the apex that looked up each
+    ancestor of a name cost 120 bisections for 120 labels, 490 µs (`docs/benchmarks.md`). A node that holds only NSEC3 records and has no node below it
     is no name (RFC 5155 §7.2.8: the server acts as if its owner did not exist; Knot keeps NSEC3 records in a tree
     of their own, so its main tree has none): the builder marks it (`Node::is_proof_only`), asked for it is absent,
     and as the closest encloser of a name below it, its parent takes its place, with no more bisection when the
@@ -2570,6 +2573,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     with a name of the query's lifetime ties the node it returns to that lifetime, and the answer must keep it for the
     zone's. Cost (`lookup_*` in `benches/zone.rs`, 100 000-record zone, one name): 215 ns against 196 ns for the
     map, 10% more; a load of 63 ms and 47 MB is the same. The predecessor in canonical order is the previous index.
+    Each node has a lookup key (`Name::key`, step 02 of the authoritative speed-up): its labels from the root,
+    lowercased, each ended by a 0 byte, the bytes 0 and 1 escaped as `1 1` and `1 2`, so `memcmp` of two keys is
+    RFC 4034 §6.1's order, stopping at the first byte that differs. `Name::cmp` pairs labels to compare them and
+    lowercases bytes that differ; it was most of a lookup. The keys are one buffer and an offset per node
+    (`Keys`), built by `Builder::finish` with the nodes, so a load, `Zone::apply` (D207), UPDATE (D216) and a
+    secondary's transfers (D215) keep them in step. Gain on the bench machine: lookups 2 to 8 times faster, 1.9 to
+    2.2 µs less CPU a query, 1.12 to 1.14 times the rate; cost: 2.2 % more memory for the signed 268 362 records
+    (5 MB), loads 1 to 5 % slower (`docs/benchmarks.md`). Proof: the §6.1
+    property test (`crates/dedens-proto/tests/dnssec.rs`) checks the keys' order with case, bytes 0 to 3 in labels,
+    the root, 255-byte names and 127 labels; the answer tests and Knot's captures are unchanged.
+    Rejected: Knot's `knot_dname_lf` as it is (its 0 byte ending a label is not escaped, so `a\000.` sorts before
+    `x.a.`, which canonical order puts first); keys of length-prefixed labels (`b` sorts before `ab` by `memcmp`);
+    a key boxed per node (an allocation more each, and a pointer to follow per comparison).
   - Test data: RFC 1034 §6.2 on the §6.1 root zone, RFC 4592 §2.2.1 and RFC 6672 §2.2, §6 examples
     (`crates/dedens-zone/tests/answer.rs`), and every answer captured from Knot and NSD for each zone of D203
     (`reference.rs`), by D203's rules (with DO too since D209), Knot's answer (NSD's
