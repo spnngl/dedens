@@ -35,7 +35,8 @@ D209); `src/lib.rs` says what each type is.
   closest encloser is the ancestor it shares the most labels with that node. `fn address_node` reads an occluded
   node's cut the same way, with no walk.
 - Every search of the nodes compares `Keys` (`keys.rs`), one per node in the nodes' order, never `Name::cmp`: the
-  name asked is keyed once (`Name::key`), and an ancestor or wildcard key is a slice of it, never a name rebuilt.
+  name asked is keyed once (`Name::key`); the closest encloser's key is a slice of it, and the wildcard's that slice
+  and `*\0`, never a name rebuilt. `Keys::new` asserts (debug builds) that the keys are in the nodes' order.
   `finish` builds the keys with the nodes, like `cut` and `Denial`; anything that moves nodes goes through `Builder`.
 - A node holding only NSEC3 records with no node below it is no name for `answer` (RFC 5155 §7.2.8): the builder
   marks it (`Node::is_proof_only`), it is absent when asked for and no wildcard source, and `locate` takes its
