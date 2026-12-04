@@ -2357,6 +2357,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (empty non-terminals count), records per `RRset` 100 and `RRset`s per name 100 (BIND's `max-records-per-type` and
     `max-types-per-name`; its `max-records` is unlimited), RDATA bytes 2^30, `$INCLUDE` depth 8 (Knot and BIND have
     no bound: a file that includes itself must end), errors reported 100, NSEC3 iterations 150 (D209).
+  - The comparison (`Name::cmp`, step 01 of the authoritative speed-up): two names stored uncompressed read their
+    labels root first through the offsets of their length bytes, a `[u8; 127]` array each, bytes compared before
+    any lowercasing; a name with pointers is walked in place, both names' labels counted then paired leaf first at
+    the same depth, the last pair that differs ordering them. It replaced arrays of label slices filled then
+    reversed, 8 for short names, which cost the bisections most of their time (`docs/benchmarks.md`). The old order
+    is the oracle of a property test (`crates/dedens-proto/tests/dnssec.rs`).
   - Test data: the RFC example zones of `testdata/zones/` (RFC 1035 §5.3 with its `$INCLUDE`, RFC 4035 and RFC 5155
     appendix A), each refused in a broken variant by the check naming it. `every_type.zone`, the fuzzing seed, is not
     a zone for the loader: it holds records of the classes CH, HS and CLASS32 and a name outside the zone, so the
