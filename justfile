@@ -487,15 +487,17 @@ sim-time:
     "$exe" --list > /dev/null
     log="$(mktemp)"
     trap 'rm -f "$log"' EXIT
-    TIMEFORMAT=%3R
+    # Bash's `time` prints a carried millisecond as `:` (2.9996 s as `2.:00`), which awk then compares as text.
+    [[ -n "${EPOCHREALTIME-}" ]] || { echo "sim-time needs bash 5 for EPOCHREALTIME" >&2; exit 2; }
     over=0
     # Times the tests the filter `$3` selects, all without one, against `$2` seconds; a failure prints their output.
     measure() {
-        local name="$1" budget="$2" took
-        if ! took=$( { time "$exe" ${3:+"$3"} > "$log" 2>&1; } 2>&1 ); then
+        local name="$1" budget="$2" start="$EPOCHREALTIME" took
+        if ! "$exe" ${3:+"$3"} > "$log" 2>&1; then
             cat "$log"
             exit 1
         fi
+        took="$(awk -v start="$start" -v end="$EPOCHREALTIME" 'BEGIN { printf "%.3f", end - start }')"
         if awk -v took="$took" -v budget="$budget" 'BEGIN { exit !(took > budget) }'; then
             printf '%-10s %7s s  over %s s\n' "$name" "$took" "$budget"
             over=1
