@@ -13,25 +13,40 @@ use dedens_proto::{MAX_KEY_LEN, Name};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Keys {
     bytes: Box<[u8]>,
-    /// Where each key starts in `bytes`, and past the last, where the last ends: one more than the nodes.
+    /// Where each key starts in `bytes`, and past the last, where the last ends: one more than the nodes. `usize`, not
+    /// `u32`: `Limits::names` names of 504 bytes of key are about 8 GiB, so no 32-bit offset holds every zone a load admits.
     starts: Box<[usize]>,
 }
 
 impl Keys {
     /// The keys of `names`, which are in canonical order.
-    pub(crate) fn new<'n>(names: impl ExactSizeIterator<Item = &'n Name<'static>>) -> Self {
+    ///
+    /// A key is its name's wire length less one, and one more for each label byte of 0 or 1: the buffer is sized
+    /// from the wire lengths, so it does not grow by doubling, which would hold up to twice the keys at its peak.
+    /// `into_boxed_slice` gives back the spare byte of each name.
+    pub(crate) fn new<'n>(names: impl ExactSizeIterator<Item = &'n Name<'static>> + Clone) -> Self {
         let mut starts = Vec::with_capacity(names.len() + 1);
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(names.clone().map(Name::wire_len).sum());
         let mut buf = [0; MAX_KEY_LEN];
         starts.push(0);
         for name in names {
             bytes.extend_from_slice(name.key(&mut buf));
             starts.push(bytes.len());
         }
-        Self {
+        let keys = Self {
             bytes: bytes.into_boxed_slice(),
             starts: starts.into_boxed_slice(),
-        }
+        };
+        debug_assert!(
+            (1..keys.len()).all(|at| keys.get(at - 1) < keys.get(at)),
+            "node keys in canonical order, as the nodes are"
+        );
+        keys
+    }
+
+    /// How many nodes there are: the one count every search is bounded by.
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len().saturating_sub(1)
     }
 
     /// The key of the node at `at`.
@@ -42,19 +57,32 @@ impl Keys {
 
     /// The node of `name`.
     pub(crate) fn position(&self, name: &Name<'_>) -> Option<usize> {
-        let count = self.starts.len().saturating_sub(1);
-        self.search(name.key(&mut [0; MAX_KEY_LEN]), count).ok()
+        self.search(name.key(&mut [0; MAX_KEY_LEN])).ok()
     }
 
-    /// The node of `key` among the first `count`, or where it would be: the bisection of `slice::binary_search`.
-    pub(crate) fn search(&self, key: &[u8], count: usize) -> Result<usize, usize> {
+    /// The node of `key`, or where it would be: the bisection of `slice::binary_search`.
+    pub(crate) fn search(&self, key: &[u8]) -> Result<usize, usize> {
+        self.bisect(key, self.len())
+    }
+
+    /// The node of `key` among those before `at`, or where it would be.
+    ///
+    /// # Panics
+    ///
+    /// When `at` is past the nodes.
+    pub(crate) fn search_before(&self, key: &[u8], at: usize) -> Result<usize, usize> {
+        self.bisect(key, at)
+    }
+
+    fn bisect(&self, key: &[u8], count: usize) -> Result<usize, usize> {
         let (mut low, mut high) = (0, count);
         while low < high {
             let mid = low + (high - low) / 2;
-            match self.get(mid).map(|at| at.cmp(key)) {
-                Some(Ordering::Less) => low = mid + 1,
-                Some(Ordering::Greater) | None => high = mid,
-                Some(Ordering::Equal) => return Ok(mid),
+            let node = self.get(mid).expect("a bisection stays within the nodes");
+            match node.cmp(key) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = mid,
+                Ordering::Equal => return Ok(mid),
             }
         }
         Err(low)
