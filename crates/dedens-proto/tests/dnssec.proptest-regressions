@@ -7,3 +7,4 @@
 cc 59b306f732f21f1022c19e7f8f286624172ac12dd1a6742e82336f949477d7d2 # shrinks to (a, b) = (Name(a.), Name(A.))
 cc 6e4fe5860146a1ac1a583103d6ae1e3ab243f6399ae7da89605bd6199c289643 # shrinks to (a, b) = (Name(z.*.a.), Name(a.a.a.))
 cc c3ff8e2c25b539d6958adf0aaaa79df502ed44a1c892cfac4ca0362135c08083 # shrinks to (a, b) = (Name(bb.b.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.\@.), Name(bb.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.\@.))
+cc 5d577f6d5ab2f4b9c8f400fa517f97b42a2e333c7582774bc42791a0d15eeeda # shrinks to (a, b) = (Name(a.a.), Name(a\000.))

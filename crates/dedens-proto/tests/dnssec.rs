@@ -13,8 +13,8 @@ use dedens_proto::rdata::{
     Dnskey, Nsec3, Nsec3Error, Nsec3Param, RData, TypeBitmap, TypeBitmapError,
 };
 use dedens_proto::{
-    Class, DigestType, MAX_KEY_LEN, MAX_NAME_LEN, Message, Name, Nsec3HashAlgorithm, Question,
-    Record, RecordType, SecAlgorithm, Ttl, ZoneEntry, ZoneReader,
+    Class, DigestType, MAX_KEY_LEN, MAX_LABEL_LEN, MAX_NAME_LEN, Message, Name, Nsec3HashAlgorithm,
+    Question, Record, RecordType, SecAlgorithm, Ttl, ZoneEntry, ZoneReader,
 };
 use proptest::prelude::*;
 
@@ -404,29 +404,51 @@ fn fitted(labels: &[Vec<u8>]) -> Name<'static> {
     Name::from_labels(labels[labels.len() - kept..].iter().map(Vec::as_slice)).expect("fits")
 }
 
+/// The own labels of two names, leaf first: drawn apart, or half the time with the root-most label of the second
+/// that of the first cut short or with a byte more, over labels of its own. The names then differ at that label
+/// alone, the case that Knot's key, which does not escape a label's end, orders wrongly: `a\000.` against `x.a.`.
+fn own_labels() -> impl Strategy<Value = (Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    let apart = (labels(0..=3), labels(0..=3));
+    let nested = (
+        labels(1..=3),
+        labels(0..=2),
+        prop::sample::select(b"\x00\x01\x02a".as_slice()),
+        any::<bool>(),
+    )
+        .prop_map(|(ours, below, byte, cut)| {
+            let mut root_most = ours.last().expect("a label at least").clone();
+            if cut && root_most.len() > 1 {
+                root_most.pop();
+            } else if root_most.len() < MAX_LABEL_LEN {
+                root_most.push(byte);
+            }
+            let theirs = [below, vec![root_most]].concat();
+            (ours, theirs)
+        });
+    prop_oneof![apart, nested]
+}
+
 /// Two names of a few labels of their own over a common suffix of up to 127 labels, written in another case in
 /// the second: the root, prefixes, case and the longest names.
 fn related() -> impl Strategy<Value = (Name<'static>, Name<'static>)> {
-    (labels(0..=3), labels(0..=3), labels(0..=127), any::<u128>()).prop_map(
-        |(ours, theirs, shared, flips)| {
-            let flipped = shared.iter().enumerate().map(|(i, label)| {
-                let flip = flips >> (i % 128) & 1 == 1;
-                label
-                    .iter()
-                    .map(|&b| {
-                        if flip && b.is_ascii_alphabetic() {
-                            b ^ 0x20
-                        } else {
-                            b
-                        }
-                    })
-                    .collect()
-            });
-            let a = fitted(&[ours, shared.clone()].concat());
-            let b = fitted(&theirs.into_iter().chain(flipped).collect::<Vec<_>>());
-            (a, b)
-        },
-    )
+    (own_labels(), labels(0..=127), any::<u128>()).prop_map(|((ours, theirs), shared, flips)| {
+        let flipped = shared.iter().enumerate().map(|(i, label)| {
+            let flip = flips >> (i % 128) & 1 == 1;
+            label
+                .iter()
+                .map(|&b| {
+                    if flip && b.is_ascii_alphabetic() {
+                        b ^ 0x20
+                    } else {
+                        b
+                    }
+                })
+                .collect()
+        });
+        let a = fitted(&[ours, shared.clone()].concat());
+        let b = fitted(&theirs.into_iter().chain(flipped).collect::<Vec<_>>());
+        (a, b)
+    })
 }
 
 /// The labels from the root, lowercased: compared as sequences of unsigned bytes, RFC 4034 §6.1's order, the
