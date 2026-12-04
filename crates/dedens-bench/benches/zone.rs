@@ -348,8 +348,12 @@ fn answer_zone(bencher: Bencher<'_, '_>, name: &str) {
     bencher.bench_local(|| zone.answer(black_box(&question)).chain.len());
 }
 
-/// One lookup of a name present, in the zone's sorted `Vec` (binary search) and in a `BTreeMap` of the same names,
-/// D204's first layout: why the zone keeps its nodes in a `Vec`.
+/// One lookup of a name present, in the zone's sorted `Vec` (a binary search that compares the nodes' keys by
+/// `memcmp`, D206) and in a `BTreeMap` of the same names (which compares them with `Name::cmp`, D204's first
+/// layout). Since the keys, the two differ in the comparison as much as in the layout, so the pair no longer says why
+/// the zone keeps its nodes in a `Vec`: D204's cost of 10 % for it was measured before them.
+///
+/// The key of the name asked is made in each lookup, as in an answer.
 #[divan::bench]
 fn lookup_sorted_vec(bencher: Bencher<'_, '_>) {
     let zone = answered_zone();

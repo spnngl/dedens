@@ -2512,8 +2512,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     ancestor), and that node's kind says whether a cut is above the name: the cut of an `Occluded` node, or the node
     itself when a delegation or a DNAME owner. The cut is the outermost: the names below it answer as it does, a
     delegation a referral and a DNAME the synthesis (RFC 6672 §2.4: data below a DNAME is occluded). The
-    bisections compare lookup keys (Layout), the name asked keyed once a step, its closest encloser's key and its
-    wildcard's slices of it; the time is that of the key, made in one pass over the name, and 17 `memcmp` of up to
+    bisections compare lookup keys (Layout), the name asked keyed once a step, its closest encloser's key a slice of
+    it and its wildcard's that slice and `*\0`; the time is that of the key, made in one pass over the name, and 17 `memcmp` of up to
     504 bytes, with nothing allocated: a client picks the length, and a walk from the apex that looked up each
     ancestor of a name cost 120 bisections for 120 labels, 490 µs (`docs/benchmarks.md`). A node that holds only NSEC3 records and has no node below it
     is no name (RFC 5155 §7.2.8: the server acts as if its owner did not exist; Knot keeps NSEC3 records in a tree
@@ -2582,7 +2582,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     2.2 µs less CPU a query, 1.12 to 1.14 times the rate; cost: 2.2 % more memory for the signed 268 362 records
     (5 MB), loads 1 to 5 % slower (`docs/benchmarks.md`). Proof: the §6.1
     property test (`crates/dedens-proto/tests/dnssec.rs`) checks the keys' order with case, bytes 0 to 3 in labels,
-    the root, 255-byte names and 127 labels; the answer tests and Knot's captures are unchanged.
+    the root, names cut to 255 bytes (about 25 labels as drawn, 127 only by luck), and pairs that differ only by a
+    root-most label that is the other's cut short or with a byte more, Knot's failure; `name.rs`'s tests check
+    Knot's counterexample and names of 127 labels that differ in one; `Keys::new` asserts in debug builds that the
+    nodes' keys are in order, which every test zone and the fuzz targets then check; the answer tests and Knot's
+    captures are unchanged.
     Rejected: Knot's `knot_dname_lf` as it is (its 0 byte ending a label is not escaped, so `a\000.` sorts before
     `x.a.`, which canonical order puts first); keys of length-prefixed labels (`b` sorts before `ab` by `memcmp`);
     a key boxed per node (an allocation more each, and a pointer to follow per comparison).

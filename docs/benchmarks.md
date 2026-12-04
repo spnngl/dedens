@@ -2876,15 +2876,15 @@ and the micro-benches, whose rounds agree.
 
 D206's bisections compare byte strings: each node's lookup key (`Name::key`: the labels from the root, lowercased,
 each ended by a 0 byte, the bytes 0 and 1 escaped), one buffer for the zone built by `Builder::finish`, and the
-name asked keyed once a step, its closest encloser's key and its wildcard's slices of that key. `Name::cmp`, step
-01's, is left to the load's sort.
+name asked keyed once a step: its closest encloser's key is a slice of that key, its wildcard's that slice and `*\0`.
+`Name::cmp`, step 01's, is left to the load's sort.
 
 Micro-benches on the bench machine as for step 01, `main` (`d6d52ffb`) against the step, two interleaved rounds,
 load 1.2 to 1.6:
 
 | Bench | `main` | Step 02 |
 |---|---|---|
-| `name_key` short / long (102 labels) / with pointers | none | 24 / 162 / 24-25 ns |
+| `name_key` short (4 labels) / long (4 labels, about 200 bytes) / with pointers | none | 24 / 162 / 24-25 ns |
 | `lookup_sorted_vec` (100 000 names) | 450-475 ns | 113-115 ns |
 | `answer_zone` `h4000.example.` / `nothing.example.` (NXDOMAIN) / `www.h4002.example.` (CNAME) | 0.51-0.71 / 1.48-1.49 / 1.19-1.21 µs | 0.17 / 0.25-0.26 / 0.51-0.54 µs |
 | `answer_zone` `deep` / `deep_cut` / `long` / `growth` | 5.8 / 7.8-7.9 / 12.7 / 83-89 µs | 1.06 / 1.34 / 1.51 / 36 µs |
@@ -2895,9 +2895,10 @@ load 1.2 to 1.6:
 | `reply_signed` DO `nsec3_nxdomain` / `root_nsec_nxdomain` / `root_ds_referral` | 2.25 / 2.18-2.20 / 11.4-11.7 µs | 1.48 / 1.14-1.15 / 6.6-6.8 µs |
 | `load_dedens` / `load_nsec3` / `apply_nsec3` / `update_dedens` | 194-197 / 485-491 / 375-379 / 125 ms | 202-203 / 495 / 385-387 / 131-132 ms |
 
-A key costs a pass over the name (24 ns for 2 labels against 31 for one `Name::cmp`); then each of a bisection's
-17 comparisons is a `memcmp` stopping at the first byte that differs, where `Name::cmp` paired every label. The
-load takes 1 to 5 % more: the keys written after the nodes are sorted.
+A key costs a pass over the name (24 ns for 4 labels against 31 for one `Name::cmp` of the same names); then each of
+a bisection's 17 comparisons is a `memcmp` stopping at the first byte that differs, where `Name::cmp` paired every
+label. The pass is a byte at a time, 0.8 ns a byte: the key of the long name costs 162 ns, so for long names making
+the key now dominates the lookup. The load takes 1 to 5 % more: the keys written after the nodes are sorted.
 
 End to end, `just bench-compare <mode> 1` as before, `main` then the step (`2026-12-04T185525Z-authoritative.json`,
 `192835Z-authoritative-dnssec.json`, `194011Z-authoritative-dnssec.json`, `194706Z-authoritative.json`):
@@ -2924,3 +2925,8 @@ Memory, a `dedensd` started on one zone (3 starts each, the RSS once it listens,
 `big.example.` the harness keeps is the signer's input, its DNAMEs in text form, which `dedensd` reads only in the
 generic form (`crates/dedens-bench/AGENTS.md`), so `load_dedens`'s allocation profile stands for 100 000 records: the same peak (48.21 MB), 0.47 MB
 more allocated and kept (54.62 → 55.09 MB). In the harness, MiB idle / loaded 226 / 95 → 229 / 95.
+
+The 5 MB are each node's key and its 8-byte offset. A 4-byte offset would give back about 1 MB of them, but the keys of
+`Limits::names` (2²⁴) names of 504 bytes are about 8 GiB, so no `u32` offset holds every zone a load admits: the
+offsets stay `usize`. The keys' buffer is sized from the names' wire lengths before it is filled, so the load does
+not hold up to twice the keys while it grows by doubling; that is read from the code, not remeasured here.
