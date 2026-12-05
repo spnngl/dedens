@@ -1,6 +1,7 @@
-//! D154: a musl `dedensd`, its heap mimalloc's, runs without transparent huge pages (`PR_SET_THP_DISABLE`, read
-//! back as `THP_enabled` in `/proc/PID/status`) unless `MIMALLOC_ALLOW_THP` is set. Each test skips where this
-//! test runs without them already: the kernel has none, or the flag came from a parent.
+//! D154: a musl `dedensd`, its heap mimalloc's, built with `MI_DEFAULT_ALLOW_THP=0` (`.cargo/config.toml`), runs
+//! without transparent huge pages (`PR_SET_THP_DISABLE`, read back as `THP_enabled` in `/proc/PID/status`) unless
+//! `MIMALLOC_ALLOW_THP` turns them on. Each test skips where this test runs without them already: the kernel has
+//! none, or the flag came from a parent.
 
 use crate::util::Server;
 
@@ -40,7 +41,7 @@ fn the_server_turns_huge_pages_off() {
     assert!(!thp_enabled(&server.pid().to_string()));
 }
 
-/// Set in lower case: mimalloc reads the name in any case, and so does `dedensd`.
+/// Set in lower case: mimalloc reads the name in any case.
 #[test]
 fn mimalloc_allow_thp_set_keeps_them() {
     if !observable() {

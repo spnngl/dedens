@@ -2459,7 +2459,8 @@ build from its start:
 - 2.0 MiB: one transparent huge page, the first 2 MiB of mimalloc's arena. mimalloc advises its memory huge
   (`MADV_HUGEPAGE`, its default `allow_thp`) and touches it before `main` sets `PR_SET_THP_DISABLE` (D154); the
   kernel backs 196 KiB of use with a whole page. With `MIMALLOC_ALLOW_THP=0` mimalloc sets the flag itself first
-  and the 1.8 MiB go: 3.6 MiB, under Unbound's 4.0.
+  and the 1.8 MiB go: 3.6 MiB, under Unbound's 4.0. Since, mimalloc is built so ("Huge pages off from
+  mimalloc's start").
 - 2.0 MiB a serving thread (the arena's 2.3, 4.3 and 6.2 MiB at 1, 2 and 3 cores), 1.3 of them the ring of 256
   UDP buffers of 4240 bytes (D49): mimalloc's secure free list writes each block's head as it hands the block out
   (`mi_page_free_list_extend_secure`, 452 of the thread's 556 faults), so every buffer's first page is resident
@@ -2533,6 +2534,37 @@ Saturation, thousand queries a second, medians of `bench-compare` (4 rounds, or 
 No mode loses more than its A/A pair spreads. 3 cores `forward` sits 4-7% under `main` in both series, its slow
 runs the first rounds'; a third series with the roles swapped (THP off twice, `main` between, 6 rounds) puts it
 2% under, 130.7 and 130.6 against 133.4 (94.1-140.9), under the 1.15× the comparisons call noise.
+
+### Huge pages off from mimalloc's start
+
+mimalloc is built with `-DMI_DEFAULT_ALLOW_THP=0` and sets `PR_SET_THP_DISABLE` itself as it starts, in place of
+`main` (D154). `main` at 88e2b1ee against `perf/leftovers-0-thp` on the bench machine (2026-12-05, THP `madvise`).
+Idle, as in "Idle memory", anonymous MiB, 3 runs alternating:
+
+| Server | `main` | huge pages off from the start |
+|---|---|---|
+| `dedensd`, 1 core | 5.48 (5.47-5.48) | 3.67 (3.66-3.69) |
+| `dedensd`, 3 cores | 9.40 (9.39-9.42) | 7.63 (7.62-7.63) |
+| `dedensd`, 1 core, `MIMALLOC_ALLOW_THP=1` | | 11.0 (2 runs; 8 MiB huge) |
+
+The huge page faulted before `main` goes, 1.8 MiB at every core count; `MIMALLOC_ALLOW_THP=1` still turns them back
+on. Loaded: `just bench-compare <mode> 1`, `dedensd` twice (A/A), lean, 3 rounds; `udp` one series of each, `forward`
+four (`main` first in two, the branch first in two). Anonymous MiB after each run, saturation in thousand queries
+a second, µs a query at saturation, and µs a query and average / p99 ms at the common rate (48 040-55 913/s),
+medians of every run, ranges in brackets:
+
+| Mode | `main` | huge pages off from the start |
+|---|---|---|
+| `udp`, MiB | 10.3 (9.9-10.9) | 8.5 (8.3-8.9) |
+| `udp`, saturation | 113.8 (109.4-118.8) | 110.3 (103.5-118.0) |
+| `udp`, common rate | 7.8 (7.7-7.9), 0.06 / 0.57 | 8.0 (7.8-8.2), 0.07 / 0.86 |
+| `forward`, MiB | 10.5 (9.6-11.1) | 8.7 (7.8-9.3) |
+| `forward`, saturation | 102.5 (94.5-111.6), 6.53 | 97.9 (89.5-115.5), 6.73 |
+| `forward`, common rate | 9.6 (9.2-10.0), 0.29 / 6.72 | 9.7 (9.4-9.8), 0.30 / 6.91 |
+
+The loaded memory falls 1.8 MiB, the same page. Saturation reads 3 and 4.5% under `main`, inside the A/A
+pairs' spread (the same binary's two medians in one series differ by up to 11%, `forward`'s series medians span
+99.4-107.8 for `main` and 94.8-106.5 for the branch); the CPU a query at the common rate does not move.
 
 ### `dnssec`: `dedensd` validates what its allowance admits
 

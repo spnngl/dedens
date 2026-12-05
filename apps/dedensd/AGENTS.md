@@ -27,8 +27,8 @@ belongs in `crates/dedens-server` and its sans-IO tests.
 - Measure a change to `src/serve/` with `just bench-dnsperf <base> <mode>` (modes in the justfile) and record it in
   `docs/benchmarks.md`. It builds on glibc, with the system allocator: measure a change to the allocator or its
   settings with `just bench-compare`, which runs the `Containerfile`'s musl binary.
-- `src/lib.rs` is the crate; `src/main.rs` holds the musl build's allocator and its huge-page flag (D154), then calls
-  `dedensd::main` (D181). A configuration setting naming a file
+- `src/lib.rs` is the crate; `src/main.rs` holds the musl build's allocator (D154; its huge pages off by
+  `.cargo/config.toml`'s `CFLAGS`), then calls `dedensd::main` (D181). A configuration setting naming a file
   to read goes in `names_files` (`src/config/`), or `fuzz/`'s `read_config` opens the paths its inputs name.
 - A root file (D128) is read through `roots::open`: a regular file, itself no link (`O_NOFOLLOW`), of a capped length. The anchors kept
   in `state_dir` are what the validators trust without a signature: written only from a pair `TrustAnchors::verified`

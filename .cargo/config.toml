@@ -29,3 +29,12 @@ rustflags = [
   "--remap-path-prefix=/src=dedens",
   "--remap-path-prefix=/usr/local/cargo=cargo",
 ]
+
+# D154: mimalloc, the musl binaries' allocator, built with transparent huge pages off by default: it sets
+# `PR_SET_THP_DISABLE` as it starts, before its first page, unless `MIMALLOC_ALLOW_THP` says otherwise. The `cc`
+# crate adds these to `CFLAGS` and `TARGET_CFLAGS` (or `HOST_CFLAGS`) for the C of every crate built for the
+# target; a variable of the same name in the environment replaces them (cargo's `[env]`). `dedensd`'s
+# `tests/huge_pages.rs` fails if the define is lost.
+[env]
+CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
+CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
