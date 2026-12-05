@@ -1,6 +1,6 @@
 //! The names of a zone and the `RRset`s at them (D204).
 
-use dedens_proto::{RecordType, Ttl, WireRdata};
+use dedens_proto::{Name, RecordType, Ttl, WireRdata};
 
 use crate::denial::Links;
 
@@ -57,11 +57,32 @@ pub enum Kind {
     EmptyNonTerminal,
 }
 
+/// A host an NS, MX or SRV record names whose addresses an answer carries (D206): found when the zone is built, so
+/// an answer neither reads the RDATA nor looks the host up.
+#[derive(Debug, Clone)]
+pub(crate) struct Host {
+    /// The position of the host's node in [`Zone::nodes`](crate::Zone::nodes), which has an A or AAAA `RRset`.
+    pub(crate) node: usize,
+    /// The name as the record writes it, the owner of the addresses in the answer, when its bytes differ from the
+    /// node's name (in case only); none when they are the same, which spares a copy.
+    pub(crate) written: Option<Name<'static>>,
+    /// Whether the host is at or below the owner of the record: a name server of a delegation in the delegated
+    /// domain, whose addresses are the glue a referral requires (RFC 9471 §2).
+    pub(crate) below: bool,
+}
+
+/// By the type of the `RRset` that names them, NS, MX or SRV: its distinct hosts that have addresses to give, in the
+/// order of its records. Empty, with nothing allocated, for a node without such hosts.
+pub(crate) type Hosts = Box<[(RecordType, Box<[Host]>)]>;
+
 /// A name of the zone: its `RRset`s, and what the name is to answers.
 ///
 /// The signatures are kept apart, by the type they cover: they never count among the types a name holds
 /// (RFC 2181 §10.1).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Two are equal when what they hold is: their hosts are left out, found from the zone's data and in the order of
+/// RDATA that [`RrSet`] equality does not look at.
+#[derive(Debug, Clone)]
 pub struct Node {
     pub(crate) kind: Kind,
     pub(crate) wildcard: bool,
@@ -73,6 +94,19 @@ pub struct Node {
     pub(crate) rrsets: Vec<(RecordType, RrSet)>,
     /// By the type covered.
     pub(crate) signatures: Vec<(RecordType, RrSet)>,
+    pub(crate) hosts: Hosts,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.wildcard == other.wildcard
+            && self.dname == other.dname
+            && self.proof_only == other.proof_only
+            && self.nsec3 == other.nsec3
+            && self.rrsets == other.rrsets
+            && self.signatures == other.signatures
+    }
 }
 
 impl Node {
@@ -112,6 +146,14 @@ impl Node {
     pub fn rrset(&self, rtype: RecordType) -> Option<&RrSet> {
         let at = self.rrsets.binary_search_by_key(&rtype, |(t, _)| *t).ok()?;
         self.rrsets.get(at).map(|(_, set)| set)
+    }
+
+    /// The hosts of the `RRset` of `rtype` whose addresses an answer carries: none but for NS, MX and SRV.
+    pub(crate) fn hosts(&self, rtype: RecordType) -> &[Host] {
+        self.hosts
+            .iter()
+            .find(|(t, _)| *t == rtype)
+            .map_or(&[], |(_, hosts)| hosts)
     }
 
     /// Every signature `RRset`, by the type it covers.

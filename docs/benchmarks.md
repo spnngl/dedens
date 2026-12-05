@@ -2930,3 +2930,55 @@ The 5 MB are each node's key and its 8-byte offset. A 4-byte offset would give b
 `Limits::names` (2²⁴) names of 504 bytes are about 8 GiB, so no `u32` offset holds every zone a load admits: the
 offsets stay `usize`. The keys' buffer is sized from the names' wire lengths before it is filled, so the load does
 not hold up to twice the keys while it grows by doubling; that is read from the code, not remeasured here.
+
+### The additional section's hosts found at build (step 03)
+
+Each node keeps, for its NS, MX and SRV `RRset`s, the place of the node of each distinct host that has addresses to
+give (`Node::hosts`, D206), found by `Builder::finish`; `reply::additional` no longer decodes the RDATA, collects
+the hosts or looks each up. `load_root`, new, loads the captured root zone.
+
+Micro-benches on the bench machine as for step 01, `main` (`5b22f1c3`, with `load_root`) against the step, three
+interleaved rounds, load 1.2 to 3.2:
+
+| Bench | `main` | Step 03 |
+|---|---|---|
+| `reply_root` `nothing.invalid.` / `root_long` / `www.example.com.` (a referral) | 430-449 ns / 1.20-1.22 / 6.37-6.52 µs | 439 ns / 1.19-1.20 / 3.80-3.86 µs |
+| `reply_signed` `root_ds_referral`, without / with DO | 6.41-6.60 / 6.80-6.89 µs | 3.88-4.01 / 4.04-4.26 µs |
+| `reply_signed` DO `nsec3_nxdomain` / `root_nsec_nxdomain` | 1.46-1.48 / 1.09-1.11 µs | 1.44-1.45 / 1.07-1.09 µs |
+| `reply_mx` `mx-auth` / `mx-cut` / `mx-many` | 64-68 / 171-184 / 31.1-31.5 µs | 25.3-25.8 / 66-67 / 27.4-27.7 µs |
+| `reply_zone` `h4000.example.` / `nothing.example.` / `long` | 329-339 / 529-544 ns / 1.77-1.78 µs | 329 / 539-569 ns / 1.77-2.17 µs |
+| `answer_zone` `h4000.example.` / `long` | 150-170 ns / 1.48 µs | 170-190 ns / 1.48-1.49 µs |
+| `load_root` / `load_dedens` / `load_nsec3` / `apply_nsec3` / `update_dedens` | 51.8-52.9 / 201-204 / 498-511 / 397-400 / 130-134 ms | 55.8-56.9 / 210-215 / 513-517 / 408-412 / 140-144 ms |
+
+A referral of the root zone, 13 hosts, takes 2.6 µs less: its lookups and the decoding of its NS records; the 100
+MX of `mx-auth` 40 µs less. Answers without additional records are unchanged. The loads take 3 to 8 % more: each
+NS, MX and SRV record decoded and one lookup for each distinct host. A first build of the same code ran
+`answer_zone` and `reply_zone`, which the step does not touch, 0.1 to 0.4 µs slower in every round, as `main` was
+in some of its own rounds (`long` 1.55 or 1.95 µs): the placement of code or data; with `load_root` added to both
+trees, the two match.
+
+End to end, `just bench-compare <mode> 1` as before, `main` (`5b22f1c3`) then the step
+(`2026-12-05T001209Z-authoritative.json`, `005052Z-authoritative-dnssec.json`, `010234Z-authoritative-dnssec.json`,
+`010933Z-authoritative.json`):
+
+| Run (load at start) | Knot | NSD | `dedensd` | `dedensd` / Knot | CPU µs, Knot / `dedensd` (user) |
+|---|---|---|---|---|---|
+| `authoritative`, `main` (2.7) | 93.5 (91.7-95.4) | 84.4 | 80.5 (80.1-81.2) | 0.86 | 10.4 / 12.5 (3.1) |
+| `authoritative`, step 03 (2.7) | 100.2 (97.4-100.8) | 90.0 | 83.4 (82.7-84.5) | 0.83 | 10.4 / 11.7 (2.6) |
+| `authoritative-dnssec`, `main` (1.6) | 87.9 (87.5-95.6) | 80.3 | 73.0 (72.4-74.9) | 0.83 | 10.9 / 13.6 (3.9) |
+| `authoritative-dnssec`, step 03 (2.9) | 91.6 (88.4-91.8) | 86.2 | 73.1 (72.4-75.1) | 0.80 | 11.4 / 12.7 (3.2) |
+
+`dedensd`'s rates move 1.04 and 1.00 times, inside the A/A noise (1.10), while Knot's rose 1.07 and 1.04 between
+the runs. Its CPU a query at the common rate drops by 0.8 and 1.0 µs (user 0.55 and 0.7) where Knot's stays and
+rises 0.45: the gain is in the CPU a query; the saturation rate, bounded by the kernel's two thirds of the core, does
+not show it beyond the noise.
+
+Profile at 30 000 q/s as step 02's: `reply::additional` takes 4.9 % of the core's samples inclusive on `main` (1.7 %
+its own, 0.9 % the lookups of the hosts), 2.3 % with the step, most of it the copy of the records. Over the 600 000
+queries, cycles 30.4 → 29.1 G (4.3 % fewer, 2 200 a query) and instructions 27.4 → 25.8 G (6 % fewer).
+
+Memory, a `dedensd` started on one zone as for step 02 (3 starts each, the RSS once it listens, its peak the same):
+the root zone 26.2-26.4 → 26.8-26.9 MB, the signed `big.example.` 230.1-230.2 → 233.5-234.0 MB, 1.6 % more: mostly
+the 16 bytes of each node's list of hosts, empty but at the owners of NS, MX and SRV records; in the root zone the
+lists themselves. In the harness, MiB loaded 95 → 96. A `dedensd` on the root zone listens after 78-87 → 79-111 ms
+(5 starts each, polled every 20 ms).

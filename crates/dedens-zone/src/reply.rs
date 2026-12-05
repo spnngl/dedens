@@ -171,7 +171,8 @@ impl Answer<'_> {
             } => {
                 out.signed(&mut message.answer, name, at.node(), *rtype, rrset);
                 out.prove_wildcard(name, at, &mut proofs);
-                additional(out, *rtype, rrset, None, limit, &mut message.additional);
+                let node = at.node();
+                additional(out, node, *rtype, false, limit, &mut message.additional);
             }
             End::NoData { name, at } => {
                 out.soa(&mut message.authority);
@@ -190,9 +191,9 @@ impl Answer<'_> {
                     records(&mut message.authority, cut.name, zone, rrset);
                     glue.required = additional(
                         out,
+                        cut.node,
                         RecordType::NS,
-                        rrset,
-                        Some(cut.name),
+                        true,
                         limit,
                         &mut message.additional,
                     );
@@ -312,71 +313,55 @@ fn records<'m>(out: &mut Vec<Record<'m>>, owner: &Name<'m>, zone: &Zone, rrset: 
     }));
 }
 
-/// The host a record of `rdata` points to for whom an address is wanted: the name server, mail exchange or
-/// service host.
-fn host<'m>(rdata: &'m WireRdata<'_>) -> Option<Name<'m>> {
-    match rdata.data() {
-        RData::Ns(name) => Some(name),
-        RData::Mx(mx) => Some(mx.exchange),
-        RData::Srv(srv) => Some(srv.target),
-        _ => None,
-    }
-}
-
 /// The least a record takes on the wire: a compression pointer for the owner, the type, class, TTL and length.
 const MIN_RECORD_LEN: usize = 2 + 10;
 
-/// Adds the addresses the zone has for the hosts of `rrset`, of `rtype`; with a delegation point `cut`, those at
-/// or below it come first. Returns how many records those are. Under DO the signatures of the addresses follow
-/// them all, so a response short of room drops those first (RFC 4035 §3.1.1); glue has none.
+/// Adds the addresses the zone has for the hosts of the `RRset` of `rtype` at `node`, found when the zone was built
+/// ([`Node::hosts`]); at a delegation point `cut`, those at or below it come first. Returns how many records those
+/// are. Under DO the signatures of the addresses follow them all, so a response short of room drops those first
+/// (RFC 4035 §3.1.1); glue has none.
 ///
 /// Stops once the records added take over `limit` bytes at the least: what comes after would be cut off.
 fn additional<'m>(
     out_of: Out<'m>,
+    node: &'m Node,
     rtype: RecordType,
-    rrset: &'m RrSet,
-    cut: Option<&Name<'_>>,
+    cut: bool,
     limit: usize,
     out: &mut Vec<Record<'m>>,
 ) -> usize {
-    if !matches!(rtype, RecordType::NS | RecordType::MX | RecordType::SRV) {
-        return 0;
-    }
     let mut required = 0;
     // With a delegation point: the hosts below it, then the others; without, all in one pass.
-    let passes: &[Option<bool>] = if cut.is_some() {
+    let passes: &[Option<bool>] = if cut {
         &[Some(true), Some(false)]
     } else {
         &[None]
     };
     let zone = out_of.zone;
-    let hosts: Vec<Name<'m>> = rrset.rdatas().iter().filter_map(host).collect();
+    let hosts = node.hosts(rtype);
     let mut signatures = Vec::new();
     let mut taken = 0;
     for pass in passes {
-        for (at, host) in hosts.iter().enumerate() {
+        for host in hosts {
             if taken > limit {
                 out.append(&mut signatures);
                 return required;
             }
-            let below = cut.is_some_and(|cut| host.is_within(cut));
-            // A host twice in the set (two MX of one exchange) has its addresses once: quadratic in the hosts,
-            // which the zone's `records_per_rrset` bounds.
-            if pass.is_some_and(|wanted| wanted != below)
-                || hosts.iter().take(at).any(|earlier| earlier == host)
-            {
+            if pass.is_some_and(|wanted| wanted != host.below) {
                 continue;
             }
-            let Some(node) = zone.address_node(host) else {
+            let Some((name, node)) = zone.nodes.get(host.node) else {
                 continue;
             };
+            // Borrowed, as a copy of an owned name would be one more allocation for each record.
+            let owner = host.written.as_ref().unwrap_or(name).reborrow();
             for (rtype, rdata_len) in [(RecordType::A, 4), (RecordType::AAAA, 16)] {
                 let Some(set) = node.rrset(rtype) else {
                     continue;
                 };
                 let before = out.len();
-                records(out, host, zone, set);
-                out_of.signatures(&mut signatures, host, node, rtype);
+                records(out, &owner, zone, set);
+                out_of.signatures(&mut signatures, &owner, node, rtype);
                 let added = out.len() - before;
                 taken += added * (MIN_RECORD_LEN + rdata_len);
                 if *pass == Some(true) {
