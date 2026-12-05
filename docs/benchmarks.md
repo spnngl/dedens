@@ -407,7 +407,7 @@ replays). One run of 100 samples on the same machine, loaded, before and after s
 empty (D201; the allocations are exact, the times a single run's): `warm` 65 allocations (4.9 KB) then 63, `cold` 1 015
 (59 KB) then 1 009, `warm_wire` 51 then 49 (5.1 KB), 3.2 µs fastest, 3.4 median. The two allocations of a step are
 the names `Spans::zone_of` made to look for a zone to prove the name absent from, in an index nothing fills when
-nothing validates.
+nothing validates. `entropy` and `entropy_pooled`, the randomness of a step: "The cuts of 2026-12-05" below.
 
 ## Server hit path (D23, D43)
 
@@ -2845,6 +2845,58 @@ average / p99 / p99.9 latency in ms, CPU a query in µs (user + system), memory 
   p99 is 21 ms at the common rate and 22 ms at half its own, Unbound's 1.89 and 4.73.
 - `recurse-dnssec` at the common rate: `dedensd` 133.6 µs against 160.0 at 1 core, 154.9 against 181.7 at 2, 16% and
   15% below Unbound, as on the VPS (236.8 against 293.2).
+
+### The cuts of 2026-12-05 (D201)
+
+The same machine and `recurse` mode at 1 core, 9 266 queries a second, `main` at `61de04c0` built by
+`rust:1.100.1-alpine` with frame pointers and line tables, unstripped (the image's flags else). `perf record -F 999
+--call-graph fp` of the server's core from a privileged container (host sysctls untouched; `dedensd` on
+`io_uring`), and the allocations counted by uprobes on mimalloc's entry points at 2 000 a second (at 9 266 the
+probes overload the core). The A/B: builds in turn on the same Knot authorities, the order alternating each round,
+10 s a round, the cgroup's CPU a query (µs, user + system) and `perf stat` of the process (instructions a query, user
+and kernel), medians.
+
+Where a miss goes, 66.7 µs (20.5 user + 46.2 system):
+
+- The kernel, 69%: `io_uring_enter` 23.6 µs (the sends 7.2, the socket 4.3, its bind to a random port 3.9 of which
+  SELinux's `security_port_sid` is 3.1% of the samples), the reply's `sendto` 8.2, the socket's `close` 2.3,
+  `connect` 2.0, `getrandom` 1.1 (one a step), `recvfrom` 0.6, `getsockname` 0.6 (the cookie's local address, RFC
+  7873). The Cilium socket hooks of the k3s host run for both servers.
+- User space: mimalloc 15% of the user samples (secure mode, D154), `memcpy` and `memset` 9%, SipHash 4%, the cache
+  slab growing by an eighth 2.5%. By caller: `Resolution::take` 3.8 µs, `Authoritative::exchange` 7.1 with its
+  syscalls, `begin` 2.1, the cache stage's store of the reply 1.4, the timers and the executor's polls 1.3,
+  `Scrub::sign` 0.4, `Resolved::message` 0.1.
+- 75 to 78 allocations a miss, none above 10 of them (`drive` 9.8, `resolve` 4.9, `Authoritative::exchange` 4.7,
+  `Pipeline::query` 3.0, `Exchange::start` 2.8, then 2 or fewer each).
+
+The noise of the A/B, the same build twice (A/A, 6 rounds): CPU 74.6 against 71.8 µs (4%), user instructions within
+1.2%. Each cut and its bench:
+
+| Build | CPU a query | user | instructions, user | kernel |
+|---|---|---|---|---|
+| `main`, 8 rounds | 73.9 | 18.3 | 91 297 | 116 430 |
+| + the queries of a resolution not cloned (dropped) and the steps' randomness from a pool | 71.8 | 18.4 | 90 391 | 107 777 |
+| + the signature map skipped for a section without RRSIG | 72.0 | 18.0 | 89 613 | 108 724 |
+| `main`, 10 rounds | 72.6 | 18.4 | 91 149 | 116 810 |
+| the two cuts kept | 71.8 | 17.9 | 90 323 | 109 041 |
+
+- The randomness: `dedensd` drew each step's 96 bytes from `getrandom` (D195), a resolution's last step too. A
+  thread's `EntropyPool` draws sixteen steps' at once and wipes what it hands out: 6.7% fewer kernel instructions a
+  miss (every one of the 10 rounds of the A/B below every round of `main`), `benches/resolution.rs` `entropy`
+  against `entropy_pooled` 648 against 254 ns a step (Apple M5, loaded; 981 against 333 in a second run).
+- The signature map: `Scrub::sign` built a map of every pending record of a section to find the ones an RRSIG
+  covers, for each section of every response, signed or not. It returns at once for a section without RRSIG:
+  `benches/scrub.rs` `sort` `referral` (the root's glue, unsigned) 18 allocations (5.0 KB) to 14 (2.0 KB), median
+  6.5 and 5.4 µs to 5.9 and 3.8 in two interleaved runs; `resolution` `cold` 996 allocations to 955, median 52.5
+  and 53.0 µs to 49.6 and 49.5. 0.9% fewer user instructions a miss (the rounds of the cut below `main`'s in 85 of
+  100 pairs).
+- Dropped: the `Query` cloned at each step and the question cloned three times for the table of shared queries
+  (D195), and the reply's wire copied into an `Rc<[u8]>`: 4 allocations a miss, within noise in the A/B (90 999
+  user instructions against 91 176) and in no micro-bench; not worth the borrows it needed across `await`.
+
+The two cuts take 0.9% of the user instructions and 6.7% of the kernel's; the CPU a query, 71.8 against 72.6 µs,
+is within the A/B's noise. An allocation is 0.2% of a miss's user time here (mimalloc's 15% over 76), and user time
+a quarter of the miss: what is left is the kernel's (`docs/TODECIDE.md`).
 
 ## Authoritative service against Knot and NSD (D213)
 
