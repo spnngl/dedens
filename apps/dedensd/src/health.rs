@@ -325,9 +325,11 @@ fn receive(stream: &mut TcpStream, deadline: Instant) -> Option<Result<Request, 
     let mut len = 0;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() {
             return Some(Err(Refusal::Timeout));
         }
+        // Fails on a connection reset (macOS: EINVAL), which cannot be answered.
+        stream.set_read_timeout(Some(left)).ok()?;
         match stream.read(head.get_mut(len..)?) {
             Ok(0) => return None,
             Ok(read) => {
@@ -415,6 +417,8 @@ mod tests {
                 Refusal::VersionNotSupported,
             ),
             (b"GET /readyz HTTP/1.10\r\n\r\n", Refusal::BadRequest),
+            (b"GET /readyz HTTP/x.1\r\n\r\n", Refusal::BadRequest),
+            (b"GET /readyz HTTP/1.x\r\n\r\n", Refusal::BadRequest),
             (b"GET /readyz\r\n\r\n", Refusal::BadRequest),
             (b"GET  /readyz HTTP/1.1\r\n\r\n", Refusal::BadRequest),
             (b"GET http://a/readyz HTTP/1.1\r\n\r\n", Refusal::BadRequest),
@@ -535,13 +539,24 @@ mod tests {
             waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
             "{waited:?}"
         );
-        // Closed before a whole head: nothing to answer.
+        // Closed or reset before a whole head: nothing to answer.
         let (client, mut server) = connected();
         client.shutdown(Shutdown::Write).unwrap();
         assert_eq!(
             receive(&mut server, Instant::now() + Duration::from_secs(5)),
             None
         );
+        // Reset while the read waits, so that it fails, not the timeout set before it (macOS: EINVAL once reset).
+        let (client, mut server) = connected();
+        let receiving = std::thread::spawn(move || {
+            receive(&mut server, Instant::now() + Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        assert_eq!(receiving.join().unwrap(), None);
     }
 
     /// kubelet's probe, answered over a socket and counted by path and status.
