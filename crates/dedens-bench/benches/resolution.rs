@@ -7,6 +7,7 @@
 //! response and ends; the clock is on the three calls of that exchange, the transport being the caller's. `cold` is
 //! the same from empty caches: priming, the root's referral, `com.`'s referral and the answer, the delegations
 //! the other one starts from. `warm_wire` is `warm` with the response decoded from its wire inside the clock.
+//! `entropy` and `entropy_pooled` are the randomness `dedensd` hands each step, drawn for it or from a pool.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -15,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dedens_cache::Config;
+use dedens_net::entropy::{Entropy, EntropyPool};
+use dedens_net::io::Compio;
 use dedens_proto::{Message, Name, Question, RecordType};
 use dedens_resolver::{
     Caches, DEFAULT_CAPACITY, InfraCache, Limits, Marks, Minimisation, Next, Reply, Resolution,
@@ -201,4 +204,18 @@ fn cold(bencher: Bencher<'_, '_>) {
         black_box(authorities.resolve(&capture, &caches, at));
         caches
     });
+}
+
+/// The randomness `dedensd` gives each step: drawn from the system for the step. 160 steps a sample, so that a
+/// sample of `entropy_pooled` holds ten draws of its pool.
+#[divan::bench(sample_size = 160)]
+fn entropy(bencher: Bencher<'_, '_>) {
+    bencher.bench_local(|| black_box(Entropy::from_io(&Compio).expect("randomness")));
+}
+
+/// The same from the thread's pool, as `dedensd` draws it: one system call each sixteen steps.
+#[divan::bench(sample_size = 160)]
+fn entropy_pooled(bencher: Bencher<'_, '_>) {
+    let mut pool = EntropyPool::new();
+    bencher.bench_local(|| black_box(pool.entropy(&Compio).expect("randomness")));
 }
