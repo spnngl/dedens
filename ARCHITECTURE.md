@@ -56,6 +56,8 @@
   sent and the zone handed through `Current`'s `Notifies` to `apps/dedensd/src/secondary/`, which refreshes it; out,
   each configuration built gives its zones' serials to `apps/dedensd/src/notify.rs`'s `Notifier` in the reload
   thread, whose `dedensd-notify` thread sends each new one to the zone's `notify_to` by `dedens-net`'s `notify.rs`.
+- Server, a health probe (D222): the `health` listener's `dedensd-health` thread (`apps/dedensd/src/health.rs`) reads
+  the head, `/readyz` 200 once every gate of its `Readiness` is open, the DNS listeners' when "serving" is logged.
 - Server, a response from upstream: `Message::decode` (D28) → `forward::usable` → with `dnssec: validate`,
   `validate.rs` (D77; its cost: `budget.rs`, D117; questions in flight shared: `apps/dedensd/src/flights.rs`, D86)
   → `Cache::insert` or `Cache::insert_checked`, encoded once there and served as a hit from then on (D43).

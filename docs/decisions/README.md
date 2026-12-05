@@ -121,7 +121,7 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D112 [wire format](wire-format.md): encoder's name table keyed on a hash of the whole suffix
 - D113 [server](server.md) (amended by D136): response rate limits over UDP and DoC; Server Cookies exempt
 - D114 [server](server.md): checks on what answers carry: AD is ours alone
-- D115 [server](server.md) (amended by D120, D122): configuration bounded by what the server can bear
+- D115 [server](server.md) (amended by D120, D122, D222): configuration bounded by what the server can bear
 - D116 [server](server.md) (amended by D118, D193): the cache's memory, evictions and truncated hits
 - D117 [server](server.md) (amended by D186): per-client budgets within the shared limits
 - D118 [server](server.md) (amended by D120): blocklist targets: CNAMEs to blocked names, one-label entries
@@ -222,3 +222,4 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D219 [simulation tests](simulation-tests.md): `dedensd`'s secondary zones in the simulator, family `secondary`: a primary restarted for each version, RFC 1995 §7's zone, a temporary `state_dir` per seed, the secondary starting after its clients' `start`; NOTIFY, IXFR, timers, expire, a cut AXFR, BADTIME, a restart
 - D220 [performance and safety](performance-and-safety.md): the Kubernetes names' test data from kind clusters, `testdata/kubernetes/` of Kubernetes 1.35 and 1.37 by `just kind-up`, `kind-capture`, `kind-down`: the API server's lists, pages, watches, churn and errors, CoreDNS's answers; kind and node images pinned
 - D221 [server](server.md): a Kubernetes cluster domain's records by the DNS spec 1.1.0: Service A/AAAA (every ClusterIP, ready endpoints if headless, NXDOMAIN with none), ExternalName CNAME, endpoint hostname names, SRV per named port, PTR in listed reverse zones, `dns-version` TXT, apex SOA/NS as CoreDNS; _ready_ is EndpointSlice `ready`; TTL 5 s (0-3600); no autopath, wildcards, `pods verified`, v1 Endpoints
+- D222 [server](server.md): health endpoints: `health: <address:port>`, no default; `/livez` and `/readyz` (GET, HEAD) over HTTP/1.1 on a `dedensd-health` thread, bound before the drop of root; ready once every gate (the DNS listeners first) is open, else 503 naming those closed; heads of 1 KiB within 1 s, one connection at a time, backlog 16
