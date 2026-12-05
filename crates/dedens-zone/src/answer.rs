@@ -311,24 +311,6 @@ impl Zone {
         })
     }
 
-    /// The node of `host` whose addresses an answer may carry (D206): an authoritative one, a delegation point, or
-    /// one below a delegation point, whose addresses are glue (RFC 9499) and which Knot gives as optional
-    /// additional data too. Not one below a DNAME owner, which the zone's own answers redirect (RFC 6672 §2.4).
-    ///
-    /// One lookup: an occluded node knows its cut.
-    pub(crate) fn address_node(&self, host: &Name<'_>) -> Option<&Node> {
-        let node = self.node(host)?;
-        match node.kind() {
-            Kind::Authoritative | Kind::Delegation => Some(node),
-            Kind::Occluded { cut } => self
-                .nodes
-                .get(cut)
-                .filter(|(_, cut)| cut.kind() == Kind::Delegation)
-                .map(|_| node),
-            Kind::EmptyNonTerminal => None,
-        }
-    }
-
     /// The wildcard that answers for a name whose closest encloser has the key `encloser`: not a proof-only node,
     /// which is no name (RFC 5155 §7.2.8).
     fn wildcard<'a>(&'a self, encloser: &[u8]) -> Option<Entry<'a>> {

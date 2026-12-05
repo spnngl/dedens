@@ -9,6 +9,7 @@ use dedens_proto::{
 
 use crate::denial::{Chain, Denial, Links, Params, owner_hash_of};
 use crate::keys::Keys;
+use crate::node::{Host, Hosts};
 use crate::zone::find;
 use crate::{
     Bound, ErrorKind, Kind, Limits, Node, Place, Report, RrSet, Warning, WarningKind, Zone,
@@ -414,6 +415,7 @@ impl<'l> Builder<'l> {
             });
         }
         self.report.warnings = self.warnings;
+        resolve_hosts(&mut nodes, &keys);
         Ok((
             Zone {
                 apex: self.apex,
@@ -753,6 +755,7 @@ impl<'l> Builder<'l> {
             nsec3: Links::default(),
             rrsets,
             signatures,
+            hosts: Box::default(),
         }
     }
 
@@ -780,6 +783,78 @@ impl<'l> Builder<'l> {
             }
         }
     }
+}
+
+/// Finds the hosts of each NS, MX and SRV `RRset` whose addresses an answer carries ([`Node::hosts`]), once the
+/// nodes and their kinds are final: the work of each answer's additional section done once per zone (D206).
+fn resolve_hosts(nodes: &mut [(Name<'static>, Node)], keys: &Keys) {
+    let found: Vec<Hosts> = nodes
+        .iter()
+        .map(|(owner, node)| {
+            node.rrsets()
+                .filter(|(rtype, _)| {
+                    matches!(*rtype, RecordType::NS | RecordType::MX | RecordType::SRV)
+                })
+                .map(|(rtype, set)| (rtype, hosts(nodes, keys, owner, set)))
+                .filter(|(_, hosts)| !hosts.is_empty())
+                .collect()
+        })
+        .collect();
+    for ((_, node), hosts) in nodes.iter_mut().zip(found) {
+        node.hosts = hosts;
+    }
+}
+
+/// The distinct hosts of `set`, owned by `owner`, that have addresses to give, in the order of its records. A host
+/// twice in the set (two MX of one exchange) is there once, as first written: its addresses are given once.
+fn hosts(
+    nodes: &[(Name<'static>, Node)],
+    keys: &Keys,
+    owner: &Name<'_>,
+    set: &RrSet,
+) -> Box<[Host]> {
+    let mut seen: Vec<Name<'_>> = Vec::new();
+    let mut hosts = Vec::new();
+    for rdata in set.rdatas() {
+        let host = match rdata.data() {
+            RData::Ns(name) => name,
+            RData::Mx(mx) => mx.exchange,
+            RData::Srv(srv) => srv.target,
+            _ => continue,
+        };
+        if seen.contains(&host) {
+            continue;
+        }
+        if let Some(at) = address_node(nodes, keys, &host)
+            && let Some((name, _)) = nodes.get(at)
+        {
+            hosts.push(Host {
+                node: at,
+                written: (!host.labels().eq(name.labels())).then(|| host.clone().into_owned()),
+                below: host.is_within(owner),
+            });
+        }
+        seen.push(host);
+    }
+    hosts.into_boxed_slice()
+}
+
+/// The position of the node of `host` whose addresses an answer may carry (D206), if it has any: an authoritative
+/// one, a delegation point, or one below a delegation point, whose addresses are glue (RFC 9499) and which Knot
+/// gives as optional additional data too. Not one below a DNAME owner, which the zone's own answers redirect (RFC
+/// 6672 §2.4).
+fn address_node(nodes: &[(Name<'static>, Node)], keys: &Keys, host: &Name<'_>) -> Option<usize> {
+    let at = keys.position(host)?;
+    let (_, node) = nodes.get(at)?;
+    let gives = match node.kind() {
+        Kind::Authoritative | Kind::Delegation => true,
+        Kind::Occluded { cut } => nodes
+            .get(cut)
+            .is_some_and(|(_, cut)| cut.kind() == Kind::Delegation),
+        Kind::EmptyNonTerminal => false,
+    };
+    let addressed = node.rrset(RecordType::A).is_some() || node.rrset(RecordType::AAAA).is_some();
+    (gives && addressed).then_some(at)
 }
 
 /// Whether `node` holds NSEC3 records and nothing else.

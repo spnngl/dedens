@@ -137,6 +137,15 @@ fn load_dedens(bencher: Bencher<'_, '_>) {
     });
 }
 
+/// The load of the captured root zone: a delegation for each top-level domain, whose name servers' addresses the
+/// build finds for the referrals' additional sections (D206).
+#[divan::bench]
+fn load_root(bencher: Bencher<'_, '_>) {
+    let text = std::fs::read_to_string(dedens_testkit::path("authoritative/zones/root.zone"))
+        .expect("the captured root zone");
+    bencher.bench_local(|| loaded(Name::root(), black_box(&text)));
+}
+
 #[divan::bench]
 fn read_domain(bencher: Bencher<'_, '_>) {
     let text = zone(ZONE_HOSTS);

@@ -2332,11 +2332,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   reader hands it back to the caller); the journal's file is D207's. Layout: a sorted `Vec` of names in canonical order (a `BTreeMap` first, D206) (`Name` orders so, RFC 4034 §6.1,
   moved from `denial`, which amends D74 where the order was private), each `Node` with its `RRset`s by type, RDATA
   already wire bytes, the RRSIGs apart by the type they cover, a `Kind` (authoritative, delegation point, occluded,
-  empty non-terminal) and the wildcard and DNAME owner marks; beside the nodes, each one's lookup key, which the
-  searches compare (D206). Every ancestor of a name down to the apex is a node
-  (RFC 4592 §2.2.2). An `RRset` has one TTL and its duplicates merged. A sequence and not a trie: answering needs a
-  lookup and a predecessor in canonical order (NSEC), which a sorted sequence gives; D206 replaced the first
-  layout, a `BTreeMap`, by a `Vec`, measured.
+  empty non-terminal), the wildcard and DNAME owner marks, and the places of the nodes whose addresses its NS, MX
+  and SRV records' hosts give (D206); beside the nodes, each one's lookup key, which the searches compare (D206).
+  Every ancestor of a name down to the apex is a node (RFC 4592 §2.2.2). An `RRset` has one TTL and its duplicates
+  merged. A sequence and not a trie: answering needs a lookup and a predecessor in canonical order (NSEC), which a
+  sorted sequence gives; D206 replaced the first layout, a `BTreeMap`, by a `Vec`, measured.
   - Errors, each with file, line and column (`ZoneReader::at`), all reported up to `Limits::errors`, the load
     refused: another class than the first record's (RFC 1035 §5.2), a record outside the zone (§5.2), RDATA its
     type refuses, no SOA at the apex, a second SOA or one below the apex, no NS at the apex (§5.2), a CNAME beside
@@ -2555,14 +2555,38 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (D203 difference 1, Knot). Knot adds SVCB and HTTPS records too: left to TODECIDE. An answer's addresses come
     from authoritative nodes, then, as optional data, from glue below a delegation point, as Knot does: the root
     zone's `. NS` priming answer (RFC 8109 §3) carries the root servers' addresses, which sit below `net.`'s
-    delegation. One lookup of the host decides: an authoritative node, a delegation point itself, or a node whose
-    cut is a delegation (`Zone::address_node`) has its addresses given; one below a DNAME owner never (RFC 6672
+    delegation. The host's node decides: an authoritative node, a delegation point itself, or a node whose cut is a
+    delegation (`fn address_node`, `builder.rs`) has its addresses given; one below a DNAME owner never (RFC 6672
     §2.4; Knot gives them, so `reference.rs` leaves them out of its side). An address at a delegation point is
     glue for it, as Knot gives it. It is never required, so no TC. A referral takes them by the same rule.
     The collection is bounded by what the response can hold: it stops between two hosts once the records taken
     (12 bytes at least each, and the RDATA) pass the limit `fill` is given, the requester's size or 65 535, so an
     `RRset` of 100 hosts of 200 addresses each costs a response's worth, 5 µs, and not 20 000 records, 3.5 ms; a
-    host is looked at once however many records name it.
+    host is taken once however many records name it, as first written.
+    The hosts are found when the zone is built (`Node::hosts`, step 03 of the authoritative speed-up; Knot's
+    `additional` of each `RRset`, set when the zone is adjusted): for each NS, MX and SRV `RRset`, the place of each
+    distinct host's node that has addresses to give, the name as the record writes it when its case differs from
+    the node's (the owner of the addresses in the answer, as before), and whether it is at or below the `RRset`'s
+    owner (a referral's required glue). `Builder::finish` finds them last, from the final kinds and keys, so a
+    load, `Zone::apply` (D207), UPDATE (D216) and a secondary's transfers (D215) keep them in step, and an answer
+    neither reads RDATA nor looks a host up. A host with no addresses to give is left out: it added nothing, and
+    the bound above is checked between hosts as before, so the records and their order are the same. `Node`'s
+    equality leaves them out, found from the rest of the zone in an order of RDATA that `RrSet`'s ignores.
+    Gain on the bench machine (`docs/benchmarks.md`, D213): a root referral 6.4-6.5 → 3.8-3.9 µs (`reply_root`),
+    6.8-6.9 → 4.0-4.3 µs under DO (`reply_signed`), an MX of 100 hosts of the zone 64-68 → 25 µs (`reply_mx`); end
+    to end, the CPU a query at the common rate 12.5 → 11.7 µs (`authoritative`) and 13.6 → 12.7 µs
+    (`authoritative-dnssec`), Knot's flat or up. Cost: 16 bytes a node and the hosts' lists, the RSS of the signed
+    `big.example.` 230.2 → 233.6 MB and of the root zone 26.3 → 26.8 MB; loads 3 to 8 % longer (`load_root`).
+    Proof: every answer test, Knot's captures and the harness's 1000 answers against Knot unchanged; the property
+    test of `tests/additional.rs` checks the hosts found at build against a lookup of each host when asked
+    (`looked_up`, this rule) over generated zones: hosts in and out of the zone, at the apex, below a delegation or a
+    DNAME, matched only by a wildcard, written in another case, with a short limit, once loaded and after a
+    changeset and an UPDATE to another zone.
+    Rejected: the hosts per `RRset` (16 bytes more for each, where a node holds them for its few NS, MX and SRV
+    sets); a table beside the nodes (spares the 16 bytes a node, 3.5 MB of the signed zone, for a search in each
+    answer); a copy of each host's name (only one written in another case needs it: 24 bytes and an allocation each
+    otherwise); the places of the A and AAAA `RRset`s rather than the node's (a pointer into the node each, for an
+    index the answer does anyway).
   - Referral (RFC 9471): NS in the authority, glue first for the servers inside the delegated domain (required), then
     the other servers' addresses in the zone, glue below another cut included (RFC 9471 §2.2; optional). TC is set
     only when required glue does not fit (§3.1: a response without in-domain glue is useless); optional glue is
