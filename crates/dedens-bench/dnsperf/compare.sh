@@ -10,8 +10,8 @@
 # Modes: udp, tcp, dot (from the cache); forward, forward-tcp (the cache-hot names from a cold cache); miss (unique
 # names, each upstream); dnssec (miss, validated); blocked (the 1M-name list); recurse, recurse-dnssec (unique
 # names resolved from the root hints of a mini Internet of three Knot authorities on 127.0.0.2-4:53, which needs
-# `net.ipv4.ip_unprivileged_port_start` at 53 or less; dedensd and Unbound only, D201); crosscheck (TelltaleDNS's
-# own `bench/run.sh smoke --target` against dedensd, once). `cores` (1): the server's cores, 0 to cores-1; Knot on
+# `net.ipv4.ip_unprivileged_port_start` at 53 or less unless run as root; dedensd and Unbound only, D201);
+# crosscheck (TelltaleDNS's own `bench/run.sh smoke --target` against dedensd, once). `cores` (1): the server's cores, 0 to cores-1; Knot on
 # the last core, dnsperf on those between, unless DEDENS_SERVER_CPUS, DEDENS_KNOT_CPUS or DEDENS_LOAD_CPUS say.
 # DEDENS_CONTAINER: the engine (docker; podman). DEDENS_ROUNDS (2), DEDENS_DURATION (10, seconds a run),
 # DEDENS_SERVERS ("dedensd telltale unbound coredns"; a name twice for an A/A run, `dedensd-8mib` for dedensd on an

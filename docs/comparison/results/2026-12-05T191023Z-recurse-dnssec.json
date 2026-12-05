@@ -1,0 +1,730 @@
+{
+ "mode": "recurse-dnssec",
+ "time": "2026-12-05T19:10:23Z",
+ "versions": {
+  "telltale": "0.6.0",
+  "unbound": "1.26.2",
+  "coredns": "1.15.0",
+  "knot": "3.6.2",
+  "nsd": "4.15.4"
+ },
+ "host": {
+  "system": "Linux",
+  "kernel": "7.2.11-200.fc44.x86_64",
+  "cpu": "AMD EPYC-Milan Processor",
+  "cores": 4,
+  "load_avg_start": [
+   3.88427734375,
+   3.0205078125,
+   2.5546875
+  ],
+  "container_cores": 4,
+  "load_avg_end": [
+   1.9609375,
+   2.61669921875,
+   2.4951171875
+  ]
+ },
+ "engine": "podman version 5.8.9",
+ "pinning": "cpuset",
+ "servers": [
+  "dedensd",
+  "unbound"
+ ],
+ "config_names": [
+  "lean"
+ ],
+ "cpus": {
+  "server": "0-0",
+  "loader": "1-2",
+  "knot": "3"
+ },
+ "rounds": 3,
+ "duration_s": 10,
+ "outstanding": 500,
+ "configs": {
+  "unbound-recurse.conf": "a719e61ccf8a637674e0abbe4f5f95112a1a91fa0d7efc6107f54213fd4163b0",
+  "dedensd-recurse.yaml": "cf758fb22dc8b26814253f2b5825e379d09c717aedf4c86e871b65877eae2c4b"
+ },
+ "corpora": {
+  "recurse-unique.txt": "d9524ac9368522859d28f91912547cc6bc98cde675d7ed72710a9dd29c68732c"
+ },
+ "starts": [
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 63.230205,
+   "idle_mib": 3.79296875,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 74.073091,
+   "idle_mib": 3.79296875,
+   "driver": "io_uring"
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 75.790891,
+   "idle_mib": 4.00390625
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 71.331702,
+   "idle_mib": 4.00390625
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 64.48078,
+   "idle_mib": 4.01171875
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 72.044553,
+   "idle_mib": 4.0078125
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 74.237758,
+   "idle_mib": 3.984375
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 69.940348,
+   "idle_mib": 3.9921875
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 69.543052,
+   "idle_mib": 3.98046875
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 63.351703,
+   "idle_mib": 3.984375
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 70.775307,
+   "idle_mib": 3.765625,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 64.972954,
+   "idle_mib": 3.75,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 67.429066,
+   "idle_mib": 3.765625,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 74.822082,
+   "idle_mib": 3.74609375,
+   "driver": "io_uring"
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 95.183178,
+   "idle_mib": 3.9921875
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 81.264017,
+   "idle_mib": 3.98828125
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 70.183004,
+   "idle_mib": 3.9921875
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 65.926273,
+   "idle_mib": 3.99609375
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 64.384411,
+   "idle_mib": 3.79296875,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "start_ms": 67.430067,
+   "idle_mib": 3.78125,
+   "driver": "io_uring"
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 62.158797,
+   "idle_mib": 3.984375
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "start_ms": 62.528912,
+   "idle_mib": 4.0
+  }
+ ],
+ "checks": [
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  },
+  {
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "rcodes": {
+    "NOERROR": 1000
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {
+    "sld": {
+     "A": 1.0
+    },
+    "tld": {},
+    "root": {}
+   }
+  }
+ ],
+ "runs": [
+  {
+   "sent": 471829,
+   "completed": 471712,
+   "lost": 117,
+   "qps": 47151.702771,
+   "seconds": 10.004135,
+   "avg_ms": 9.731,
+   "rcodes": {
+    "NOERROR": 59663,
+    "SERVFAIL": 412049
+   },
+   "p99_ms": 139.263,
+   "p99.9_ms": 655.359,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 17.338963180923955,
+   "server_user_us_per_query": 6.296384234448138,
+   "server_system_us_per_query": 11.042578946475816,
+   "server_busy": 0.8091498070086561,
+   "loader_busy": 0.23154850685226172,
+   "knot_busy": 0.06125174280674591,
+   "loaded_mib": 59.98046875,
+   "peak_mib": 62.00390625,
+   "void": [
+    "rcodes"
+   ]
+  },
+  {
+   "sent": 72829,
+   "completed": 71685,
+   "lost": 1144,
+   "qps": 7142.909811,
+   "seconds": 10.035826,
+   "avg_ms": 38.426,
+   "rcodes": {
+    "NOERROR": 71685
+   },
+   "p99_ms": 60.415000000000006,
+   "p99.9_ms": 65.535,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 127.26541117388575,
+   "server_user_us_per_query": 90.46663876682709,
+   "server_system_us_per_query": 36.79877240705866,
+   "server_busy": 0.7820753066059017,
+   "loader_busy": 0.19687592521126734,
+   "knot_busy": 0.10059018637533099,
+   "loaded_mib": 19.640625,
+   "peak_mib": 21.8203125,
+   "void": [
+    "loss"
+   ]
+  },
+  {
+   "sent": 64280,
+   "completed": 64280,
+   "lost": 0,
+   "qps": 6427.739677,
+   "seconds": 10.000405,
+   "avg_ms": 2.012,
+   "rcodes": {
+    "NOERROR": 64280
+   },
+   "p99_ms": 16.383000000000003,
+   "p99.9_ms": 22.015,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": 6428.6188299000005,
+   "server_cpu_us_per_query": 140.4886589919104,
+   "server_user_us_per_query": 94.03906347230865,
+   "server_system_us_per_query": 46.44961107654014,
+   "server_busy": 0.8964205879474688,
+   "loader_busy": 0.07712154833855041,
+   "knot_busy": 0.12935029776451754,
+   "loaded_mib": 15.37109375,
+   "peak_mib": 16.90625,
+   "void": []
+  },
+  {
+   "sent": 32130,
+   "completed": 32130,
+   "lost": 0,
+   "qps": 3212.873734,
+   "seconds": 10.000393,
+   "avg_ms": 0.326,
+   "rcodes": {
+    "NOERROR": 32130
+   },
+   "p99_ms": 0.975,
+   "p99.9_ms": 2.175,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "half",
+   "rate": 3213.8698385,
+   "server_cpu_us_per_query": 160.18107687519452,
+   "server_user_us_per_query": 100.84089635854342,
+   "server_system_us_per_query": 59.34014939309057,
+   "server_busy": 0.511014922228046,
+   "loader_busy": 0.045004225602046005,
+   "knot_busy": 0.09682440885847134,
+   "loaded_mib": 13.34765625,
+   "peak_mib": 14.4609375,
+   "void": []
+  },
+  {
+   "sent": 70776,
+   "completed": 69631,
+   "lost": 1145,
+   "qps": 6939.455886,
+   "seconds": 10.034072,
+   "avg_ms": 39.434,
+   "rcodes": {
+    "NOERROR": 69631
+   },
+   "p99_ms": 62.463,
+   "p99.9_ms": 69.631,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 131.41459981904612,
+   "server_user_us_per_query": 92.9956772127357,
+   "server_system_us_per_query": 38.41892260631041,
+   "server_busy": 0.8232000760358519,
+   "loader_busy": 0.1665151383732442,
+   "knot_busy": 0.10609066964075169,
+   "loaded_mib": 19.421875,
+   "peak_mib": 21.640625,
+   "void": [
+    "loss"
+   ]
+  },
+  {
+   "sent": 62450,
+   "completed": 62450,
+   "lost": 0,
+   "qps": 6244.776437,
+   "seconds": 10.000358,
+   "avg_ms": 0.6449999999999999,
+   "rcodes": {
+    "NOERROR": 62450
+   },
+   "p99_ms": 6.143,
+   "p99.9_ms": 13.311,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": 6245.5102974,
+   "server_cpu_us_per_query": 141.30941553242593,
+   "server_user_us_per_query": 94.7177101681345,
+   "server_system_us_per_query": 46.591705364291435,
+   "server_busy": 0.8759675740400494,
+   "loader_busy": 0.07617600040674007,
+   "knot_busy": 0.1387864130597091,
+   "loaded_mib": 13.87890625,
+   "peak_mib": 15.25390625,
+   "void": []
+  },
+  {
+   "sent": 31220,
+   "completed": 31220,
+   "lost": 0,
+   "qps": 3121.949112,
+   "seconds": 10.000163,
+   "avg_ms": 0.34600000000000003,
+   "rcodes": {
+    "NOERROR": 31220
+   },
+   "p99_ms": 1.471,
+   "p99.9_ms": 3.967,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "half",
+   "rate": 3122.3882185,
+   "server_cpu_us_per_query": 165.0737668161435,
+   "server_user_us_per_query": 105.85909673286355,
+   "server_system_us_per_query": 59.21467008327995,
+   "server_busy": 0.5108406880966841,
+   "loader_busy": 0.042636329339844625,
+   "knot_busy": 0.0933197627313116,
+   "loaded_mib": 13.421875,
+   "peak_mib": 14.6875,
+   "void": []
+  },
+  {
+   "sent": 422655,
+   "completed": 422170,
+   "lost": 485,
+   "qps": 42195.746003,
+   "seconds": 10.005037,
+   "avg_ms": 9.407,
+   "rcodes": {
+    "NOERROR": 59943,
+    "SERVFAIL": 362227
+   },
+   "p99_ms": 75.77499999999999,
+   "p99.9_ms": 655.359,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 19.055593718170407,
+   "server_user_us_per_query": 7.2398583509012955,
+   "server_system_us_per_query": 11.815732998555085,
+   "server_busy": 0.7976071307847595,
+   "loader_busy": 0.27124006294404607,
+   "knot_busy": 0.09217876415852373,
+   "loaded_mib": 63.890625,
+   "peak_mib": 65.99609375,
+   "void": [
+    "rcodes"
+   ]
+  },
+  {
+   "sent": 455857,
+   "completed": 455516,
+   "lost": 341,
+   "qps": 45529.763925,
+   "seconds": 10.004796,
+   "avg_ms": 9.336,
+   "rcodes": {
+    "NOERROR": 60080,
+    "SERVFAIL": 395436
+   },
+   "p99_ms": 61.439,
+   "p99.9_ms": 671.7429999999999,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 17.726727491460235,
+   "server_user_us_per_query": 6.603917315747416,
+   "server_system_us_per_query": 11.122812371025386,
+   "server_busy": 0.7966241627861449,
+   "loader_busy": 0.29238484016469063,
+   "knot_busy": 0.08496023597494022,
+   "loaded_mib": 62.53515625,
+   "peak_mib": 65.54296875,
+   "void": [
+    "rcodes"
+   ]
+  },
+  {
+   "sent": 73600,
+   "completed": 72445,
+   "lost": 1155,
+   "qps": 7219.372253,
+   "seconds": 10.034806,
+   "avg_ms": 37.602,
+   "rcodes": {
+    "NOERROR": 72445
+   },
+   "p99_ms": 58.367000000000004,
+   "p99.9_ms": 62.463,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 125.89026157774863,
+   "server_user_us_per_query": 89.06193664159017,
+   "server_system_us_per_query": 36.82831113258334,
+   "server_busy": 0.7672788758353343,
+   "loader_busy": 0.20540437255982183,
+   "knot_busy": 0.09517127914813184,
+   "loaded_mib": 18.796875,
+   "peak_mib": 21.19140625,
+   "void": [
+    "loss"
+   ]
+  },
+  {
+   "sent": 64970,
+   "completed": 64970,
+   "lost": 0,
+   "qps": 6496.799249,
+   "seconds": 10.000309,
+   "avg_ms": 2.2720000000000002,
+   "rcodes": {
+    "NOERROR": 64970
+   },
+   "p99_ms": 32.766999999999996,
+   "p99.9_ms": 43.007,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "sat",
+   "rate": 6497.435027699999,
+   "server_cpu_us_per_query": 137.77412651993228,
+   "server_user_us_per_query": 94.68236108973372,
+   "server_system_us_per_query": 43.091765430198556,
+   "server_busy": 0.8864252075262405,
+   "loader_busy": 0.06591892415257557,
+   "knot_busy": 0.1400098048170848,
+   "loaded_mib": 18.07421875,
+   "peak_mib": 19.9609375,
+   "void": []
+  },
+  {
+   "sent": 32480,
+   "completed": 32480,
+   "lost": 0,
+   "qps": 3247.870085,
+   "seconds": 10.0004,
+   "avg_ms": 0.331,
+   "rcodes": {
+    "NOERROR": 32480
+   },
+   "p99_ms": 1.279,
+   "p99.9_ms": 3.519,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "half",
+   "rate": 3248.3996245,
+   "server_cpu_us_per_query": 156.61333128078817,
+   "server_user_us_per_query": 102.19177955665025,
+   "server_system_us_per_query": 54.421520935960594,
+   "server_busy": 0.5044112232804107,
+   "loader_busy": 0.043490387014712646,
+   "knot_busy": 0.11122320816881892,
+   "loaded_mib": 13.42578125,
+   "peak_mib": 14.41015625,
+   "void": []
+  },
+  {
+   "sent": 32130,
+   "completed": 32130,
+   "lost": 0,
+   "qps": 3212.902328,
+   "seconds": 10.000304,
+   "avg_ms": 0.305,
+   "rcodes": {
+    "NOERROR": 32130
+   },
+   "p99_ms": 0.9269999999999999,
+   "p99.9_ms": 2.367,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-recurse.yaml",
+   "kind": "common",
+   "rate": 3213.8698385,
+   "server_cpu_us_per_query": 133.64282601929662,
+   "server_user_us_per_query": 64.6577030812325,
+   "server_system_us_per_query": 68.98512293806411,
+   "server_busy": 0.42407373911232865,
+   "loader_busy": 0.057124830655809,
+   "knot_busy": 0.10190494487048961,
+   "loaded_mib": 32.98828125,
+   "peak_mib": 34.03515625,
+   "void": []
+  },
+  {
+   "sent": 32130,
+   "completed": 32130,
+   "lost": 0,
+   "qps": 3212.84996,
+   "seconds": 10.000467,
+   "avg_ms": 0.33599999999999997,
+   "rcodes": {
+    "NOERROR": 32130
+   },
+   "p99_ms": 1.343,
+   "p99.9_ms": 3.967,
+   "version": "2.14.0",
+   "label": "unbound",
+   "server": "unbound",
+   "template": "unbound-recurse.conf",
+   "kind": "common",
+   "rate": 3213.8698385,
+   "server_cpu_us_per_query": 159.951976346094,
+   "server_user_us_per_query": 99.68026766262061,
+   "server_system_us_per_query": 60.271739807033924,
+   "server_busy": 0.5083124263621583,
+   "loader_busy": 0.045491192593616635,
+   "knot_busy": 0.09221883116414265,
+   "loaded_mib": 13.47265625,
+   "peak_mib": 14.55078125,
+   "void": []
+  }
+ ],
+ "common_rate": 3213.8698385
+}

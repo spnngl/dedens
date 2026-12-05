@@ -318,8 +318,9 @@ class Bench:
         if min(self.count.values()) < 1 or n < needed:
             raise SystemExit(f"{n} cores: not enough for {cores} server cores, a loader core"
                              + ("" if self.authoritative else " and a Knot core"))
+        # A root caller's containers run as root (`--user 0:0`), which binds port 53 whatever the sysctl.
         low = pathlib.Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
-        if self.spec.get("recursive") and int(low.read_text()) > 53:
+        if self.spec.get("recursive") and os.getuid() != 0 and int(low.read_text()) > 53:
             raise SystemExit("the authorities listen on port 53: `sudo sysctl net.ipv4.ip_unprivileged_port_start=53`, "
                              "back to its value after the run")
         self.engine = Engine(os.environ.get("DEDENS_CONTAINER", "docker"), work, os.environ["DEDENS_IMAGE"], cpus)

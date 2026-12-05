@@ -383,14 +383,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     stage (new: a `named.root`-style file in place of the bundled root and TLD hints, D195), `root-hints` in
     Unbound. `dedensd` lets the resolver ask loopback authorities (`query_local_addresses`, one line of
     `compare/dedensd-recurse.yaml`); Unbound has `do-not-query-localhost: no`. The sysctl
-    `net.ipv4.ip_unprivileged_port_start` must be 53 or less, which the run checks. The rest is D183's: same
-    versions, a share of the machine each, lean and shipped configurations (one file each here), right answers first
-    (the sample equal to the zone's Knot's, AD set for `recurse-dnssec`), void runs, a common rate, A/A. `dedensd-8mib`
-    (caches at Unbound's sizes) is a server of these modes too, as in D183.
+    `net.ipv4.ip_unprivileged_port_start` must be 53 or less, which the run checks, unless the harness runs as root:
+    its containers then run as root (`--user 0:0`, D213), which binds port 53 whatever the sysctl. The rest is
+    D183's: same versions, a share of the machine each, lean and shipped configurations (one file each here), right
+    answers first (the sample equal to the zone's Knot's, AD set for `recurse-dnssec`), void runs, a common rate,
+    A/A. `dedensd-8mib` (caches at Unbound's sizes) is a server of these modes too, as in D183.
   - Not measured: TelltaleDNS (its `recursive://` upstream has the 13 root addresses built in, no setting to point it
     at ours) and CoreDNS (no recursion).
   - Also recorded: the questions each authority answers per client question over the check pass (Knot's `mod-stats`),
     and the server's CPU split in user and system time.
+  - The run of record is the bench machine of D213 (`docs/benchmarks.md`: 4 vCPU AMD EPYC-Milan, Fedora CoreOS, a k3s
+    control plane beside), not D183's VPS: `just bench-compare recurse` and `recurse-dnssec` at 1 and 2 server cores,
+    `DEDENS_ROUNDS=3`, and an A/A run at 1 core (`DEDENS_SERVERS="dedensd unbound dedensd unbound"`) for the noise,
+    with root podman as D213's. At 2 server cores the loader and the three Knot processes have a core each.
   - Criterion: `benches/resolution.rs` (one resolution step with the delegations cached, and from empty caches, on
     the capture `signed-com`); the scrubbing of a referral is `benches/scrub.rs` (D192).
   Rejected: real TLD names (the 1000 parents of TelltaleDNS's miss-heavy corpus under eight TLDs would need as many
