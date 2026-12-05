@@ -779,7 +779,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     §4.3, a guess: needs upstream. Truncation says nothing about the data.
   Tests: `dedens-server/tests/{dnssec,wire}.rs`, `dedens-net/tests/exchange.rs`,
   `dedens-cache/tests/checked.rs`.
-- D115 (amends D42, D44, D45, D57, D66, D79; amended by D120, D122) Configuration bounds, from the audit (L14, L15, E5): what the file
+- D115 (amends D42, D44, D45, D57, D66, D79; amended by D120, D122, D222) Configuration bounds, from the audit (L14, L15, E5): what the file
   says is held to what the server can bear, and what a variable holds cannot become configuration.
   - Key files. One check, `config::guard_key`, on the open file (no swap between check and read), for the TLS key
     and the ODoH key (D79, which warned on any group or other bit): a key others can access (`& 0o007`) is refused,
@@ -3576,3 +3576,33 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     API (deprecated by Kubernetes for EndpointSlice).
   - Not yet: multicluster names (`clusterset.local`, ServiceImport), zonal topology names, changes pushed to clients
     (DSO, RFC 8490).
+- D222 (amends D115) Health endpoints: `health: <address:port>` (no default, no listener) answers kubelet's HTTP
+  probes, `GET` or `HEAD` of `/livez` and `/readyz`, on a listener of its own (`apps/dedensd/src/health.rs`). The
+  image is `scratch`: no shell for an exec probe, and a DNS probe of the server's own port says nothing of a stage
+  that is not ready. The health half of TODECIDE's exporter entry; `/metrics` stays there.
+  - The listener: plain HTTP/1.1 on the `dedensd-health` thread, blocking `std::net`, no new dependency (no tokio,
+    no hyper; D57's downloads are as plain). Bound with the DNS sockets, before the drop of root (D122), so a taken
+    address fails the start; the thread starts after it. A changed `health` takes a restart (`Fixed`, as `listen`).
+    Each connection is read, answered with `Connection: close`, and closed: no keep-alive, as kubelet's prober asks
+    none (`DisableKeepAlives`, `pkg/probe/http/http.go`).
+  - Readiness: `Readiness` holds named gates, each opened once by what it waits for and never closed again. The
+    gate `listeners` opens once every serving thread has its sockets, just before "serving" is logged; step 08's
+    Kubernetes gate is the next. `/livez` is 200 while the thread runs; `/readyz` 200 once every gate is open,
+    else 503 with `closed: <names>`. CoreDNS splits them (`health` :8080 `/health` with lameduck, `ready` :8181
+    `/ready` once every plugin says); TelltaleDNS serves `/livez`, `/healthz`, `/readyz` on one listener (axum);
+    one listener and the Kubernetes names (`/livez`, `/readyz`, as the API server's) are enough here.
+  - The head (RFC 9112 §2.2, §3): the request line alone, header fields skipped, origin-form only, a query
+    ignored, LF alone a line end, empty lines before it skipped. Other path 404, other method 405 with `Allow`,
+    not HTTP/1.x 400 or 505 (RFC 9110 §15). Bounds: `HEAD_MAX` 1 KiB (414 for a longer request line, 400 for a
+    longer head; Go's server reads 1 MiB), `REQUEST_TIME` 1 s for the whole head (408 after; kubelet's
+    `timeoutSeconds` default; CoreDNS waits 5 s), one connection at a time (a slow client holds the others 1 s at
+    most), `BACKLOG` 16 (three probes a container every 10 s; `std::net`'s 128 would queue clients past their
+    timeout). Log: `info` once bound, nothing per probe. Metric `dedensd_health_requests_total` by `path`
+    (`/livez`, `/readyz`, `other`) and `status`.
+  - Tests: `health.rs` the heads of kubelet's prober (Kubernetes v1.36.6) and of curl, captured by
+    `testdata/health/capture.go`, read only whole, each refusal and bound, the responses, gates (one held closed
+    stays 503), a probe counted over a socket; `tests/health.rs` kubelet's head answered 200 once "serving" is
+    logged, `HEAD`, 404, a reload moving `health` warned of and kept. Fuzz target `read_probe`.
+  - Rejected: `metrics-exporter-prometheus`'s listener (hyper on tokio, for two paths); the DNS port answering
+    probes (a TCP probe says the socket is bound, not that the server is ready); a thread per connection (unbounded
+    threads for a probe); keep-alive (kubelet sends one request a connection).

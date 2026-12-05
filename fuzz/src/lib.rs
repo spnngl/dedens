@@ -29,7 +29,7 @@ mod zone;
 
 pub use cli::{parse_command_line, parse_rdap};
 pub use coap::{coap_doc, parse_coap, parse_link_format};
-pub use daemon::read_config;
+pub use daemon::{read_config, read_probe};
 pub use dnscrypt::{
     dnscrypt_control, dnscrypt_decrypt, dnscrypt_encrypt_response, dnscrypt_tamper_query,
     dnscrypt_tamper_response, dnscrypt_ticket, dnscrypt_unpad, parse_dnscrypt_certificate,
@@ -123,6 +123,7 @@ targets! {
     parse_command_line,
     parse_rdap,
     read_config,
+    read_probe,
     parse_root_hints,
     parse_tlds_json,
     rrset_cache_insert,
