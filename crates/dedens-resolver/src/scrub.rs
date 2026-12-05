@@ -849,6 +849,13 @@ impl<'m, 'z> Scrub<'m, 'z> {
     /// Keeps the RRSIGs of `section` covering an `RRset` of `sets`, each into the set it covers, at most
     /// [`MAX_SIGNATURES`] an `RRset`.
     fn sign(&mut self, section: Section, sets: &mut [&mut Vec<Record<'m>>]) {
+        // Most responses are unsigned: no map of the sets for them.
+        if !self
+            .pending(section)
+            .any(|(_, r)| r.rtype() == RecordType::RRSIG)
+        {
+            return;
+        }
         let mut covered: HashMap<(Name<'m>, RecordType), (usize, usize)> = HashMap::new();
         for (set, records) in sets.iter().enumerate() {
             for r in records.iter() {
