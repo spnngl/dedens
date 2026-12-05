@@ -2368,6 +2368,34 @@ At saturation, the same session, `main` → tree, medians (range), queries/s; th
 maximum 4-13 → 8-135 ms (3.7-158 in D123's runs); no query lost. One `sendto` a reply under a flood costs less than D123's batches on the
 ring, and a reply no longer waits behind a batch.
 
+### The first pass on the bench machine
+
+The first pass, profiled as the cost of a hit was (2026-12-05, `main` at 88e2b1ee, [the bench
+machine](#the-run-of-record-the-bench-machine-step-00-of-the-speed-up), load 1.0-3.1). `just bench-compare forward
+1` (`DEDENS_SERVERS="dedensd unbound"`, lean, 3 rounds, 0 void): saturation 105.8k (94.2-114.2) against Unbound's
+82.3k (79.2-82.5), common rate 41 132/s, where `dedensd` spends 10.0 µs a query at 0.19 / 5.63 ms and 5 / 10 MiB
+idle / loaded, Unbound 10.8 at 0.17 / 4.61 and 4 / 10, 294 queries lost. Then each server started cold on core 0,
+Knot on core 3, the 1000 probes of the harness, and three passes of the corpus (9612 distinct names in 200 000, 4.8%
+upstream in the first) at that rate with no restart, three rounds alternating: median µs a query (user part) and
+average / p99 / p99.9 ms:
+
+| Pass | `dedensd` | Unbound |
+|---|---|---|
+| first | 9.80 (9.72-10.34; user 1.14), 0.19 / 4.99 / 31.7 | 10.74 (10.55-11.18; 1.41), 0.18 / 4.22 / 10.5, 295 lost |
+| second | 8.91 (0.72), 0.05 / 0.30 / 1.66 | 9.13 (1.03), 0.05 / 0.25 / 0.99 |
+| third | 8.76 (0.82), 0.05 / 0.19 / 1.50 | 8.77 (0.89), 0.05 / 0.34 / 1.60 |
+
+- At 1 core neither gap of the VPS stands: the first pass costs `dedensd` 0.91 of Unbound's CPU, and what it adds over
+  the third, 1.0 µs a query, is half of what it adds to Unbound's (2.0). The averages are alike; the p99.9 of
+  `dedensd` (two clusters, 4-10 and 20-32 ms, about 500 queries) is the upstream's tail, which Unbound turns into
+  0.15% lost instead (dnsperf's 2 s timeout); the forward stage's timeout is 3 s, so no retry is in it.
+- `perf record -F 999 --call-graph fp` of a frame-pointer build on core 0 over the first and second passes (`perf`
+  in a privileged container, host sysctls unchanged): 89% of `dedensd`'s samples are the kernel's in both, led by
+  the host's nftables (`nft_do_chain` 6.4%) and audit (2.3-2.7%); `sendto` with what it calls 45%. The first pass
+  adds `io_uring_enter` (11.8% against 9.8%) and the upstream exchange (`upstream::fetch` and its tasks, 1.9%): the
+  5% of names sent upstream. Page faults are 0.17% of its samples, the cache's insert 0.33%: fresh memory and the
+  cache growing cost nothing to see at this rate.
+
 ### Where the memory goes
 
 3-core `miss` loaded (`main` at c9c7be7a, 2026-11-16): one saturation pass of the corpus from a cold start, two
@@ -2410,6 +2438,39 @@ The cache's size shows where the cache fills, `miss`: 64 to 42 MiB at 1 core, 14
 hold the same, and at 3 cores that is the receive buffers under THP. The rates are within the runs' spread but
 3-core `miss`, 1.21× lower with the full 8 MiB cache evicting (ranges 44.6-52.9 and 39.5-40.9), not measured
 further.
+
+### Idle memory
+
+Idle (2026-12-05, `main` at 88e2b1ee, the bench machine, THP `madvise`, load 0.3-0.8): the harness's musl binary
+and configuration, started cold in its image on core 0 (more cores: from 0), one query answered, read 1 s after;
+the cgroup's anonymous MiB (the harness's idle figure), runs alternating, Unbound the same way:
+
+| Server | as shipped | `MIMALLOC_ALLOW_THP=0` |
+|---|---|---|
+| `dedensd`, 1 core | 5.47 (5.45-5.50, 3 runs) | 3.65 (3.64-3.68, 3) |
+| `dedensd`, 1 core, no TLS listener | 5.35 (5.34-5.35, 2) | 3.55 (2) |
+| `dedensd`, 2 cores | | 5.63 |
+| `dedensd`, 3 cores | | 7.65 |
+| Unbound, 1 core | 4.05 (2) | |
+
+Where `dedensd`'s 5.5 MiB are, from `smaps` and a `perf record -e page-faults --call-graph fp` of the frame-pointer
+build from its start:
+
+- 2.0 MiB: one transparent huge page, the first 2 MiB of mimalloc's arena. mimalloc advises its memory huge
+  (`MADV_HUGEPAGE`, its default `allow_thp`) and touches it before `main` sets `PR_SET_THP_DISABLE` (D154); the
+  kernel backs 196 KiB of use with a whole page. With `MIMALLOC_ALLOW_THP=0` mimalloc sets the flag itself first
+  and the 1.8 MiB go: 3.6 MiB, under Unbound's 4.0.
+- 2.0 MiB a serving thread (the arena's 2.3, 4.3 and 6.2 MiB at 1, 2 and 3 cores), 1.3 of them the ring of 256
+  UDP buffers of 4240 bytes (D49): mimalloc's secure free list writes each block's head as it hands the block out
+  (`mi_page_free_list_extend_secure`, 452 of the thread's 556 faults), so every buffer's first page is resident
+  before a datagram comes; under load the kernel fills them all anyway. The rest is the thread's runtime, its
+  64 KiB scratch and its upstream pool.
+- 0.6 MiB of mimalloc's own mappings beside the arena, 0.26 of the binary's data and BSS, 0.2 of stacks.
+- The TLS listener, 0.12 MiB (its rustls configuration).
+- Not anonymous, not in the figure: the binary's text and constants, 7.2 MiB of a file (`VmRSS` 12.5 MiB counts
+  them), and the `io_uring` rings, 104 KiB a thread. Unbound's 4.0 are its heap (2.5 MiB) and OpenSSL's data.
+
+The idle 11 MiB of the comparisons above predate D154 (5 after it, `Transparent huge pages off`).
 
 ### One receive buffer per pool (D50)
 
