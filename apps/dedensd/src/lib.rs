@@ -612,6 +612,15 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    /// The fuzzing entry of the health listener: kubelet's probe answered 200, a head cut short waited on.
+    #[test]
+    fn read_probe_answers_a_whole_head() {
+        let head = std::fs::read(dedens_testkit::path("health/kubelet.http")).unwrap();
+        let response = super::read_probe(&head).expect("a whole head");
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!(super::read_probe(&head[..head.len() - 1]), None);
+    }
+
     fn dirs<'a>(
         config: &'a super::Config,
         zones: &'a std::path::Path,
