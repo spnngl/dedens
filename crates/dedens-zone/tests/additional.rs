@@ -1,16 +1,18 @@
-//! The addresses of the additional section (RFC 1034 §4.3.2 step 3, RFC 9471 §2, RFC 6672 §2.4), whose hosts a zone
-//! finds when it is built (D206), against a lookup of each host when the answer is made: over generated zones
-//! with hosts in and out of the zone, at the apex, below a delegation or a DNAME, matched by a wildcard only, in
-//! any case; once loaded, then changed by a changeset (D207) and by an UPDATE (D216).
+//! The addresses of the additional section (RFC 1034 §4.3.2 steps 3b and 6, RFC 4035 §3.1.1, RFC 9471 §2, RFC 6672
+//! §2.4), whose hosts a zone finds when it is built (D206), against a lookup of each host when the answer is made:
+//! over generated zones with hosts in and out of the zone, at the apex, below a delegation or a DNAME, matched by a
+//! wildcard only, in any case, with signatures or without; once loaded, then changed by a changeset (D207) and by
+//! an UPDATE (D216).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use dedens_proto::rdata::RData;
 use dedens_proto::{
-    Class, Flags, Header, MAX_MESSAGE_LEN, Message, Name, Question, Record, RecordType, Ttl, Update,
+    Class, Flags, Header, MAX_MESSAGE_LEN, Message, Name, Question, Record, RecordType, Ttl,
+    Update, WireRdata,
 };
-use dedens_zone::{Changeset, Dnssec, End, Kind, Limits, Node, Zone};
+use dedens_zone::{Changeset, Dnssec, End, Kind, Limits, Node, RrSet, Zone};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -24,6 +26,10 @@ const WILDCARD: u8 = 2;
 
 /// The apex of the zones.
 const APEX: &str = "example.";
+
+/// 64 bytes of signature, as base64.
+const SIGNATURE: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
 
 /// The labels of a name at or below the apex as indexes in [`LABELS`], the one next to the apex first.
 type Path = Vec<u8>;
@@ -73,8 +79,9 @@ fn host_text(host: &Host) -> String {
     }
 }
 
-/// The zone text of `names`, with `serial`: the SOA and an NS out of the zone at the apex, then the records.
-fn zone_text(names: &Names, serial: u32) -> String {
+/// The zone text of `names`, with `serial`: the SOA and an NS out of the zone at the apex, then the records, and the
+/// signatures of the addresses if `signed`.
+fn zone_text(names: &Names, serial: u32, signed: bool) -> String {
     let mut text = format!(
         "$ORIGIN {APEX}\n$TTL 1h\n@ SOA ns.other. h.other. {serial} 1d 2h 4w 1h\n@ NS ns.other.\n"
     );
@@ -90,6 +97,20 @@ fn zone_text(names: &Names, serial: u32) -> String {
                 Rec::Dname => "DNAME \\# 7 056f7468657200".to_owned(),
             };
             writeln!(text, "{owner} {data}").expect("writes");
+        }
+        // Which a load does not check (D209): under DO they follow the addresses.
+        for (even, covered) in [(true, "A"), (false, "AAAA")] {
+            if signed
+                && records
+                    .iter()
+                    .any(|record| matches!(record, Rec::Address(n) if (n % 2 == 0) == even))
+            {
+                writeln!(
+                    text,
+                    "{owner} RRSIG {covered} 13 3 3600 20300101000000 20200101000000 1 {APEX} {SIGNATURE}"
+                )
+                .expect("writes");
+            }
         }
     }
     text
@@ -115,6 +136,10 @@ fn load(text: &str) -> Option<Zone> {
 }
 
 /// The node of `host` whose addresses an answer gives, looked up when asked: the rule of D206.
+///
+/// This is the per-query path the zone had before it found its hosts at build, kept as the oracle on purpose: it
+/// mirrors the rule, and must not be made a call of the builder's own lookup, or the test would check it against
+/// itself. The rule is anchored apart by the deterministic tests of `answer.rs` and by Knot's captures.
 fn looked_up<'z>(zone: &'z Zone, host: &Name<'_>) -> Option<&'z Node> {
     let node = zone.node(host)?;
     match node.kind() {
@@ -140,6 +165,7 @@ fn expected(
     end: &End<'_>,
     message: &Message<'_>,
     limit: usize,
+    dnssec: Dnssec,
 ) -> (Vec<String>, usize) {
     let (section, rtype, cut) = match end {
         End::Data { rtype, .. } => (&message.answer, *rtype, None),
@@ -163,10 +189,11 @@ fn expected(
     } else {
         &[None]
     };
-    let (mut taken, mut required, mut out) = (0, 0, Vec::new());
+    let (mut taken, mut required, mut out, mut signatures) = (0, 0, Vec::new(), Vec::new());
     for pass in passes {
         for host in &hosts {
             if taken > limit {
+                out.append(&mut signatures);
                 return (out, required);
             }
             if pass.is_some_and(|below| below != cut.is_some_and(|cut| host.is_within(cut))) {
@@ -179,33 +206,42 @@ fn expected(
                 let Some(set) = node.rrset(rtype) else {
                     continue;
                 };
+                let record = |rdata: &WireRdata<'static>, set: &RrSet| {
+                    Record {
+                        name: host.clone(),
+                        class: zone.class(),
+                        ttl: set.ttl(),
+                        rdata: rdata.clone(),
+                    }
+                    .to_string()
+                };
                 for rdata in set.rdatas() {
-                    out.push(
-                        Record {
-                            name: host.clone(),
-                            class: zone.class(),
-                            ttl: set.ttl(),
-                            rdata: rdata.clone(),
-                        }
-                        .to_string(),
-                    );
+                    out.push(record(rdata, set));
                     taken += 12 + len;
                     required += usize::from(*pass == Some(true));
+                }
+                // Under DO the signatures follow all the addresses, and count for nothing in the room taken.
+                if let (Dnssec::With, Some(sigs)) = (dnssec, node.signatures(rtype)) {
+                    signatures.extend(sigs.rdatas().iter().map(|rdata| record(rdata, sigs)));
                 }
             }
         }
     }
+    out.append(&mut signatures);
     (out, required)
 }
 
-/// Checks the additional section `zone` gives for each question, and its count of required glue, against
-/// [`expected`].
+/// Checks the additional section `zone` gives for each question, with and without DO, and its count of required
+/// glue, against [`expected`].
 fn additional(
     zone: &Zone,
     questions: &[Question<'static>],
     limit: usize,
 ) -> Result<(), TestCaseError> {
-    for question in questions {
+    for (question, dnssec) in questions
+        .iter()
+        .flat_map(|question| [(question, Dnssec::Without), (question, Dnssec::With)])
+    {
         let answer = zone.answer(question);
         let mut message = Message {
             header: Header {
@@ -215,12 +251,13 @@ fn additional(
             questions: vec![question.clone()],
             ..Message::default()
         };
-        let glue = answer.fill(zone, &mut message, limit, Dnssec::Without);
+        let glue = answer.fill(zone, &mut message, limit, dnssec);
         prop_assert_eq!(
             (text(&message.additional), glue.required()),
-            expected(zone, &answer.end, &message, limit),
-            "{}",
-            question.name
+            expected(zone, &answer.end, &message, limit, dnssec),
+            "{} {:?}",
+            question.name,
+            dnssec
         );
     }
     Ok(())
@@ -257,9 +294,14 @@ fn update(removed: &[Record<'static>], added: &[Record<'static>]) -> Message<'st
     message
 }
 
+/// A path of at most two labels, so that the hosts the records name are mostly names of the zone: 13 paths.
+fn path() -> impl Strategy<Value = Path> {
+    vec(0..=WILDCARD, 0..=2)
+}
+
 fn host() -> impl Strategy<Value = Host> {
     prop_oneof![
-        4 => (vec(0..=WILDCARD, 0..=3), any::<bool>()).prop_map(|(path, upper)| Host::In(path, upper)),
+        4 => (path(), any::<bool>()).prop_map(|(path, upper)| Host::In(path, upper)),
         1 => Just(Host::Out),
     ]
 }
@@ -275,7 +317,7 @@ fn rec() -> impl Strategy<Value = Rec> {
 }
 
 fn names() -> impl Strategy<Value = Names> {
-    vec((vec(0..=WILDCARD, 0..=3), vec(rec(), 1..=4)), 1..10).prop_map(|names| {
+    vec((path(), vec(rec(), 1..=4)), 1..10).prop_map(|names| {
         valid(
             names
                 .into_iter()
@@ -319,6 +361,8 @@ fn questions(names: &Names) -> Vec<Question<'static>> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
     /// Whatever the zone holds, the addresses its answers carry are those a lookup of each host when asked finds;
     /// so they are once the zone is changed to another, by a changeset or an UPDATE.
     #[test]
@@ -327,14 +371,15 @@ proptest! {
         after in names(),
         small in 0_usize..120,
         short in any::<bool>(),
+        signed in any::<bool>(),
     ) {
         let limit = if short { small } else { MAX_MESSAGE_LEN };
-        let zone = load(&zone_text(&before, 1));
+        let zone = load(&zone_text(&before, 1, signed));
         prop_assume!(zone.is_some());
         let zone = zone.expect("loads");
         additional(&zone, &questions(&before), limit)?;
 
-        let Some(target) = load(&zone_text(&after, 2)) else {
+        let Some(target) = load(&zone_text(&after, 2, signed)) else {
             return Ok(());
         };
         let asked = questions(&after);
@@ -346,10 +391,13 @@ proptest! {
         prop_assert_eq!(&applied, &target);
         additional(&applied, &asked, limit)?;
 
-        let request = Update::read(update(&removed, &added)).expect("an update");
-        if let Some(updated) = zone.update(&request, &Limits::default()).expect("updates") {
-            prop_assert_eq!(&updated.loaded.zone, &target);
-            additional(&updated.loaded.zone, &asked, limit)?;
+        // A zone with signatures is not updated (RFC 3007 §3.1.1, D216).
+        if !signed {
+            let request = Update::read(update(&removed, &added)).expect("an update");
+            if let Some(updated) = zone.update(&request, &Limits::default()).expect("updates") {
+                prop_assert_eq!(&updated.loaded.zone, &target);
+                additional(&updated.loaded.zone, &asked, limit)?;
+            }
         }
     }
 }
