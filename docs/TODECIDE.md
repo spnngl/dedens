@@ -7,8 +7,8 @@ Open questions, each with its proposed default. Once answered, record the outcom
 
 - Plugins that see the client (aardvark-dns's per-network views, `src/backend/mod.rs:62-116`; CoreDNS's `pods
   verified` and autopath): `Plugin::answer` takes the query alone (`crates/dedens-server/src/plugin.rs:14`), the
-  client address reaches the access check only (D91). Default: pass the address to plugins with the Kubernetes
-  stage, its first user.
+  client address reaches the access check only (D91). The Kubernetes zone needs none (D221 rejects autopath and
+  `pods verified`). Default: pass the address to plugins with their first user.
 - Private names past the `tlds` stage: RFC 6761 §6.2 asks caching servers for an option to resolve `test` names
   upstream, and a network may delegate an `internal` zone to its own servers; the stage answers `test` names
   NXDOMAIN whatever DO, and `internal` names NXDOMAIN without DO, as an absent TLD, so only a stage before it (hosts)
@@ -431,6 +431,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   now, and the cost left to `benches/server.rs` `authoritative`; alternative: a bench of denials over a chain of
   10^2, 10^4 and 10^6 NSEC3 records that fails if the time per query grows past a log factor, and a simulator
   scenario of a thousand random names from one network against the rate limit.
+- Kubernetes names past the spec (D221): CoreDNS also answers `<hostname>.<svc>.<ns>.svc.<zone>` and its PTR for
+  the endpoints of a ClusterIP Service, SRV at `<svc>.<ns>.svc.<zone>` with every port, and port labels without
+  `_` (`plugin/kubernetes` `kubernetes.go` `findServices`, `parse.go`, `reverse.go`); a workload moved from CoreDNS
+  may ask for them. Default: the spec's records alone, until a captured client needs one.
 
 ## Later
 
