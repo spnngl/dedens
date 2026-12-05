@@ -87,6 +87,55 @@ impl Entropy {
     }
 }
 
+/// The bytes [`EntropyPool`] draws at once: sixteen [`Entropy`]s.
+const POOL: usize = 16 * ENTROPY;
+
+/// Random bytes from [`Io::random`], drawn sixteen [`Entropy`]s at a time and handed out as such, each byte once: one
+/// system call per sixteen, for a recursive resolution, which takes one at each of its steps (D201).
+pub struct EntropyPool {
+    bytes: Zeroizing<[u8; POOL]>,
+    used: usize,
+}
+
+impl EntropyPool {
+    /// None drawn yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bytes: Zeroizing::new([0; POOL]),
+            used: POOL,
+        }
+    }
+
+    /// The next [`Entropy`], the pool drawn again from `io` when it holds too few bytes; those handed out are wiped.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when `io` has none to give.
+    pub fn entropy(&mut self, io: &impl Io) -> io::Result<Entropy> {
+        if self.used + ENTROPY > POOL {
+            io.random(self.bytes.as_mut_slice())?;
+            self.used = 0;
+        }
+        let taken = &mut self.bytes[self.used..self.used + ENTROPY];
+        let mut bytes = Zeroizing::new([0; ENTROPY]);
+        bytes.copy_from_slice(taken);
+        taken.fill(0);
+        self.used += ENTROPY;
+        Ok(Entropy {
+            bytes,
+            used: 0,
+            exhausted: false,
+        })
+    }
+}
+
+impl Default for EntropyPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TryRng for Entropy {
     type Error = Infallible;
 
@@ -126,5 +175,24 @@ mod tests {
         assert_eq!(second.to_le_bytes(), bytes[4..12]);
         assert_eq!(entropy.used, 12);
         assert!(entropy.finish().is_ok());
+    }
+
+    /// The pool hands out its bytes in order, each once, wiped behind it, and draws again when it holds too few.
+    #[test]
+    fn the_pool_hands_out_each_byte_once() {
+        let mut pool = EntropyPool::new();
+        let io = crate::io::Compio;
+        let first = pool.entropy(&io).expect("randomness");
+        let drawn = *pool.bytes;
+        assert_ne!(*first.bytes, [0; ENTROPY]);
+        assert_eq!(drawn[..ENTROPY], [0; ENTROPY]);
+        for i in 1..POOL / ENTROPY {
+            let next = pool.entropy(&io).expect("randomness");
+            assert_eq!(*next.bytes, drawn[i * ENTROPY..(i + 1) * ENTROPY]);
+        }
+        assert!(pool.bytes.iter().all(|&b| b == 0));
+        let again = pool.entropy(&io).expect("randomness");
+        assert_eq!(pool.used, ENTROPY);
+        assert_ne!(*again.bytes, drawn[..ENTROPY]);
     }
 }

@@ -1826,7 +1826,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (seconds, no randomness) has not: so the step returns and the driver resolves, as it forwards. One query of a
     resolution is in flight at a time (D191); `dedensd` draws a fresh `Entropy` (D190) for each step, and ends the
     resolution, its query unsent and withdrawn, when a step drew more than it holds (`Entropy::finish`: zeros past
-    it).
+    it). The thread draws them sixteen at a time from the system (`EntropyPool`, each byte handed out once, wiped
+    behind): a `getrandom` call a step was 7% of a miss's kernel instructions (D201).
   - Replies: RD clear REFUSED with EDE 20 and ANY over UDP truncated (RFC 8482), as the forward stage; a type or
     class the resolver does not ask (RRSIG, meta types; not IN) NOTIMP and REFUSED. The answer is built from
     `Resolved`: chain and data in the answer section, the SOA in the authority section of NXDOMAIN and NODATA, the

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use dedens_net::authoritative::{
     self, Answer, Authoritative, AuthoritativeError, LocalError, Quirks, ServerError,
 };
-use dedens_net::entropy::Entropy;
+use dedens_net::entropy::EntropyPool;
 use dedens_net::io::{Io, TimedOut};
 use dedens_proto::{Message, Question, Transport};
 use dedens_resolver::{Caches, Edns, Marks, Query, Reply, Resolved};
@@ -70,11 +70,12 @@ pub(crate) fn describe() {
 /// A resolution waits on one query at a time and holds one of the thread's upstream queries (D47): 100 of 1024.
 pub(super) const WAITERS: usize = 100;
 
-/// What the recurse stage of a thread holds: its transport, made at its first query, the queries in flight, and the
-/// second its cache gauges were last set.
+/// What the recurse stage of a thread holds: its transport, made at its first query, the queries in flight, the
+/// randomness of the steps, and the second its cache gauges were last set.
 pub(super) struct Recursion<N: Io> {
     transport: OnceCell<Authoritative<N>>,
     flights: Flights,
+    entropy: RefCell<EntropyPool>,
     gauged: Cell<Option<u32>>,
 }
 
@@ -83,6 +84,7 @@ impl<N: Io> Recursion<N> {
         Self {
             transport: OnceCell::new(),
             flights: Flights::default(),
+            entropy: RefCell::default(),
             gauged: Cell::new(None),
         }
     }
@@ -157,12 +159,13 @@ fn clock<N: Io>(thread: &Thread<N>) -> Duration {
     thread.io.now().saturating_duration_since(thread.started)
 }
 
-/// Steps `resolving` to its end, each query sent, shared or shed ([`ask`]); a resolution without randomness to draw
-/// its server with stops, unresolved, as does one whose step drew more than [`Entropy`] holds: the query it gave was
-/// drawn with zeros, and is withdrawn unsent.
+/// Steps `resolving` to its end, each query sent, shared or shed ([`ask`]), each step with an
+/// [`Entropy`](dedens_net::entropy::Entropy) of the thread's pool; a resolution without randomness to draw its server
+/// with stops, unresolved, as does one whose step drew more than the `Entropy` holds: the query it gave was drawn
+/// with zeros, and is withdrawn unsent.
 async fn drive<N: Io>(thread: &Thread<N>, resolving: &mut Resolving) {
     loop {
-        let mut rng = match Entropy::from_io(&thread.io) {
+        let mut rng = match thread.recursion.entropy.borrow_mut().entropy(&thread.io) {
             Ok(rng) => rng,
             Err(error) => {
                 tracing::warn!(%error, "no randomness for a resolution");
@@ -487,6 +490,7 @@ mod tests {
     use std::sync::Arc;
 
     use compio::runtime::Runtime;
+    use dedens_net::entropy::Entropy;
     use dedens_net::io::Compio;
     use dedens_proto::{Name, RecordType};
     use dedens_server::{Recurse, Stage};
