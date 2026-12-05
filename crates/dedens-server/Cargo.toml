@@ -39,10 +39,16 @@ dedens-roots.workspace = true
 dedens-testkit = { workspace = true, features = ["authoritative", "recursion"] }
 metrics.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
+stats_alloc.workspace = true
 
 [[test]]
 name = "tests"
 path = "tests/tests.rs"
+
+# Its own `#[global_allocator]` (D162).
+[[test]]
+name = "allocations"
+path = "tests/allocations.rs"
 
 [lints]
 workspace = true

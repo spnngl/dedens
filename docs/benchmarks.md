@@ -3019,3 +3019,61 @@ once it listens (the peak the same):
 The signed zone is 0.8 MB smaller than with the first form, 3.0 MB larger than `main`; the root zone, which has
 the lists themselves, is unchanged. A `dedensd` listens after 57-78 (`main`), 86-117 (`pr`) and 81-110 ms (`new`) on
 the root zone, 740-809, 730-748 and 733-818 ms on `big.example.`.
+
+### Fewer allocations building a reply (step 05)
+
+`Answer::fill` copies no owner name and reserves each section once (D206, Allocations). The gate, a profile of
+`main` (`fff5dd41`) at 30 000 q/s as step 02's with every symbol kept: 12.06 µs a query without DNSSEC, 13.46
+with, 1 % of the core's samples 0.12 and 0.135 µs. mimalloc, `Vec` growth and the drop of the message take 1.77 %
+and 2.45 % of the samples on their own, the copies of growths and names in `memcpy` besides; the callers are the
+reply's sections and `Client::write`: 0.25 to 0.45 µs a query, at or over the 0.3 of the gate.
+
+Allocations and growths an iteration, divan's `AllocProfiler` on Apple M5 (the micro-benches build only the
+message; `server`'s `authoritative` the whole reply, question and OPT record included):
+
+| Bench | `main` | Step 05 |
+|---|---|---|
+| `reply_root` / `reply_signed` `root_ds_referral` without DO (a referral, 13 hosts) | 15 + 3 | 2 |
+| `reply_signed` DO `root_ds_referral` | 17 + 4 | 2 + 1 |
+| `reply_signed` DO `nsec3_nxdomain` / `nsec3_wildcard` / `rfc5155_nxdomain` / `root_nsec_nxdomain` | 6 + 2 / 6 + 2 / 9 + 2 / 5 + 1 | 3 + 3 / 3 + 3 / 3 + 2 / 2 + 1 |
+| `reply_mx` `mx-auth` / `mx-cut` / `mx-many` | 2 + 5 / 2 + 5 / 2 + 1 | 2 / 2 / 2 + 2 |
+| `authoritative` `www.example.com.` (the referral) / the answers of `ISI.EDU.` | 16 + 3 / 2-3 | 3 / 2-3 |
+
+The allocations were the owner name of each record, which the zone holds boxed, and `*.<encloser>` and the next
+closer name of the proofs. `mx-many`'s one host has 100 A and 100 AAAA: room for the 79 records 1 232 bytes hold
+at the least grows twice, where `main` grew once from empty.
+
+Micro-benches on the bench machine as for step 03, `main` against the step, three interleaved rounds, load 0.4 to
+3.5. In the harness's image, musl, the benches' allocator is musl's: there the signed referral took 4.1 → 11.1 µs
+and `server`'s referral 12.5 → 18.6 µs, where Apple's allocator measured 1.62 → 1.49 and 1.63-1.70 → 1.45-1.49
+µs. A second run with the benches' allocator mimalloc, `dedensd`'s (not committed), load 2.4 to 3.4:
+
+| Bench | `main` | Step 05 |
+|---|---|---|
+| `reply_root` `www.example.com.` | 3.76-3.84 µs | 3.24-3.25 |
+| `reply_signed` `root_ds_referral`, without / with DO | 3.84-3.97 / 4.10-4.23 µs | 3.23-3.35 / 3.65-3.68 (one round 6.0) |
+| `reply_signed` DO `nsec3_nxdomain` / `nsec3_wildcard` / `rfc5155_nxdomain` | 1.67-1.74 / 1.67-1.82 / 4.63-6.46 µs | 1.53-1.55 / 1.56-1.64 / 3.84-5.07 |
+| `reply_signed` the others, `reply_root` the others | 0.41-1.29 µs | as `main` within the noise |
+| `reply_mx` `mx-auth` / `mx-cut` / `mx-many` | 7.59-7.62 / 54.2-55.4 / 6.91-6.94 µs (one 11.3) | 7.40-7.44 / 54.8-55.2 / 7.01-7.06 |
+| `authoritative` `www.example.com.` / the others | 4.14-4.34 µs / 0.71-1.05 | 3.64-3.71 / 0.73-1.12 |
+
+A referral takes 0.5 to 0.6 µs less, a signed name error 0.15; `mx-many` 0.1 µs more (on Apple M5 2.70-2.83 →
+3.03-3.18). In the musl run `reply_zone` matches, and `answer_zone` but for `nothing.example.`, 234-235 → 277-300 ns
+(`main` once 410): its wildcard key is written by `keys::wildcard_key` now, the same code moved, and on Apple M5 it
+takes 90-92 ns in both trees, so a placement effect.
+
+End to end, `just bench-compare <mode> 1` as before, `main` then the step (`2026-12-05T095847Z-authoritative.json`,
+`101238Z-authoritative-dnssec.json`, `103219Z-authoritative.json`, `104107Z-authoritative-dnssec.json`):
+
+| Run (load at start) | Knot | NSD | `dedensd` | `dedensd` / Knot | CPU µs, Knot / `dedensd` (user) |
+|---|---|---|---|---|---|
+| `authoritative`, `main` (1.5) | 104.3 (103.4-112.9) | 88.5 | 84.8 (82.6-91.3) | 0.81 | 10.0 / 11.2 (2.7) |
+| `authoritative`, step 05 (2.5) | 98.9 (97.6-100.6) | 92.2 | 80.9 (79.2-84.1) | 0.82 | 10.1 / 12.0 (2.8) |
+| `authoritative-dnssec`, `main` (2.0) | 95.7 (90.3-97.2) | 87.7 | 79.0 (68.7-80.4) | 0.82 | 10.6 / 13.1 (3.1) |
+| `authoritative-dnssec`, step 05 (3.0) | 89.2 (88.8-92.6) | 80.6 | 79.3 (72.4-79.8) | 0.89 | 11.4 / 12.8 (3.5) |
+
+No change beyond the noise: the mix's answers allocated 2 to 3 times already, and few of its queries are
+referrals. Profiles at 30 000 q/s: 12.06 → 12.36 µs a query without DNSSEC (cycles 30.1 → 29.5 G, instructions
+25.41 → 25.45 G), 13.46 → 13.54 with (31.0 → 32.5 G, 26.60 → 26.34 G); the allocator, growth and drop 1.77 →
+1.12 % and 2.45 → 1.63 % of the samples, 0.08 and 0.11 µs a query, `reply::records` with its copies 1.87 → 1.28 %
+and 3.15 → 2.01 %: below what the runs resolve.

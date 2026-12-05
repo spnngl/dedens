@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use dedens_proto::{Class, MAX_KEY_LEN, Name, Question, Rcode, RecordType};
 
+use crate::keys::wildcard_key;
 use crate::{Kind, Node, RrSet, Zone};
 
 /// The most CNAME and DNAME links one answer follows: 11, what a dedens resolver accepts in a response
@@ -314,12 +315,10 @@ impl Zone {
     /// The wildcard that answers for a name whose closest encloser has the key `encloser`: not a proof-only node,
     /// which is no name (RFC 5155 §7.2.8).
     fn wildcard<'a>(&'a self, encloser: &[u8]) -> Option<Entry<'a>> {
-        let mut star = [0; MAX_KEY_LEN];
-        let (label, len) = (b"*\0", encloser.len());
-        let star = star.get_mut(..len + label.len())?;
-        star.get_mut(..len)?.copy_from_slice(encloser);
-        star.get_mut(len..)?.copy_from_slice(label);
-        let at = self.keys.search(star).ok()?;
+        let at = self
+            .keys
+            .search(wildcard_key(encloser, &mut [0; MAX_KEY_LEN])?)
+            .ok()?;
         self.entry(at).filter(|entry| !entry.node.is_proof_only())
     }
 

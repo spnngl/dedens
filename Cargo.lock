@@ -1143,6 +1143,7 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "siphasher",
+ "stats_alloc",
  "subtle",
  "thiserror",
  "zeroize",
