@@ -6,7 +6,9 @@
 use std::fmt::Write;
 
 use dedens_proto::rdata::RData;
-use dedens_proto::{Class, Flags, Header, MAX_MESSAGE_LEN, Message, Question, Rcode, RecordType};
+use dedens_proto::{
+    Class, Flags, Header, MAX_MESSAGE_LEN, Message, Question, Rcode, RecordType, Ttl,
+};
 use dedens_testkit::dns;
 use dedens_zone::{Answer, Dnssec, End, Limits, Link, MAX_CHAIN, Zone};
 
@@ -287,6 +289,42 @@ fn s3_2_5_class_any_asks_every_class() {
 fn s4_3_2_the_owner_is_the_name_as_asked_whatever_its_case() {
     let r = ask(&example(""), "NS.Example.", RecordType::A);
     assert_eq!(r.answer, ["NS.Example. 3600 IN A 192.0.2.1"]);
+}
+
+/// RFC 1034 §4.3.2 step 6 adds the addresses of the exchange as the record writes it, D7 keeps the case: the ISI zone
+/// of RFC 1035 §5.3 with the first MX in lower case, which is not the case of its node (VENERA).
+#[test]
+fn s4_3_2_the_additional_owner_is_the_host_as_the_record_writes_it() {
+    let mailboxes = zone_file("rfc1035_isi_mailboxes.zone");
+    let text = zone_file("rfc1035_isi.zone");
+    let lowered = text.replace("MX      10      VENERA", "MX      10      venera");
+    assert_ne!(lowered, text, "the MX line is there");
+    let zone = load_files(
+        "ISI.EDU.",
+        &lowered,
+        Ttl::new(3600),
+        &[("<SUBSYS>ISI-MAILBOXES.TXT", &mailboxes)],
+        &Limits::default(),
+    )
+    .expect("the RFC's zone")
+    .zone;
+    let r = ask(&zone, "ISI.EDU.", RecordType::MX);
+    assert_eq!(
+        r.answer,
+        [
+            "ISI.EDU. 3600 IN MX 10 venera.ISI.EDU.",
+            "ISI.EDU. 3600 IN MX 20 VAXA.ISI.EDU."
+        ]
+    );
+    assert_eq!(
+        r.additional,
+        [
+            "venera.ISI.EDU. 3600 IN A 10.1.0.52",
+            "venera.ISI.EDU. 3600 IN A 128.9.0.32",
+            "VAXA.ISI.EDU. 3600 IN A 10.2.0.27",
+            "VAXA.ISI.EDU. 3600 IN A 128.9.0.33",
+        ]
+    );
 }
 
 #[test]
