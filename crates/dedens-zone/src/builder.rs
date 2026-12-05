@@ -9,7 +9,7 @@ use dedens_proto::{
 
 use crate::denial::{Chain, Denial, Links, Params, owner_hash_of};
 use crate::keys::Keys;
-use crate::node::{Host, Hosts};
+use crate::node::{Host, host_of};
 use crate::zone::find;
 use crate::{
     Bound, ErrorKind, Kind, Limits, Node, Place, Report, RrSet, Warning, WarningKind, Zone,
@@ -242,8 +242,8 @@ impl<'l> Builder<'l> {
     pub(crate) fn limit(&mut self, at: Option<Place>, bound: Bound) {
         let limit = match bound {
             Bound::Records => self.limits.records,
-            Bound::Names => self.limits.names,
-            Bound::RecordsPerRrset => self.limits.records_per_rrset,
+            Bound::Names => self.limits.names_bound(),
+            Bound::RecordsPerRrset => self.limits.records_per_rrset_bound(),
             Bound::RrsetsPerName => self.limits.rrsets_per_name,
             Bound::RdataBytes => self.limits.rdata_bytes,
             Bound::IncludeDepth => self.limits.include_depth,
@@ -316,7 +316,7 @@ impl<'l> Builder<'l> {
             self.limit(Some(at), Bound::RdataBytes);
             return;
         }
-        if self.names.len() >= self.limits.names && !self.names.contains_key(&record.name) {
+        if self.names.len() >= self.limits.names_bound() && !self.names.contains_key(&record.name) {
             self.limit(Some(at), Bound::Names);
             return;
         }
@@ -362,7 +362,7 @@ impl<'l> Builder<'l> {
                 return;
             }
         }
-        if building.rdatas.len() >= self.limits.records_per_rrset {
+        if building.rdatas.len() >= self.limits.records_per_rrset_bound() {
             self.limit(Some(at), Bound::RecordsPerRrset);
             return;
         }
@@ -625,7 +625,7 @@ impl<'l> Builder<'l> {
                 });
             for depth in shared + 1..name.label_count() {
                 total += 1;
-                if total > self.limits.names {
+                if total > self.limits.names_bound() {
                     self.limit(None, Bound::Names);
                 }
                 let ent = name.ancestor(depth);
@@ -755,7 +755,7 @@ impl<'l> Builder<'l> {
             nsec3: Links::default(),
             rrsets,
             signatures,
-            hosts: Box::default(),
+            hosts: None,
         }
     }
 
@@ -785,58 +785,73 @@ impl<'l> Builder<'l> {
     }
 }
 
-/// Finds the hosts of each NS, MX and SRV `RRset` whose addresses an answer carries ([`Node::hosts`]), once the
+/// Finds the hosts of the NS, MX and SRV `RRset`s whose addresses an answer carries ([`Node::hosts`]), once the
 /// nodes and their kinds are final: the work of each answer's additional section done once per zone (D206).
+///
+/// Only for the sets an answer is made from: those of an authoritative name, and the NS set of a delegation point,
+/// which its referral is made from (its other types are DS and glue). No answer comes from an occluded name.
 fn resolve_hosts(nodes: &mut [(Name<'static>, Node)], keys: &Keys) {
-    let found: Vec<Hosts> = nodes
+    // Found apart, as the nodes are read to find them; few nodes have any, so the temporary stays small.
+    let found: Vec<(usize, Box<[Host]>)> = nodes
         .iter()
-        .map(|(owner, node)| {
-            node.rrsets()
-                .filter(|(rtype, _)| {
-                    matches!(*rtype, RecordType::NS | RecordType::MX | RecordType::SRV)
-                })
-                .map(|(rtype, set)| (rtype, hosts(nodes, keys, owner, set)))
-                .filter(|(_, hosts)| !hosts.is_empty())
-                .collect()
+        .enumerate()
+        .filter_map(|(at, (owner, node))| {
+            let types: &[RecordType] = match node.kind() {
+                Kind::Authoritative => &[RecordType::NS, RecordType::MX, RecordType::SRV],
+                Kind::Delegation => &[RecordType::NS],
+                Kind::Occluded { .. } | Kind::EmptyNonTerminal => &[],
+            };
+            let hosts: Box<[Host]> = node
+                .rrsets()
+                .filter(|(rtype, _)| types.contains(rtype))
+                .flat_map(|(rtype, set)| distinct_hosts(nodes, keys, owner, rtype, set))
+                .collect();
+            (!hosts.is_empty()).then_some((at, hosts))
         })
         .collect();
-    for ((_, node), hosts) in nodes.iter_mut().zip(found) {
-        node.hosts = hosts;
+    for (at, hosts) in found {
+        if let Some((_, node)) = nodes.get_mut(at) {
+            node.hosts = Some(Box::new(hosts));
+        }
     }
 }
 
-/// The distinct hosts of `set`, owned by `owner`, that have addresses to give, in the order of its records. A host
-/// twice in the set (two MX of one exchange) is there once, as first written: its addresses are given once.
-fn hosts(
+/// The distinct hosts of `set`, of type `rtype` and owned by `owner`, that have addresses to give, in the order of
+/// its records. A host twice in the set (two MX of one exchange) is there once, as first written: its addresses are
+/// given once.
+fn distinct_hosts(
     nodes: &[(Name<'static>, Node)],
     keys: &Keys,
     owner: &Name<'_>,
+    rtype: RecordType,
     set: &RrSet,
-) -> Box<[Host]> {
+) -> Vec<Host> {
     let mut seen: Vec<Name<'_>> = Vec::new();
     let mut hosts = Vec::new();
-    for rdata in set.rdatas() {
-        let host = match rdata.data() {
-            RData::Ns(name) => name,
-            RData::Mx(mx) => mx.exchange,
-            RData::Srv(srv) => srv.target,
-            _ => continue,
+    for (at, rdata) in set.rdatas().iter().enumerate() {
+        let Some(host) = host_of(rdata) else {
+            continue;
         };
         if seen.contains(&host) {
             continue;
         }
-        if let Some(at) = address_node(nodes, keys, &host)
-            && let Some((name, _)) = nodes.get(at)
+        if let Some(node) = address_node(nodes, keys, &host)
+            && let Some((name, _)) = nodes.get(node)
         {
             hosts.push(Host {
-                node: at,
-                written: (!host.labels().eq(name.labels())).then(|| host.clone().into_owned()),
+                rtype,
+                node: u32::try_from(node)
+                    .expect("positions are below Limits::names, capped at u32::MAX"),
+                rdata: u32::try_from(at).expect(
+                    "an RRset holds at most Limits::records_per_rrset records, capped at u32::MAX",
+                ),
+                written: !host.labels().eq(name.labels()),
                 below: host.is_within(owner),
             });
         }
         seen.push(host);
     }
-    hosts.into_boxed_slice()
+    hosts
 }
 
 /// The position of the node of `host` whose addresses an answer may carry (D206), if it has any: an authoritative

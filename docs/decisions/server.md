@@ -2564,28 +2564,38 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `RRset` of 100 hosts of 200 addresses each costs a response's worth, 5 µs, and not 20 000 records, 3.5 ms; a
     host is taken once however many records name it, as first written.
     The hosts are found when the zone is built (`Node::hosts`, step 03 of the authoritative speed-up; Knot's
-    `additional` of each `RRset`, set when the zone is adjusted): for each NS, MX and SRV `RRset`, the place of each
-    distinct host's node that has addresses to give, the name as the record writes it when its case differs from
-    the node's (the owner of the addresses in the answer, as before), and whether it is at or below the `RRset`'s
-    owner (a referral's required glue). `Builder::finish` finds them last, from the final kinds and keys, so a
+    `additional` of each `RRset`, set when the zone is adjusted): for each NS, MX and SRV `RRset` of an authoritative
+    name and the NS `RRset` of a delegation point (an occluded name answers nothing, and the other types of a cut
+    are DS and glue), the position of each distinct host's node that has addresses to give (a `u32`: `Limits::names`
+    is 2²⁴, and a larger limit counts as 2³² − 1), whether the host is written in another case than its node's name,
+    in which case the owner of the addresses in the answer is read from the RDATA at the host's index in the
+    `RRset` (a `u32` too, as before: the name as the record writes it), and whether it is at or below the `RRset`'s
+    owner (a referral's required glue): 12 bytes, in a list kept by the node that has any (8 bytes for the rest) and
+    collected sparsely. `Builder::finish` finds them last, from the final kinds and keys, so a
     load, `Zone::apply` (D207), UPDATE (D216) and a secondary's transfers (D215) keep them in step, and an answer
     neither reads RDATA nor looks a host up. A host with no addresses to give is left out: it added nothing, and
     the bound above is checked between hosts as before, so the records and their order are the same. `Node`'s
     equality leaves them out, found from the rest of the zone in an order of RDATA that `RrSet`'s ignores.
-    Gain on the bench machine (`docs/benchmarks.md`, D213): a root referral 6.4-6.5 → 3.8-3.9 µs (`reply_root`),
-    6.8-6.9 → 4.0-4.3 µs under DO (`reply_signed`), an MX of 100 hosts of the zone 64-68 → 25 µs (`reply_mx`); end
+    Gain on the bench machine (`docs/benchmarks.md`, D213): a root referral 6.4-6.5 → 3.8-4.0 µs (`reply_root`),
+    6.6 → 4.1-4.3 µs under DO (`reply_signed`), an MX of 100 hosts of the zone 62-66 → 28 µs (`reply_mx`; 25 µs with the first form of the hosts); end
     to end, the CPU a query at the common rate 12.5 → 11.7 µs (`authoritative`) and 13.6 → 12.7 µs
-    (`authoritative-dnssec`), Knot's flat or up. Cost: 16 bytes a node and the hosts' lists, the RSS of the signed
-    `big.example.` 230.2 → 233.6 MB and of the root zone 26.3 → 26.8 MB; loads 3 to 8 % longer (`load_root`).
+    (`authoritative-dnssec`), Knot's flat or up (measured with a first form of the hosts, 40 bytes each with a copy
+    of the name). Cost: 8 bytes a node and the hosts' lists, the RSS of the signed `big.example.` 230.4 → 233.4 MB
+    and of the root zone 26.6 → 27.0 MB; loads up to 8 % longer (`load_dedens`; 2 to 7 % the others). The 12-byte
+    form saves 0.8 MB of the signed zone over the first (the node's 8 bytes less, 1.8 MB by its count of nodes, are
+    less once the allocator rounds), and costs `mx-auth` 2.7 µs and `mx-cut` 3-5 µs on the bench machine's x86, not
+    on Apple silicon. Not explained: the fastest `mx-auth` run is 17 µs with the first form and 24.5 with this, so
+    the data's placement moves it more than the instructions; a variant that reads the list without the slice per
+    type measured the same or slower; the machine has no profiler.
     Proof: every answer test, Knot's captures and the harness's 1000 answers against Knot unchanged; the property
     test of `tests/additional.rs` checks the hosts found at build against a lookup of each host when asked
     (`looked_up`, this rule) over generated zones: hosts in and out of the zone, at the apex, below a delegation or a
     DNAME, matched only by a wildcard, written in another case, with a short limit, once loaded and after a
     changeset and an UPDATE to another zone.
     Rejected: the hosts per `RRset` (16 bytes more for each, where a node holds them for its few NS, MX and SRV
-    sets); a table beside the nodes (spares the 16 bytes a node, 3.5 MB of the signed zone, for a search in each
-    answer); a copy of each host's name (only one written in another case needs it: 24 bytes and an allocation each
-    otherwise); the places of the A and AAAA `RRset`s rather than the node's (a pointer into the node each, for an
+    sets); a table beside the nodes (spares the 8 bytes a node for a search in each
+    answer); a copy of each host's name (only one written in another case needs it, and the RDATA holds it: 24 bytes
+    in each host, and an allocation for each one written in another case); the places of the A and AAAA `RRset`s rather than the node's (a pointer into the node each, for an
     index the answer does anyway).
   - Referral (RFC 9471): NS in the authority, glue first for the servers inside the delegated domain (required), then
     the other servers' addresses in the zone, glue below another cut included (RFC 9471 §2.2; optional). TC is set

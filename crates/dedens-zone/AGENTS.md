@@ -41,7 +41,9 @@ D209); `src/lib.rs` says what each type is.
 - The additional section's hosts are node places too (`Node::hosts`, D206): `finish` finds them last, from the final
   kinds and keys, so `reply::additional` never reads RDATA or looks a host up. The rule of which host gives its
   addresses is `fn address_node` in `builder.rs`; `tests/additional.rs`'s `looked_up` is the same rule applied when
-  asked, and the two change together.
+  asked, on purpose (the oracle), and the two change together. A `Host` holds `u32` positions: the builder bounds
+  `Limits::names` and `Limits::records_per_rrset` at `u32::MAX` (`names_bound`, `records_per_rrset_bound`), so they
+  fit. `Node`'s equality names every field and skips `hosts`, derived.
 - A node holding only NSEC3 records with no node below it is no name for `answer` (RFC 5155 §7.2.8): the builder
   marks it (`Node::is_proof_only`), it is absent when asked for and no wildcard source, and `locate` takes its
   parent as the closest encloser of a name below it (the label count less one: no bisection more when the parent is

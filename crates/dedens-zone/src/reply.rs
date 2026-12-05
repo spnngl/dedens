@@ -6,6 +6,7 @@ use dedens_proto::{EncodeError, Flags, Message, Name, Record, RecordType, Ttl, W
 
 use crate::answer::{Answer, End, Entry, Link, Match};
 use crate::denial::Proofs;
+use crate::node::host_of;
 use crate::{Node, RrSet, Zone};
 
 /// The bit of the header's flags word that is TC, in its first byte at offset 2.
@@ -338,11 +339,10 @@ fn additional<'m>(
         &[None]
     };
     let zone = out_of.zone;
-    let hosts = node.hosts(rtype);
     let mut signatures = Vec::new();
     let mut taken = 0;
     for pass in passes {
-        for host in hosts {
+        for host in node.hosts(rtype) {
             if taken > limit {
                 out.append(&mut signatures);
                 return required;
@@ -350,18 +350,30 @@ fn additional<'m>(
             if pass.is_some_and(|wanted| wanted != host.below) {
                 continue;
             }
-            let Some((name, node)) = zone.nodes.get(host.node) else {
+            let Some((name, address)) = usize::try_from(host.node)
+                .ok()
+                .and_then(|at| zone.nodes.get(at))
+            else {
                 continue;
             };
-            // Borrowed, as a copy of an owned name would be one more allocation for each record.
-            let owner = host.written.as_ref().unwrap_or(name).reborrow();
+            // The host as the record writes it when that is not the node's name; borrowed either way, as a copy of
+            // an owned name would be one more allocation for each record.
+            let owner = if host.written {
+                node.rrset(rtype)
+                    .zip(usize::try_from(host.rdata).ok())
+                    .and_then(|(set, at)| set.rdatas().get(at))
+                    .and_then(host_of)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| name.reborrow());
             for (rtype, rdata_len) in [(RecordType::A, 4), (RecordType::AAAA, 16)] {
-                let Some(set) = node.rrset(rtype) else {
+                let Some(set) = address.rrset(rtype) else {
                     continue;
                 };
                 let before = out.len();
                 records(out, &owner, zone, set);
-                out_of.signatures(&mut signatures, &owner, node, rtype);
+                out_of.signatures(&mut signatures, &owner, address, rtype);
                 let added = out.len() - before;
                 taken += added * (MIN_RECORD_LEN + rdata_len);
                 if *pass == Some(true) {
