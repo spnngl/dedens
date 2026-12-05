@@ -2796,6 +2796,56 @@ executor's and the driver's polls 1.5% to 1.8% each. Nothing is above 3% but the
 spread over the callers, and the syscalls; mimalloc's secure mode (D154) is what a malloc costs here and stays.
 What is left is `docs/TODECIDE.md`'s entry.
 
+### On the bench machine (D201's run of record)
+
+The runs above again on the bench machine of D213 ([below](#the-run-of-record-the-bench-machine-step-00-of-the-speed-up):
+4 vCPU AMD EPYC-Milan, Fedora CoreOS, kernel 7.2.11, podman 5.8.9 as root, a k3s control plane beside), on 2026-12-05,
+`main` at `61de04c0` and its harness, which as root skips the `ip_unprivileged_port_start` check (D201: no sysctl
+changed). `sudo env DEDENS_CONTAINER=podman DEDENS_ROUNDS=3 DEDENS_CONFIGS=lean DEDENS_SERVERS="dedensd unbound" just
+bench-compare recurse <cores>` and `recurse-dnssec`, 1 and 2 cores, then the A/A run at 1 core (`dedensd unbound
+dedensd unbound`), one after the other; `dedensd` on `io_uring` in each. The server on cores 0 (or 0-1), dnsperf on
+1-2 (or 2), Knot's three processes on 3. The host's load was 2.5 to 3.5 at the start of each (the images built
+first), 1.9 to 2.6 at its end. JSON `2026-12-05T190212Z` (1 core), `191352Z` (2), the `recurse-dnssec` files
+`191023Z` and `191720Z`, and the A/A `192103Z`.
+
+Saturation, thousands of queries a second, medians (range) of the valid runs of 3 rounds:
+
+| Mode | `dedensd` | Unbound | Ratio |
+|---|---|---|---|
+| 1 core: `recurse` | 18.5 (18.1-19.2), 0 void | 21.0 (19.9-21.1), 0 void | 0.88 |
+| `recurse-dnssec` | no valid run, 3 void | 6.4 (6.2-6.5), 3 void | |
+| 2 cores: `recurse` | 25.5 (22.1-30.5), 0 void | 31.4 (23.0-31.6), 0 void | 0.81 |
+| `recurse-dnssec` | no valid run, 3 void | 8.3 (8.3-8.7), 4 void | |
+
+- The A/A run: `dedensd` 19.1 and 19.9, Unbound 19.8 and 19.4 at 1 core (1.04 and 1.02); its `dedensd` against
+  Unbound is 0.97 and 1.03. The 0.88 of the first run is Unbound's best run of the day (21.0 against 19.4 to 19.8 in
+  the A/A); the two runs together put `recurse` at 1 core within 12% of Unbound, against 1.21 ahead on the VPS: this
+  core is twice as fast for both, and `dedensd`'s lead there is not here.
+- 2 cores leave the loader and Knot room: dnsperf's busiest thread at 50% and Knot at 31% (`recurse-dnssec`: 58% and
+  14%), under the 90% that voids a run. Both servers' ranges are wide there (22 to 31 thousand), the shared host's
+  load moving runs that keep two of its four cores busy.
+- `recurse-dnssec` is void for `dedensd` as on the VPS: 42 to 65 thousand answers a second, SERVFAIL past the
+  validation allowance (D77, `rcodes`). Unbound's void runs are `loss`, as on the VPS.
+
+At the common rate (9 266 a second at 1 core, 12 773 at 2 for `recurse`; 3 214 and 4 148 for `recurse-dnssec`):
+average / p99 / p99.9 latency in ms, CPU a query in µs (user + system), memory idle / loaded in MiB:
+
+| Mode | `dedensd` | Unbound |
+|---|---|---|
+| 1 core: `recurse` | 0.45 / 4.61 / 38.91, 67.5 (19.5 + 48.1), 4 / 66 | 0.15 / 1.31 / 4.09, 45.1 (8.3 + 36.8), 4 / 14 |
+| `recurse-dnssec` | 0.30 / 0.93 / 2.37, 133.6 (64.7 + 69.0), 4 / 33 | 0.34 / 1.34 / 3.97, 160.0 (99.7 + 60.3), 4 / 13 |
+| 2 cores: `recurse` | 0.75 / 20.99 / 61.44, 77.3 (25.3 + 52.0), 6 / 124 | 0.19 / 1.89 / 5.25, 58.0 (13.8 + 44.1), 5 / 18 |
+| `recurse-dnssec` | 0.28 / 1.15 / 3.26, 154.9 (74.2 + 80.7), 6 / 44 | 0.30 / 1.25 / 4.48, 181.7 (114.9 + 66.9), 5 / 14 |
+
+- The CPU of a miss: 67.5 µs against 45.1 at 1 core (+50%), 77.3 against 58.0 at 2 (+33%); the A/A run's 65.9 and
+  74.2 against 51.9 and 50.3 (common rate 9 574) put the gap at +27% to +48%, `dedensd`'s own runs 13% apart. The
+  gap is half user time (19.5 against 8.3 µs), half system time (48.1 against 36.8): on this core user time is a
+  third of a miss, not the half it was on the VPS (58 of 128).
+- The tail: `dedensd`'s p99.9 at 1 core is 38.91 ms in the first run and 3.26 and 2.11 ms in the A/A; at 2 cores its
+  p99 is 21 ms at the common rate and 22 ms at half its own, Unbound's 1.89 and 4.73.
+- `recurse-dnssec` at the common rate: `dedensd` 133.6 µs against 160.0 at 1 core, 154.9 against 181.7 at 2, 16% and
+  15% below Unbound, as on the VPS (236.8 against 293.2).
+
 ## Authoritative service against Knot and NSD (D213)
 
 `DEDENS_CONTAINER=podman just bench-compare authoritative 1` and `authoritative-dnssec`, 1 core, 2 rounds of 10 s
