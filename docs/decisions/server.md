@@ -2726,7 +2726,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     record after a refused one kept (a hole breaks the chain); one `Changeset` per RRset (RFC 1995 §4's sequence is
     per version); keeping a changeset over the limit alone and dropping the rest (the oldest of a chain is what
     goes first, NSD).
-- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
+- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217, D221) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
   `authoritative` stage): `dedensd` answers the zones it is the authority for, from `dedens-zone`'s `Zone` (D204,
   D206), in the same pipeline as its other stages (the phase's choice 1: no second binary). The stage holds its
   zones as `Arc<Zone>` sorted by apex in canonical order (RFC 4034 §6.1), no apex twice (`Duplicate`); the zone of a
@@ -3529,3 +3529,50 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (choice 13); silence for a denied NOTIFY (§3.10 says ignore and log; REFUSED with EDE 18 tells the
     operator, as a denied transfer does); a queue of every target to one socket each without a zone bound (a reload
     of 10 000 zones with 16 targets would open 160 000 sockets).
+- D221 (amends D208) The records of a Kubernetes cluster domain (the Kubernetes phase): what a zone of the cluster
+  publishes for its Services and their endpoints, by the Kubernetes DNS-Based Service Discovery specification,
+  version 1.1.0 (`kubernetes/dns` `docs/specification.md` at `618ea77a`, "the spec" below, `docs/rfc/list.md`), and
+  CoreDNS's `kubernetes` plugin (`plugin/kubernetes`, `35bd9c3c4`) for what the spec leaves open.
+  - The zone (amends D208): a zone entry whose versions are built from a mirror of the cluster's Services and
+    EndpointSlices (steps 06 and 08), beside the file, the transfer (D215) and UPDATE (D216); each version is a
+    D208 `Zone`, answered as any other: AA, denials per RFC 2308 §5 with the apex SOA, no DNSSEC. `<zone>` is the
+    cluster domain (§2.1), `<ns>` a namespace, `<svc>` a Service; names compare case-insensitively (§2.1).
+  - `<svc>.<ns>.svc.<zone>`: A and AAAA of each address of a ClusterIP Service's `clusterIPs`, both families of a
+    dual-stack one (§2.3.1); of each ready endpoint of a headless Service (`clusterIP: None`), the name absent
+    (NXDOMAIN) with none ready (§2.4.1); a CNAME to `externalName` for an ExternalName Service (§2.5), nothing when
+    `externalName` is an IP address and no SRV or name below it (CoreDNS).
+  - `<hostname>.<svc>.<ns>.svc.<zone>`: A and AAAA of each ready endpoint of a headless Service (§2.4.1).
+  - `_<port>._<proto>.<svc>.<ns>.svc.<zone>`: SRV for each named port, `<proto>` its protocol in lowercase; for a
+    ClusterIP Service one record, the Service's port, target `<svc>.<ns>.svc.<zone>` (§2.3.2); for a headless one a
+    record per ready endpoint, the EndpointSlice's port, target the endpoint's `<hostname>.<svc>.<ns>.svc.<zone>`
+    (§2.4.2). Priority 0, weight ⌊100/n⌋ and at least 1 for the n records of the name (CoreDNS `SRV`,
+    `backend_lookup.go`; §2.3.2 prescribes none). An unnamed port has none.
+  - PTR: each ClusterIP to `<svc>.<ns>.svc.<zone>` (§2.3.3), each ready endpoint of a headless Service to its
+    `<hostname>.<svc>.<ns>.svc.<zone>` (§2.4.3), under `in-addr.arpa` or `ip6.arpa` by nibbles, held in the reverse
+    zones the configuration lists (step 06); an address outside them has no PTR here.
+  - `dns-version.<zone>`: TXT `"1.1.0"` (§2.2), TTL 28800 (CoreDNS).
+  - The apex: SOA `ns.dns.<zone>` `hostmaster.<zone>`, refresh 7200, retry 1800, expire 86400, minimum the TTL, its
+    own TTL min(TTL, 300) (CoreDNS `SOA`, `backend_lookup.go`); NS `ns.dns.<zone>`, whose A and AAAA are the
+    ClusterIPs of `dedensd`'s own Service (CoreDNS `ns.go`; how it is found, step 08). Pod and namespace names:
+    step 05.
+  - _hostname_ (§2.1): the endpoint's `hostname`, else its address with `.` and `:` written `-` and a trailing `-`
+    followed by `0` (CoreDNS `endpointHostname`), so every ready endpoint has a name.
+  - _ready_ (§2.1): an endpoint of an EndpointSlice of the Service (label `kubernetes.io/service-name`) whose
+    `conditions.ready` is true or absent (CoreDNS `endpointsliceReady`). The spec defines it on the v1 Endpoints
+    object and the `tolerate-unready-endpoints` annotation; EndpointSlice is their successor, and its controller
+    folds `publishNotReadyAddresses` into `ready` (Kubernetes `staging/src/k8s.io/endpointslice/utils.go`,
+    `ready := service.Spec.PublishNotReadyAddresses || (serving && !terminating)`), so `serving` and
+    `terminating` are not read. A slice of `addressType: FQDN` publishes nothing (CoreDNS).
+  - TTL: 5 s for every record but `dns-version` (CoreDNS `defaultTTL`), set per zone from 0 to 3600 (CoreDNS's
+    bounds, `setup.go`); a denial's is the SOA's minimum, so the same (RFC 2308 §5).
+  - Beyond the spec (§3 allows more records): dedens publishes the spec's records alone; CoreDNS also answers the
+    endpoint names of ClusterIP Services and their PTR, SRV at `<svc>.<ns>.svc.<zone>` with every port, and port
+    labels without `_` (docs/TODECIDE.md, "Kubernetes names past the spec").
+  - Tests: none in this step beyond `repo.rs`; steps 06 and 10 check each record against CoreDNS's captured answers
+    (step 01).
+  - Rejected: autopath (the search path expanded by the server, from the client's pod: plugins see no client,
+    docs/TODECIDE.md "Plugins that see the client"); wildcard queries (`*` labels as a query's wildcard, deprecated by
+    CoreDNS); `pods verified` (a pod name answered only when the pod exists, a watch of every pod); the v1 Endpoints
+    API (deprecated by Kubernetes for EndpointSlice).
+  - Not yet: multicluster names (`clusterset.local`, ServiceImport), zonal topology names, changes pushed to clients
+    (DSO, RFC 8490).
