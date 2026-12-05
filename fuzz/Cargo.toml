@@ -383,6 +383,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "read_probe"
+path = "fuzz_targets/read_probe.rs"
+test = false
+doc = false
+bench = false
+
 
 [[bin]]
 name = "parse_root_hints"

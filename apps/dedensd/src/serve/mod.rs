@@ -68,7 +68,7 @@ const TCP_IDLE: Duration = Duration::from_secs(10);
 
 /// How long to wait before accepting again after `accept` failed, for instance out of file descriptors, or
 /// receiving again after a UDP receive failed twice in a row: an error that repeats at once would spin.
-const ERROR_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// The sockets of one thread for an address of `listen`, bound but not yet on its runtime.
 pub(crate) enum Bound {

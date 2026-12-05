@@ -1,6 +1,7 @@
 //! Replacing the pipeline, on SIGHUP (D55) or once downloaded lists changed (D57): queries in flight end on the one
 //! they started on, and a configuration that does not read leaves the running one in place.
 
+use std::net::SocketAddr;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -131,6 +132,8 @@ impl Current {
 #[derive(Debug)]
 pub(crate) struct Fixed {
     pub(crate) listen: Vec<Listen>,
+    /// The health listener's address (D222).
+    pub(crate) health: Option<SocketAddr>,
     pub(crate) threads: usize,
     /// Who the process dropped to (D122): a reload cannot go back to root to become another user.
     pub(crate) user: Option<Identity>,
@@ -535,6 +538,9 @@ fn reload(
         Ok(new) => {
             if new.listen != fixed.listen {
                 tracing::warn!(%config, "changes to `listen` take a restart");
+            }
+            if new.health != fixed.health {
+                tracing::warn!(%config, "changes to `health` take a restart");
             }
             if new.threads != fixed.threads {
                 tracing::warn!(%config, "changes to `threads` take a restart");
