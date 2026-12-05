@@ -204,9 +204,6 @@ exclude_re = [
   # D73: the DS records of a bucket grouped by digest type only spare digests; split into groups of one record (two at
   # the change of type), a key with DS records of two types still finds one, at the cost the `trusted_keys_one_tag` bench shows.
   'rrsig/trust\.rs:\d+:\d+: replace == with != in vouched$',
-  # D154: built only for musl Linux, where `tests/huge_pages.rs` catches its mutants (`just musl`); the mutants shards
-  # build for glibc.
-  'dedensd/src/main\.rs:\d+:\d+: (replace huge_pages_off with \(\)|delete ! in huge_pages_off)$',
   # D194: an infra cache entry owns no allocation; a byte more each shows only against the store's private slot
   # cost, which `dedens-cache` tests.
   'infra_cache\.rs:\d+:\d+: replace <impl Cost for Entry>::cost -> usize with 1$',

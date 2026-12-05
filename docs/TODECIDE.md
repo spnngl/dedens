@@ -112,13 +112,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   against Unbound's 2.0, and answers alike (0.19 ms against 0.18), page faults 0.17% of the samples ("The first
   pass on the bench machine"). Left: 3 cores, which the bench machine's 4 cores cannot hold beside dnsperf and
   Knot. Default: measure it on a larger machine before any change.
-- Memory: loaded, 3-core `miss` went from 168 MiB to 89 (Unbound 26) by a receive buffer shared by each upstream
-  pool (D50) and transparent huge pages off (D154); the cache's 64 MiB capacity (D116, kept: the hit ratio of real
-  traffic is worth more than the bench's row) holds 58 of them, and the rest is about Unbound's total. Idle, 5.5 MiB
-  against Unbound's 4.0 (`docs/benchmarks.md`, "Idle memory"): 2 MiB a serving thread, 1.3 of them its 256 UDP
-  buffers (D49), resident as mimalloc hands them out, and one huge page under mimalloc's first 2 MiB, faulted
-  before `main` sets `PR_SET_THP_DISABLE`, which holds 196 KiB. Default: build mimalloc with huge pages off
-  (`MI_DEFAULT_ALLOW_THP=0`), so that it sets the flag before its first page: 3.6 MiB idle.
 - The upstream UDP pool's work for each datagram (D50): `receive` (`crates/dedens-net/src/udp.rs:148`) waits for
   readiness once a datagram, where a loop of `try_recv` until `WouldBlock` would take a burst on one wake; and a query
   is copied twice, the datagram into its waiter's inbox (`Waiting::deliver`, `udp.rs:228`) and the wire into the owned
