@@ -1270,6 +1270,22 @@ fewer queries. The per-thread cache of shared keys (D99) is what separates the t
 would be in the right-hand one. The cache fills only from a packet whose tag verified, holds 1024 keys and is cleared
 when full.
 
+The change also moved plain TCP's reader and writer behind the `Codec` that DNSCrypt over TCP shares (`Plain`, in
+`serve/tcp.rs`). On the bench machine
+([that of step 00](#the-run-of-record-the-bench-machine-step-00-of-the-speed-up)), 2026-12-05, `adf951e0` (the change,
+as rebased on `main`) against its parent, then against itself for the noise: `just bench-dnsperf`'s `run.sh` (`main`'s
+for both), five rounds of 10 s, base alternating with tree, `dedensd` on core 0, dnsperf on 1-3 (`tcp`) or 2-3 with the
+upstream `dedensd` on 1 (`forward-tcp`), no query lost:
+
+| Mode, run (load at start, end) | Base median (range), k queries/s | Tree median (range) | Tree / base |
+|---|---|---|---|
+| `tcp`, parent against the change (1.9, 5.4) | 925.7 (845.0-974.1) | 938.4 (856.8-959.5) | 1.014 |
+| `tcp`, the change against itself (3.5, 5.4) | 925.1 (884.4-943.1) | 931.2 (907.4-960.3) | 1.007 |
+| `forward-tcp`, parent against the change (5.4, 3.5) | 135.7 (130.4-138.2) | 136.0 (131.9-138.6) | 1.002 |
+| `forward-tcp`, the change against itself (5.4, 2.6) | 137.3 (134.7-139.8) | 140.3 (133.6-145.3) | 1.022 |
+
+The refactor moves neither mode beyond what two identical servers differ by.
+
 ## DNSSEC `RRset` verification (D73)
 
 `benches/dnssec.rs`, `verify_rrset`: one `rrsig::verify` of a captured `RRset` (`testdata/dnssec`)
@@ -1727,6 +1743,19 @@ arm64 VM, 10 CPUs, `io_uring`), `dedensd` on one core, dnsperf on six, 10 s a ro
 
 The two ranges overlap throughout and the medians differ by 2%: noise, as the range inside one side is 40%. The VPS run
 (`just bench-dnsperf origin/main udp`, six vCPUs, quiet) is the one to read the 480k figure of D49 from.
+
+The run of record is the bench machine's ([that of step 00](#the-run-of-record-the-bench-machine-step-00-of-the-speed-up)),
+2026-12-05: `ea9e472e` (the change, as rebased on `main`) against its parent, then against itself for the noise, five
+rounds of 10 s each, base alternating with tree, `dedensd` on core 0, dnsperf on 1-3 (`DEDENS_ROUNDS=5
+DEDENS_BACK_CPU=1 DEDENS_LOAD_CPUS=1-3`, `main`'s `run.sh` for both, as the older one lacks its `safe.directory`), no
+query lost:
+
+| Run (load at start, end) | Base median (range), k queries/s | Tree median (range) | Tree / base |
+|---|---|---|---|
+| parent against the change (1.5, 3.6) | 150.2 (143.8-153.4) | 151.6 (139.4-159.4) | 1.009 |
+| the change against itself (3.6, 3.3) | 154.8 (151.9-156.9) | 154.5 (150.8-157.7) | 0.998 |
+
+The change moves the median by 0.9%, inside the range of either side (6 and 13%): no change, as on the Mac.
 
 `cargo bench -p dedensd --bench udp` (D121) on macOS, where the pool is read by the poll driver, the executables of both
 trees alternating, load average 30-50 from other workers: 12 rounds, median queries/s at one query in flight 17.7k (base) and
