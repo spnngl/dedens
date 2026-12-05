@@ -13,10 +13,11 @@ pub struct Limits {
     /// `zonec.c`, read until the file ends).
     pub records: usize,
     /// Names in the zone, those with records and the empty non-terminals between them: 16 777 216, as `records`:
-    /// every name holds a record or sits above one, and a name costs a node.
+    /// every name holds a record or sits above one, and a name costs a node. A larger value counts as 2³² − 1 (D206).
     pub names: usize,
     /// Records in one `RRset`: 100, BIND's `max-records-per-type` (`bin/include/defaultconfig.h`). Knot and NSD
-    /// have no such bound; a larger one cannot be sent whole in most responses anyway (RFC 2181 §9).
+    /// have no such bound; a larger one cannot be sent whole in most responses anyway (RFC 2181 §9). A larger value
+    /// counts as 2³² − 1 (D206).
     pub records_per_rrset: usize,
     /// `RRset`s at one name, signatures counted by the type they cover: 100, BIND's `max-types-per-name`
     /// (`bin/include/defaultconfig.h`). The types in use number about a hundred; a name holding more is an attack
@@ -41,6 +42,24 @@ pub struct Limits {
     /// largest keys) and Knot and NSD serve any count up to 65 535, but RFC 9276 §3.2 lets a validator call any
     /// count above 0 insecure or bogus: a zone above the cap does not validate at the large resolvers.
     pub nsec3_iterations: u16,
+}
+
+impl Limits {
+    /// [`Limits::names`], at most 2³² − 1: a [`Host`](crate::node::Host) holds a node's position in 32 bits (D206).
+    pub(crate) fn names_bound(&self) -> usize {
+        position_bound(self.names)
+    }
+
+    /// [`Limits::records_per_rrset`], at most 2³² − 1: a [`Host`](crate::node::Host) holds a record's position in
+    /// its `RRset` in 32 bits (D206).
+    pub(crate) fn records_per_rrset_bound(&self) -> usize {
+        position_bound(self.records_per_rrset)
+    }
+}
+
+/// `limit`, at most what 32 bits count.
+fn position_bound(limit: usize) -> usize {
+    limit.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
 }
 
 impl Default for Limits {

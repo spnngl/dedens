@@ -2951,7 +2951,7 @@ interleaved rounds, load 1.2 to 3.2:
 | `load_root` / `load_dedens` / `load_nsec3` / `apply_nsec3` / `update_dedens` | 51.8-52.9 / 201-204 / 498-511 / 397-400 / 130-134 ms | 55.8-56.9 / 210-215 / 513-517 / 408-412 / 140-144 ms |
 
 A referral of the root zone, 13 hosts, takes 2.6 µs less: its lookups and the decoding of its NS records; the 100
-MX of `mx-auth` 40 µs less. Answers without additional records are unchanged. The loads take 3 to 8 % more: each
+MX of `mx-auth` 40 µs less. Answers without additional records are unchanged. The loads take up to 8 % more: each
 NS, MX and SRV record decoded and one lookup for each distinct host. A first build of the same code ran
 `answer_zone` and `reply_zone`, which the step does not touch, 0.1 to 0.4 µs slower in every round, as `main` was
 in some of its own rounds (`long` 1.55 or 1.95 µs): the placement of code or data; with `load_root` added to both
@@ -2982,3 +2982,40 @@ the root zone 26.2-26.4 → 26.8-26.9 MB, the signed `big.example.` 230.1-230.2 
 the 16 bytes of each node's list of hosts, empty but at the owners of NS, MX and SRV records; in the root zone the
 lists themselves. In the harness, MiB loaded 95 → 96. A `dedensd` on the root zone listens after 78-87 → 79-111 ms
 (5 starts each, polled every 20 ms).
+
+#### The hosts in 12 bytes (review of step 03)
+
+The review asked for a smaller `Host` (D206): the node's position and the RDATA's index as `u32`, the type shared by
+the hosts of an `RRset`, the name as written read from the RDATA when its case differs; the list behind one 8-byte
+pointer; and the hosts of occluded names and of the other types of a delegation point not found. Trees on the bench
+machine as above, three interleaved rounds, `main` (`3edbb269`), the step as pushed (`f31947d6`, `pr`) and the 12-byte
+form (`new`), load 1.2 to 3.7 at the start of a round; medians:
+
+| Bench | `main` | `pr` | `new` |
+|---|---|---|---|
+| `reply_root` `www.example.com.` (a referral) | 6.32-6.47 µs | 3.84-3.98 | 3.86-3.97 |
+| `reply_signed` `root_ds_referral`, without / with DO | 6.38-6.52 / 6.55-6.59 µs | 3.81-3.92 / 4.10-4.24 | 3.90-4.11 / 4.10-4.28 |
+| `reply_signed` the other names | 0.34-1.67 µs | as `main` | as `pr` within 0.05 µs, but `rfc5155_nxdomain` with DO 4.14-4.17 (`main`), 3.99-4.02 (`pr`), 4.15-4.22 |
+| `reply_mx` `mx-auth` / `mx-cut` / `mx-many` | 62-66 / 171-175 / 31.8-32.1 µs | 25.3-25.5 / 66.1-67.0 / 27.5-28.0 | 28.0-28.1 / 69.1-71.9 / 27.4-27.6 |
+| `load_root` / `load_dedens` / `load_nsec3` / `apply_nsec3` / `update_dedens` | | 55.6-58.3 / 212.6-215.0 / 511.9-517.6 / 406.3-412.3 / 141.6-143.3 ms | 54.9-55.5 / 211.5-217.0 / 519.3-524.0 / 403.5-409.5 / 142.6-143.5 ms |
+
+(`load_root` has no `main` column: `main` has no such bench; the loads of `main`: `load_dedens` 200-202, `load_nsec3`
+495-512, `apply_nsec3` 395-399, `update_dedens` 128-135 ms.) The loads of the two forms match. `reply_mx` is the one
+bench that moved: `mx-auth` 2.7 µs and `mx-cut` 3-5 µs slower, 11 and 6 %, `mx-many` the same; on Apple silicon (three
+rounds, the same trees) `mx-auth` 3.0-3.5 → 3.0-3.2 µs and `mx-cut` 36-37 → 35-36 µs, so it is not there. A third
+tree (the list read whole, the type compared in the loop), `reply_mx` only, load 2.5 to 2.8, measured `mx-auth` 28.2-29.0
+and `mx-cut` 72.0-75.7 µs, as `new` (27.8-28.6, 72.4-74.2) against `pr` (25.1-25.3, 66.2-74.2; `mx-cut` was noisy in that run):
+not the slice. The fastest `mx-auth` run is 16.9-17.2 µs with `pr` and 24.5-24.9 with `new` and the variant, where
+medians are 25.1-25.3 and 27.8-29.0: a placement effect the micro-bench cannot separate from the code.
+
+`Node` is 88 bytes (`pr` 96, `main` 80), 112 with its name. Memory, `dedensd` on one zone, 5 starts each, the RSS
+once it listens (the peak the same):
+
+| Zone | `main` | `pr` | `new` |
+|---|---|---|---|
+| root | 26.53-26.61 MB | 26.89-27.34 | 26.90-27.36 |
+| signed `big.example.` | 230.34-230.54 MB | 233.92-234.56 | 233.17-233.81 |
+
+The signed zone is 0.8 MB smaller than with the first form, 3.0 MB larger than `main`; the root zone, which has
+the lists themselves, is unchanged. A `dedensd` listens after 57-78 (`main`), 86-117 (`pr`) and 81-110 ms (`new`) on
+the root zone, 740-809, 730-748 and 733-818 ms on `big.example.`.
