@@ -7,9 +7,10 @@ use core::ptr;
 use dedens_dnssec::crypto::nsec3_hash;
 use dedens_dnssec::denial::owner_hash;
 use dedens_proto::rdata::{Nsec3, Nsec3Param, RData};
-use dedens_proto::{MAX_KEY_LEN, Name, Nsec3HashAlgorithm, RecordType};
+use dedens_proto::{MAX_KEY_LEN, MAX_NAME_LEN, Name, Nsec3HashAlgorithm, RecordType};
 
 use crate::answer::{Entry, Match};
+use crate::keys::wildcard_key;
 use crate::{Kind, Node, Zone};
 
 /// A SHA-1 hash, the one NSEC3 has (RFC 5155 §11).
@@ -119,6 +120,16 @@ impl Params {
     fn hash(&self, name: &Name<'_>) -> Option<Hash> {
         nsec3_hash(self.algorithm, &self.salt, self.iterations, name).ok()
     }
+}
+
+/// [`Name::ancestor`] of `name`, its last `count` labels, borrowed from `name`, or from `buf` for a name with
+/// compression pointers, rather than built: no allocation (D209).
+fn ancestor<'b>(name: &'b Name<'_>, count: usize, buf: &'b mut [u8; MAX_NAME_LEN]) -> Name<'b> {
+    let skip = name.label_count().saturating_sub(count);
+    let start: usize = name.labels().take(skip).map(|label| label.len() + 1).sum();
+    let wire = name.to_wire(buf);
+    Name::from_uncompressed(wire.get(start..).unwrap_or_default())
+        .expect("a suffix of a valid name is a valid name")
 }
 
 /// The hash an NSEC3 record's owner stands for: its first label in base32hex, one label below the apex
@@ -307,8 +318,13 @@ impl Zone {
             Denial::Unsigned => {}
             Denial::Nsec(owners) => {
                 add(proofs, self.nsec_covering(owners, name));
-                if let Ok(wildcard) = encloser.name.wildcard() {
-                    add(proofs, self.nsec_covering(owners, &wildcard));
+                // The wildcard by its key, not a name built for it: no allocation (D209). It fits, as `name`
+                // below the encloser does.
+                let mut buf = [0; MAX_KEY_LEN];
+                if let Some(wildcard) =
+                    wildcard_key(encloser.name.key(&mut buf), &mut [0; MAX_KEY_LEN])
+                {
+                    add(proofs, self.nsec_covering_key(owners, wildcard));
                 }
             }
             Denial::Nsec3 { params, chain } => {
@@ -333,9 +349,13 @@ impl Zone {
     /// The owner of the NSEC record that covers `name`: the last before it in canonical order, which the apex,
     /// first of all, always is for a name below it.
     fn nsec_covering<'a>(&'a self, owners: &[usize], name: &Name<'_>) -> Option<Entry<'a>> {
+        self.nsec_covering_key(owners, name.key(&mut [0; MAX_KEY_LEN]))
+    }
+
+    /// [`Zone::nsec_covering`] the name whose key is `key`.
+    fn nsec_covering_key<'a>(&'a self, owners: &[usize], key: &[u8]) -> Option<Entry<'a>> {
         // The place of the name, or of the first node after it: a node asked for has no NSEC of its own.
-        let key = &mut [0; MAX_KEY_LEN];
-        let (Ok(before) | Err(before)) = self.keys.search(name.key(key));
+        let (Ok(before) | Err(before)) = self.keys.search(key);
         let owner = owners.partition_point(|&at| at < before).checked_sub(1)?;
         self.entry(*owners.get(owner)?)
     }
@@ -374,7 +394,8 @@ impl Zone {
         let mut encloser = from;
         loop {
             if let Some(record) = encloser.node.nsec3.matching().and_then(|at| self.entry(at)) {
-                let next_closer = name.ancestor(encloser.name.label_count() + 1);
+                let buf = &mut [0; MAX_NAME_LEN];
+                let next_closer = ancestor(name, encloser.name.label_count() + 1, buf);
                 return Some(Provable {
                     encloser,
                     record,
@@ -399,5 +420,30 @@ impl Zone {
         add(proofs, Some(provable.record));
         add(proofs, provable.cover);
         Some(provable.encloser)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dedens_proto::{MAX_NAME_LEN, Name};
+
+    use super::ancestor;
+
+    /// The borrowed ancestor is [`Name::ancestor`], from none of the labels to more than the name has.
+    #[test]
+    fn the_borrowed_ancestor_is_the_built_one() {
+        let owned: Name<'static> = "a.b.Example.".parse().expect("a name");
+        let wire = [1, b'x', 1, b'y', 0];
+        let slice = Name::from_uncompressed(&wire).expect("a name");
+        for name in [owned, slice, Name::root()] {
+            for count in 0..=name.label_count() + 1 {
+                let buf = &mut [0; MAX_NAME_LEN];
+                assert_eq!(
+                    ancestor(&name, count, buf),
+                    name.ancestor(count),
+                    "{name} {count}"
+                );
+            }
+        }
     }
 }

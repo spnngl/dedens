@@ -4,6 +4,17 @@ use core::cmp::Ordering;
 
 use dedens_proto::{MAX_KEY_LEN, Name};
 
+/// The key of the wildcard `*` child of the name whose key is `parent`, written into `buf`: the label `*` after the
+/// parent's, so that no name is built for it. `None` when it does not fit, past the longest name.
+pub(crate) fn wildcard_key<'b>(parent: &[u8], buf: &'b mut [u8; MAX_KEY_LEN]) -> Option<&'b [u8]> {
+    const LABEL: &[u8] = b"*\0";
+    let star = buf.get_mut(..parent.len() + LABEL.len())?;
+    let (key, label) = star.split_at_mut(parent.len());
+    key.copy_from_slice(parent);
+    label.copy_from_slice(LABEL);
+    Some(star)
+}
+
 /// The key of each node, [`Name::key`], in the nodes' order, end to end in one buffer: a bisection compares bytes
 /// with `memcmp`, where comparing names reads each label from its length byte, and reads the keys from two
 /// arrays rather than a box per name. Knot searches its zones by the same kind of key (`knot_dname_lf`).

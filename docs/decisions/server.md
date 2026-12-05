@@ -2597,6 +2597,23 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     answer); a copy of each host's name (only one written in another case needs it, and the RDATA holds it: 24 bytes
     in each host, and an allocation for each one written in another case); the places of the A and AAAA `RRset`s rather than the node's (a pointer into the node each, for an
     index the answer does anyway).
+  - Allocations (step 05 of the authoritative speed-up): `Answer::fill` copies no name. A record's owner is the
+    zone's name reborrowed: the zone holds its names boxed, so a clone was an allocation a record, 13 of a root
+    referral's 16. The NSEC proof of an absent name finds `*.<encloser>` by its key, as the wildcard is found, and
+    the NSEC3 next closer name is a suffix of the name asked, borrowed (D209). Each section is reserved for an
+    `RRset` and its signatures, the proofs for a record and its signature each, the additional section for an A and
+    an AAAA a host (each signed under DO) up to the records the limit holds; the addresses' signatures follow from a
+    second walk of the hosts given, where a `Vec` gathered them apart. A reply allocates its question and each
+    section it fills, once: 2 for an answer, 3 for a referral (was 16), and one growth more for a signed referral
+    or name error, the authority filled with the NS or SOA first and grown once for the DS or the proofs
+    (`dedens-server`'s `tests/allocations.rs`). On the bench machine, with mimalloc, a referral takes 0.5 to 0.6 µs
+    less, a signed name error 0.15; a host of 100 A and 100 AAAA (`mx-many`) 0.1 µs more, as the room reserved
+    for the records 1 232 bytes hold grows twice. End to end, below the noise: the bench's mix is mostly answers,
+    which allocated 2 or 3 times already (docs/benchmarks.md, step 05).
+    Rejected: a `Message` reused per thread for the 2 or 3 left (about 20 ns each with mimalloc): a message borrows
+    the zone and the query for one reply, so its `Vec`s kept across replies need their lifetimes erased, and a
+    panic caught mid-reply (D121) leaves one half filled; `SmallVec` or arrays for the sections, a dependency or a
+    bound for the same few.
   - Referral (RFC 9471): NS in the authority, glue first for the servers inside the delegated domain (required), then
     the other servers' addresses in the zone, glue below another cut included (RFC 9471 §2.2; optional). TC is set
     only when required glue does not fit (§3.1: a response without in-domain glue is useless); optional glue is
@@ -2630,7 +2647,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     for the ISI zone, which Knot refuses), the names of RDATA compared lowercase (both servers lower them; `Record`'s
     equality ignores case there, strings and the rest are exact), owners as asked (as stored for NSD). Fuzz target
     `zone_answer`; bench `answer_zone`, `reply_zone`, `reply_mx`, `reply_ptr`, `reply_root` (answers 0.25-1.3 µs,
-    replies 0.3-1.3 µs on the 100 000-record zone; a root referral 5.7 µs, 15 allocations of the message's `Vec`s;
+    replies 0.3-1.3 µs on the 100 000-record zone; a root referral 5.7 µs, 15 allocations, 2 since step 05;
     names of 120 labels 6-12 µs and a DNAME chain that grows a name 65 µs, which were 490 µs and 23 µs with the
     walk from the apex and 370 µs and 3.5 ms searched from the name up; an MX of 100 hosts of 200 addresses 5 µs,
     which was 3.7 ms), and the proptest of `tests/lookup.rs` against the RFC's search label by label.
@@ -2754,7 +2771,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     D54). Counted by `dedensd_authoritative_answers_total{kind}`, `kind` the end of the answer: `data`, `nodata`,
     `nxdomain`, `referral`, `yxdomain`, `synthesized`, `open`.
   - Cost: one answer from the zones, measured (`benches/server.rs` `authoritative`, `docs/benchmarks.md`): 0.3-0.7
-    µs and 2 to 4 allocations for data and NXDOMAIN, 6 µs and 17 allocations for the root's referral to `com.`; a
+    µs and 2 to 4 allocations for data and NXDOMAIN, 6 µs and 17 allocations for the root's referral to `com.` (3
+    since D206's step 05, which copies no owner name); a
     hit is 0.1 µs. No D117 budget counts it: a budget bounds the upstream work a client sets off, and a zone's answer
     sets off none; RRL (D113) bounds what it reflects.
   - Configuration: `type: authoritative`, `zones:` a list of `{name, file}`, at least one and at most `MAX_ZONES`
@@ -2836,7 +2854,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the name and `*.name` (`nsec3_hash`, the validator's) and bisecting the chain. A query then hashes the next
     closer name only, the one name it proves absent that is no node, and finds the closest provable encloser's
     record, and the cover of its wildcard, in the nodes: an encloser without a record (an empty non-terminal of an
-    opt-out chain, RFC 5155 §7.1) leads to its parent's.
+    opt-out chain, RFC 5155 §7.1) leads to its parent's. No proof builds a name: NSEC's cover of `*.<closest
+    encloser>` is found by its key, NSEC3's next closer name is borrowed from the name asked (D206, Allocations).
   - Load checks, errors that refuse the zone as D204's: each NSEC names the owner of the next NSEC in canonical
     order, the last the apex (RFC 4034 §4.1.1); each NSEC3 of the chain's parameters, one label below the apex,
     names the next hash, the last the first (RFC 5155 §7.1): `ErrorKind::BrokenChain` at the first broken link. An

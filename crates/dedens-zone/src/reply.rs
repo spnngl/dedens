@@ -154,7 +154,7 @@ impl Answer<'_> {
                         rrset,
                     );
                     message.answer.push(Record {
-                        name: name.clone(),
+                        name: name.reborrow(),
                         class,
                         ttl: rrset.ttl(),
                         rdata: WireRdata::new(&RData::Cname(target.reborrow())),
@@ -189,7 +189,7 @@ impl Answer<'_> {
             }
             End::Referral { cut } => {
                 if let Some(rrset) = cut.node.rrset(RecordType::NS) {
-                    records(&mut message.authority, cut.name, zone, rrset);
+                    records(&mut message.authority, &cut.name.reborrow(), zone, rrset);
                     glue.required = additional(
                         out,
                         cut.node,
@@ -229,16 +229,23 @@ impl<'m> Out<'m> {
     fn signed(
         self,
         out: &mut Vec<Record<'m>>,
-        owner: &Name<'m>,
+        owner: &'m Name<'_>,
         node: &'m Node,
         rtype: RecordType,
         rrset: &'m RrSet,
     ) {
-        records(out, owner, self.zone, rrset);
-        self.signatures(out, owner, node, rtype);
+        let owner = owner.reborrow();
+        let signatures = node.signatures(rtype).filter(|_| self.dnssec);
+        // Room for both sets at once: `out` grows once.
+        out.reserve(rrset.rdatas().len() + signatures.map_or(0, |set| set.rdatas().len()));
+        records(out, &owner, self.zone, rrset);
+        if let Some(signatures) = signatures {
+            records(out, &owner, self.zone, signatures);
+        }
     }
 
-    /// Under DO, adds the signatures of the `RRset` of `rtype` at `node`, owned by `owner`.
+    /// Under DO, adds the signatures of the `RRset` of `rtype` at `node`, owned by `owner`, a borrowed name as
+    /// [`records`] takes.
     fn signatures(
         self,
         out: &mut Vec<Record<'m>>,
@@ -296,6 +303,8 @@ impl<'m> Out<'m> {
         let Some(rtype) = self.zone.denial.rtype() else {
             return;
         };
+        // A record and its signature a proof: `out` grows once.
+        out.reserve(2 * proofs.len());
         for proof in proofs {
             if let Some(rrset) = proof.node.rrset(rtype) {
                 self.signed(out, proof.name, proof.node, rtype, rrset);
@@ -304,7 +313,8 @@ impl<'m> Out<'m> {
     }
 }
 
-/// Adds the records of `rrset` owned by `owner`.
+/// Adds the records of `rrset` owned by `owner`, a borrowed name ([`Name::reborrow`]): each record has a copy,
+/// which of an owned name, as the zone's are, would be one allocation a record (D206).
 fn records<'m>(out: &mut Vec<Record<'m>>, owner: &Name<'m>, zone: &Zone, rrset: &'m RrSet) {
     out.extend(rrset.rdatas().iter().map(|rdata| Record {
         name: owner.clone(),
@@ -317,12 +327,22 @@ fn records<'m>(out: &mut Vec<Record<'m>>, owner: &Name<'m>, zone: &Zone, rrset: 
 /// The least a record takes on the wire: a compression pointer for the owner, the type, class, TTL and length.
 const MIN_RECORD_LEN: usize = 2 + 10;
 
+/// The records [`additional`] reserves room for, for `hosts` hosts: an A and an AAAA each, each signed under DO,
+/// but no more than `limit` bytes hold; a host with more grows the section.
+fn additional_room(hosts: usize, dnssec: bool, limit: usize) -> usize {
+    let each = if dnssec { 4 } else { 2 };
+    (each * hosts).min(limit / (MIN_RECORD_LEN + 4) + each)
+}
+
 /// Adds the addresses the zone has for the hosts of the `RRset` of `rtype` at `node`, found when the zone was built
 /// ([`Node::hosts`]); at a delegation point `cut`, those at or below it come first. Returns how many records those
 /// are. Under DO the signatures of the addresses follow them all, so a response short of room drops those first
 /// (RFC 4035 §3.1.1); glue has none.
 ///
 /// Stops once the records added take over `limit` bytes at the least: what comes after would be cut off.
+///
+/// Grows `out` once, for hosts of one A and one AAAA (D206): the signatures are found in a second walk of the hosts
+/// given, not gathered apart.
 fn additional<'m>(
     out_of: Out<'m>,
     node: &'m Node,
@@ -331,7 +351,7 @@ fn additional<'m>(
     limit: usize,
     out: &mut Vec<Record<'m>>,
 ) -> usize {
-    let mut required = 0;
+    const ADDRESSES: [(RecordType, usize); 2] = [(RecordType::A, 4), (RecordType::AAAA, 16)];
     // With a delegation point: the hosts below it, then the others; without, all in one pass.
     let passes: &[Option<bool>] = if cut {
         &[Some(true), Some(false)]
@@ -339,23 +359,20 @@ fn additional<'m>(
         &[None]
     };
     let zone = out_of.zone;
-    let mut signatures = Vec::new();
-    let mut taken = 0;
-    for pass in passes {
-        for host in node.hosts(rtype) {
-            if taken > limit {
-                out.append(&mut signatures);
-                return required;
-            }
-            if pass.is_some_and(|wanted| wanted != host.below) {
-                continue;
-            }
-            let Some((name, address)) = usize::try_from(host.node)
+    let hosts = node.hosts(rtype);
+    // Each host given, in order: the name its records are owned by, its node, and whether it is required glue.
+    let given = passes
+        .iter()
+        .flat_map(|&pass| {
+            hosts
+                .iter()
+                .filter(move |host| pass.is_none_or(|wanted| wanted == host.below))
+                .map(move |host| (host, pass == Some(true)))
+        })
+        .filter_map(|(host, required)| {
+            let (name, address) = usize::try_from(host.node)
                 .ok()
-                .and_then(|at| zone.nodes.get(at))
-            else {
-                continue;
-            };
+                .and_then(|at| zone.nodes.get(at))?;
             // The host as the record writes it when that is not the node's name; borrowed either way, as a copy of
             // an owned name would be one more allocation for each record.
             let owner = if host.written {
@@ -367,21 +384,37 @@ fn additional<'m>(
                 None
             }
             .unwrap_or_else(|| name.reborrow());
-            for (rtype, rdata_len) in [(RecordType::A, 4), (RecordType::AAAA, 16)] {
-                let Some(set) = address.rrset(rtype) else {
-                    continue;
-                };
-                let before = out.len();
-                records(out, &owner, zone, set);
-                out_of.signatures(&mut signatures, &owner, address, rtype);
-                let added = out.len() - before;
-                taken += added * (MIN_RECORD_LEN + rdata_len);
-                if *pass == Some(true) {
-                    required += added;
+            Some((owner, address, required))
+        });
+    out.reserve(additional_room(hosts.len(), out_of.dnssec, limit));
+    let mut required = 0;
+    let mut taken = 0;
+    let mut used = 0;
+    for (owner, address, glue) in given.clone() {
+        if taken > limit {
+            break;
+        }
+        used += 1;
+        for (rtype, rdata_len) in ADDRESSES {
+            let Some(set) = address.rrset(rtype) else {
+                continue;
+            };
+            records(out, &owner, zone, set);
+            let added = set.rdatas().len();
+            taken += added * (MIN_RECORD_LEN + rdata_len);
+            if glue {
+                required += added;
+            }
+        }
+    }
+    if out_of.dnssec {
+        for (owner, address, _) in given.take(used) {
+            for (rtype, _) in ADDRESSES {
+                if address.rrset(rtype).is_some() {
+                    out_of.signatures(out, &owner, address, rtype);
                 }
             }
         }
     }
-    out.append(&mut signatures);
     required
 }

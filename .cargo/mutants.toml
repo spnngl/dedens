@@ -286,6 +286,10 @@ exclude_re = [
   # when asked, a name below a cut is a referral), so the links computed for it are never read; the guard only
   # saves the two hashes a name costs at load.
   'denial\.rs:\d+:\d+: replace \|\| with && in Denial::links$',
+  # The room an authoritative reply's sections are reserved with (D206): another only grows a section more often, or
+  # reserves room left unused, the records the same. The growths are counted by `dedens-server`'s
+  # `tests/allocations.rs`, and cargo-mutants runs the tests of the mutated package alone (D182).
+  'zone/src/reply\.rs:\d+:\d+: (replace additional_room -> usize with [01]|.* in additional_room|replace \+ with [-*] in Out<.m>::signed|replace \* with [+/] in Out<.m>::proofs)$',
   # The transfer client (D210): an idle end equal to the transfer's deadline, which no test meets to the
   # nanosecond.
   'transfer/mod\.rs:\d+:\d+: replace < with <= in wait$',
