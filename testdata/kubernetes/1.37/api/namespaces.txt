@@ -1,0 +1,4 @@
+file: namespaces.json
+request: GET /api/v1/namespaces
+status: 200
+content-type: application/json

@@ -1,0 +1,5 @@
+file: services-forbidden.json
+request: GET /api/v1/services
+status: 403
+content-type: application/json
+note: bearer token of the ServiceAccount plain/no-rbac, not stored

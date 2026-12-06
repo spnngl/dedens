@@ -1,0 +1,7 @@
+$ dedens @127.0.0.1 -p 30053 _dns._udp.named-ports.labelled.svc.cluster.local SRV
+_dns._udp.named-ports.labelled.svc.cluster.local. SRV  NOERROR  0.6 ms from 127.0.0.1:30053 over UDP
+answer
+  _dns._udp.named-ports.labelled.svc.cluster.local.  30s  SRV  0 100 5300 named-ports.labelled.svc.cluster.local.
+additional
+  named-ports.labelled.svc.cluster.local.            30s  A    10.96.195.213
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 89/249 bytes

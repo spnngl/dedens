@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 manual-a.manual.labelled.svc.cluster.local A
+manual-a.manual.labelled.svc.cluster.local. A  NOERROR  0.8 ms from 127.0.0.1:30053 over UDP
+answer
+  manual-a.manual.labelled.svc.cluster.local.  30s  A  192.0.2.10
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 83/141 bytes

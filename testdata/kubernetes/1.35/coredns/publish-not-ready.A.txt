@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 publish-not-ready.labelled.svc.cluster.local A
+publish-not-ready.labelled.svc.cluster.local. A  NOERROR  1.6 ms from 127.0.0.1:30053 over UDP
+answer
+  publish-not-ready.labelled.svc.cluster.local.  30s  A  10.244.0.8
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 85/145 bytes

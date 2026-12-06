@@ -1,0 +1,4 @@
+file: services-watch.json
+request: GET /api/v1/services?watch=true&allowWatchBookmarks=true&resourceVersion=679&timeoutSeconds=60
+status: 200
+content-type: application/json

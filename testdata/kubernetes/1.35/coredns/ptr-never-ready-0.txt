@@ -1,0 +1,3 @@
+$ dedens @127.0.0.1 -p 30053 -x 10.244.0.9
+9.0.244.10.in-addr.arpa. PTR  NXDOMAIN (no such name)  33.9 ms from 127.0.0.1:30053 over UDP
+EDNS 1232 bytes · no server cookie · 64/64 bytes

@@ -1,0 +1,11 @@
+$ dedens @127.0.0.1 -p 30053 _sql._tcp.db.labelled.svc.cluster.local SRV
+_sql._tcp.db.labelled.svc.cluster.local. SRV  NOERROR  1.1 ms from 127.0.0.1:30053 over UDP
+answer
+  _sql._tcp.db.labelled.svc.cluster.local.  30s  SRV   0 25 5432 db-0.db.labelled.svc.cluster.local.
+                                                 SRV   0 25 5432 db-1.db.labelled.svc.cluster.local.
+additional
+  db-1.db.labelled.svc.cluster.local.       30s  AAAA  fd00:10:244::c
+  db-0.db.labelled.svc.cluster.local.       30s  A     10.244.0.7
+                                                 AAAA  fd00:10:244::7
+  db-1.db.labelled.svc.cluster.local.       30s  A     10.244.0.12
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 80/490 bytes

@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 db-0.db.labelled.svc.cluster.local AAAA
+db-0.db.labelled.svc.cluster.local. AAAA  NOERROR  1.9 ms from 127.0.0.1:30053 over UDP
+answer
+  db-0.db.labelled.svc.cluster.local.  30s  AAAA  fd00:10:244::7
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 75/137 bytes

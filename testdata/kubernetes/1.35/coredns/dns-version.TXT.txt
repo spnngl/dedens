@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 dns-version.cluster.local TXT
+dns-version.cluster.local. TXT  NOERROR  0.7 ms from 127.0.0.1:30053 over UDP
+answer
+  dns-version.cluster.local.  30s  TXT  "1.1.0"
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 66/109 bytes

@@ -20,6 +20,7 @@ http = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde-saphyr = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [features]
@@ -33,6 +34,8 @@ doc = ["responder", "dedens-net/doc"]
 recursion = ["dep:serde", "dep:serde-saphyr"]
 # The captures of the authoritative phase (D203): zones, reference answers and recorded exchanges, on serde too.
 authoritative = ["dep:serde", "dep:serde-saphyr"]
+# The captures of the Kubernetes cluster's API server and CoreDNS (`kubernetes`, D220), read as JSON.
+kubernetes = ["dep:serde_json"]
 
 [dev-dependencies]
 # The tools capturing the resolutions and dating their signatures (`examples/capture_recursion.rs`, run by `just
@@ -57,7 +60,7 @@ required-features = ["recursion"]
 [[test]]
 name = "tests"
 path = "tests/tests.rs"
-required-features = ["recursion", "authoritative"]
+required-features = ["recursion", "authoritative", "kubernetes"]
 
 [lints]
 workspace = true

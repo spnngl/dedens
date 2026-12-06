@@ -17,6 +17,15 @@ verus_version := "0.2026.11.29.f823b28"
 # The container engine of `bench-dnsperf`: `DEDENS_CONTAINER=podman just bench-dnsperf`.
 # `DEDENS_ROUNDS=5` sets its rounds.
 container := env("DEDENS_CONTAINER", "docker")
+# The kind release of `kind-up` (D220) and the node image of each Kubernetes minor it captures: the oldest and the
+# newest upstream supports, by digest, as that release's notes give them. They move together: bump them, then
+# `just kind-capture-all`. `DEDENS_KIND` names another `kind` binary, which must be this release.
+# renovate: datasource=github-releases depName=kubernetes-sigs/kind
+kind_version := "v0.33.0"
+kind_node_1_35 := "kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0"
+kind_node_1_37 := "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+kind := env("DEDENS_KIND", "kind")
+kind_kubeconfig := "target/kind/kubeconfig"
 # The nfpm image of `just packages` (D156).
 nfpm := "docker.io/goreleaser/nfpm:v2.49.0@sha256:9ea46a59c4d055ef7071b22f3520b53e8dad98e18043b2f881b53bd7ffec634e"
 
@@ -670,6 +679,48 @@ odoh-interop:
 # and signed (D214, D217). Needs the Knot image of `authoritative-images`, `kdig` and `openssl`.
 transfer-interop:
     DEDENS_CONTAINER={{ container }} bash tests/interop/knot-transfer.sh
+
+# The cluster is on docker, or podman with `DEDENS_CONTAINER=podman`, one at a time; its kubeconfig is
+# `target/kind/kubeconfig`, never yours. Outside the gate.
+# Create the kind cluster `dedens` of a Kubernetes minor, 1.35 or 1.37, for `kind-capture` (D220).
+kind-up minor="1.37":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ minor }}" in
+        1.35) image="{{ kind_node_1_35 }}" ;;
+        1.37) image="{{ kind_node_1_37 }}" ;;
+        *) echo "kind-up: the minor is 1.35 or 1.37" >&2; exit 1 ;;
+    esac
+    if [[ "$({{ kind }} version)" != "kind {{ kind_version }} "* ]]; then
+        echo "kind-up: needs kind {{ kind_version }}; DEDENS_KIND names the binary" >&2
+        exit 1
+    fi
+    mkdir -p target/kind
+    export KIND_EXPERIMENTAL_PROVIDER={{ container }} KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}"
+    {{ kind }} create cluster --name dedens --config testdata/kubernetes/kind.yaml --image "$image" --wait 180s
+
+# About ten minutes; a cluster is captured once. Outside the gate.
+# Capture the API server and CoreDNS of the cluster `kind-up` made, into testdata/kubernetes/<minor>/ (D220).
+kind-capture:
+    cargo build -q -p dedens
+    KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}" DEDENS=target/debug/dedens bash testdata/kubernetes/capture.sh
+
+# Delete the cluster of `kind-up`.
+kind-down:
+    KIND_EXPERIMENTAL_PROVIDER={{ container }} KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}" {{ kind }} delete cluster --name dedens
+    rm -f {{ kind_kubeconfig }}
+
+# Each minor: `kind-up`, `kind-capture`, `kind-down`; the cluster is deleted on a failure too.
+# Capture both Kubernetes minors of testdata/kubernetes/ (D220).
+kind-capture-all:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap '{{ just_executable() }} kind-down' EXIT
+    for minor in 1.35 1.37; do
+        {{ just_executable() }} kind-up "$minor"
+        {{ just_executable() }} kind-capture
+        {{ just_executable() }} kind-down
+    done
 
 # Download every list of docs/blocklists/blocklists.yaml and check its format and freshness (D87, D88).
 # GITHUB_TOKEN, when set, lifts GitHub's limit of 60 API requests an hour.

@@ -435,6 +435,9 @@ Open questions, each with its proposed default. Once answered, record the outcom
   the endpoints of a ClusterIP Service, SRV at `<svc>.<ns>.svc.<zone>` with every port, and port labels without
   `_` (`plugin/kubernetes` `kubernetes.go` `findServices`, `parse.go`, `reverse.go`); a workload moved from CoreDNS
   may ask for them. Default: the spec's records alone, until a captured client needs one.
+- FQDN EndpointSlices (D221, D220): CoreDNS v1.14.6 publishes a CNAME to the FQDN of an endpoint of an
+  `addressType: FQDN` slice beside the A and AAAA of the others (`testdata/kubernetes/<minor>/coredns/manual.A.txt`);
+  D221 says such a slice publishes nothing. Default: D221's, until step 06 reads the capture and decides.
 
 ## Later
 

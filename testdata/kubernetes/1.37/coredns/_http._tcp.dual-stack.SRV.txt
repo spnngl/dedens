@@ -1,0 +1,8 @@
+$ dedens @127.0.0.1 -p 30053 _http._tcp.dual-stack.labelled.svc.cluster.local SRV
+_http._tcp.dual-stack.labelled.svc.cluster.local. SRV  NOERROR  1.0 ms from 127.0.0.1:30053 over UDP
+answer
+  _http._tcp.dual-stack.labelled.svc.cluster.local.  30s  SRV   0 50 80 dual-stack.labelled.svc.cluster.local.
+additional
+  dual-stack.labelled.svc.cluster.local.             30s  AAAA  fd00:10:96::f636
+                                                          A     10.96.114.135
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 89/312 bytes

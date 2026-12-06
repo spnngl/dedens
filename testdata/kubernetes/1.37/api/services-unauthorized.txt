@@ -1,0 +1,5 @@
+file: services-unauthorized.json
+request: GET /api/v1/services
+status: 401
+content-type: application/json
+note: a bearer token the server does not know, not stored

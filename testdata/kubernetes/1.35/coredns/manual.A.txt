@@ -1,0 +1,7 @@
+$ dedens @127.0.0.1 -p 30053 manual.labelled.svc.cluster.local A
+manual.labelled.svc.cluster.local. A  NOERROR  32.7 ms from 127.0.0.1:30053 over UDP
+answer
+  manual.labelled.svc.cluster.local.  30s  CNAME  backend.example.com.
+                                           A      192.0.2.10
+                                           A      192.0.2.11
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 74/238 bytes
