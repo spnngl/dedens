@@ -139,7 +139,7 @@ pub fn main() -> anyhow::Result<()> {
     }
     // Answering from now, not ready until every DNS listener is bound (D222).
     let readiness = Readiness::default();
-    let listeners = readiness.gate("listeners");
+    let listeners = readiness.gate(health::LISTENERS);
     if let Some(health) = health {
         health::serve(health, readiness).context("cannot start the health thread")?;
     }

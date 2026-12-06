@@ -1,38 +1,64 @@
-//! The health listener (D222): kubelet's HTTP probes, `GET` or `HEAD` of `/livez` and `/readyz` over HTTP/1.1, on
-//! the `dedensd-health` thread with blocking `std::net`. `/livez` is 200 while the thread runs; `/readyz` is 200 once
-//! every gate of [`Readiness`] is open, 503 naming those closed. One connection at a time, closed after its answer.
+//! The health listener (D222): kubelet's HTTP probes, `GET` or `HEAD` of `/livez` and `/readyz` over HTTP/1.1, on the
+//! `dedensd-health` thread, a single-threaded compio runtime answering up to [`CONNECTIONS`] connections at once.
+//! `/livez` is 200 while the thread runs; `/readyz` is 200 once every gate of [`Readiness`] is open, 503 naming those
+//! closed. A connection is closed after its answer (RFC 9112 §9.6).
 //!
-//! [`read`] is the request head, sans-IO (RFC 9112 §2.2, §3): the request line alone, its header fields skipped,
-//! origin-form targets only (§3.2.1), a query ignored. A status answers what it refuses (RFC 9110 §15): 400 for what
-//! is not HTTP/1.x, 404 for another path, 405 for another method (`Allow: GET, HEAD`, §10.2.1), 408 for a head
-//! slower than [`REQUEST_TIME`], 414 for a request line longer than [`HEAD_MAX`] (RFC 9112 §3), 400 for a longer
-//! head, 505 for another major version (§15.6.6).
+//! [`read`] is the request head, sans-IO (RFC 9112 §2.2, §3): the request line alone, its header fields not read
+//! (`Host` is not checked, §3.2), origin-form and absolute-form targets (§3.2.1, §3.2.2), a query ignored. A status
+//! answers what it refuses (RFC 9110 §15): 400 for what is not HTTP/1.x, 404 for another path, 405 for another method
+//! (`Allow: GET, HEAD`, §10.2.1; RFC 9110 §9.1 says 501 for an unrecognized one, kept as 405: the request names a
+//! probe's path), 408 for a head slower than [`REQUEST_TIME`], 414 for a request line longer than [`HEAD_MAX`]
+//! (RFC 9112 §3), 431 for a longer header section (RFC 6585 §5), 505 for another major version (§15.6.6).
 
-use std::io::{self, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use anyhow::Context as _;
+use compio::BufResult;
+use compio::io::{AsyncRead as _, AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+use compio::net::TcpStream;
+use compio::time::{sleep, timeout, timeout_at};
 use socket2::{Domain, Socket, Type};
 
-use crate::serve::ERROR_PAUSE;
+use crate::serve::{ERROR_PAUSE, Slots};
+use crate::sync::{Arc, Mutex, PoisonError};
+
+/// The name of the gate `dedensd` waits for until its DNS listeners are bound.
+pub(crate) const LISTENERS: &str = "listeners";
 
 /// The longest request head read, its request line included: kubelet's is 108 bytes and curl's 84
 /// (`testdata/health`). Go's `http.Server`, which `CoreDNS` answers its probes with, reads 1 MiB
-/// (`DefaultMaxHeaderBytes`); a probe needs none of it.
+/// (`DefaultMaxHeaderBytes`); a probe needs none of it. kubelet adds the `httpHeaders` of the probe it is given: a
+/// header section past this (a token of about 900 bytes) is answered 431.
 pub(crate) const HEAD_MAX: usize = 1024;
 
-/// How long a request head may take to come, whole: kubelet's probe gives up after `timeoutSeconds`, 1 s by default
-/// (`k8s.io/api/core/v1` `Probe`), so a head slower than that has no reader for its answer. `CoreDNS` waits 5 s
-/// (`ReadTimeout` of `plugin/health` and `plugin/ready`). Connections are answered one at a time: a slow client holds
-/// the others back this long at most.
-pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(1);
+/// How long a request head may take to come, whole: kubelet sends its head in one segment right after it connects
+/// (`testdata/health`), and its probe gives up after `timeoutSeconds`, 1 s by default (`k8s.io/api/core/v1` `Probe`),
+/// connect, request and response included; a quarter of it is ample for a head on a pod network, and bounds how long
+/// a client that sends nothing holds one of the [`CONNECTIONS`]. `CoreDNS` waits 5 s (`ReadTimeout` of
+/// `plugin/health` and `plugin/ready`).
+pub(crate) const REQUEST_TIME: Duration = Duration::from_millis(250);
 
-/// The connections the kernel queues while one is answered: kubelet probes a container every `periodSeconds`, 10 s
-/// by default, a liveness, a readiness and a startup probe each; the 128 of `std::net` would only queue clients
-/// waiting longer than their probe's timeout.
+/// How long writing a response may take: it is under 200 bytes, so it fits the socket's buffer of a connection that
+/// has sent no more than its head; the deadline only stops a client that holds its window shut.
+const WRITE_TIME: Duration = Duration::from_millis(250);
+
+/// The connections open at once: past them, a new one is accepted and closed at once, counted as `full`. kubelet has a
+/// liveness, a readiness and a startup probe open at a time at most, one connection each, so 64 is twenty times what
+/// it needs, for several probers (a node's kubelet, a load balancer's checks) and the answers still being closed. The
+/// cost of each is a socket and a task of a few hundred bytes, [`HEAD_MAX`] at most. A client that wants every slot
+/// busy opens `CONNECTIONS / REQUEST_TIME` = 256 connections a second, which this does not stop (D222).
+const CONNECTIONS: usize = 64;
+
+/// The connections the kernel queues for the accept loop, which takes each at once and never waits for an answer: a
+/// handful at most between two turns of the loop, as kubelet probes a container every `periodSeconds`, 10 s by
+/// default. Go's `net.Listen`, which `CoreDNS`'s `health` and `ready` listen with, queues `somaxconn`
+/// (`net/sock_linux.go` `maxListenerBacklog`: 128 before Linux 5.4, 4096 after), and `std::net` 128: a client past
+/// [`CONNECTIONS`] is closed once accepted, so a longer queue only delays that.
 const BACKLOG: i32 = 16;
 
 /// The metric of the probes answered.
@@ -42,49 +68,85 @@ const REQUESTS: &str = "dedensd_health_requests_total";
 pub(crate) fn describe() {
     metrics::describe_counter!(
         REQUESTS,
-        "Health probes answered, by path (/livez, /readyz, other) and status (D222)."
+        "Health probes answered, by path (/livez, /readyz, other) and status: an HTTP status, `closed` for a connection \
+         that closed or reset before a whole head, `full` for one closed at once past the connections allowed (D222)."
     );
 }
 
-/// What makes `dedensd` ready: named gates, each opened once by what it waits for, never closed again. `/readyz` is
-/// 200 when all are open.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Readiness(Arc<Mutex<Vec<(&'static str, bool)>>>);
+/// A gate's name: std's `Arc` even under loom, whose own has neither `Ord` nor a conversion from `&str`; a name is
+/// not state that threads share.
+type Name = std::sync::Arc<str>;
 
-/// A gate of [`Readiness`], closed until [`Gate::open`]: dropped unopened, it keeps the server unready.
+/// What makes `dedensd` ready: named gates, each opened once by what it waits for and never closed while a handle to
+/// it lives. `/readyz` is 200 when all are open, and the body of a 503 names those closed, to any client that asks:
+/// a name is a subsystem's (`kubernetes`), never a zone's.
+///
+/// A name made again is the same gate, so a build that registers its gate on every reload finds it open once it was
+/// opened; a gate with no handle left is gone, so a subsystem that is dropped no longer holds the server unready. A
+/// reload builds what replaces the old before it drops it, so the gate has a handle throughout. What waits for
+/// something to start (step 08's Kubernetes source) takes its gate from a `Readiness` created before the first
+/// `build` and handed, cloned, to the reload thread.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Readiness(Arc<Mutex<BTreeMap<Name, State>>>);
+
+/// A gate: whether it is open, and how many [`Gate`]s hold it.
+#[derive(Debug)]
+struct State {
+    open: bool,
+    handles: usize,
+}
+
+/// A handle to a gate of [`Readiness`], closed until [`Gate::open`]. The gate lives as long as a handle does.
 #[derive(Debug)]
 pub(crate) struct Gate {
     readiness: Readiness,
-    index: usize,
+    name: Name,
 }
 
 impl Readiness {
-    /// A new gate named `name`, closed.
-    pub(crate) fn gate(&self, name: &'static str) -> Gate {
+    /// A handle to the gate `name`, closed unless it was opened before and still has a handle.
+    pub(crate) fn gate(&self, name: &str) -> Gate {
+        let name = Name::from(name);
         let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        gates.push((name, false));
+        let state = gates.entry(Name::clone(&name)).or_insert(State {
+            open: false,
+            handles: 0,
+        });
+        state.handles += 1;
         Gate {
             readiness: self.clone(),
-            index: gates.len() - 1,
+            name,
         }
     }
 
-    /// The names of the gates still closed, in the order they were made.
-    fn closed(&self) -> Vec<&'static str> {
+    /// The names of the gates still closed, in order.
+    fn closed(&self) -> Vec<String> {
         let gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         (gates.iter())
-            .filter(|(_, open)| !open)
-            .map(|(name, _)| *name)
+            .filter(|(_, state)| !state.open)
+            .map(|(name, _)| name.to_string())
             .collect()
     }
 }
 
 impl Gate {
-    /// Opens the gate, for good.
-    pub(crate) fn open(self) {
+    /// Opens the gate, for good while a handle lives.
+    pub(crate) fn open(&self) {
         let mut gates = (self.readiness.0.lock()).unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, open)) = gates.get_mut(self.index) {
-            *open = true;
+        if let Some(state) = gates.get_mut(&self.name) {
+            state.open = true;
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let mut gates = (self.readiness.0.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = gates.get_mut(&self.name) {
+            state.handles = state.handles.saturating_sub(1);
+            if state.handles == 0 {
+                gates.remove(&self.name);
+            }
         }
     }
 }
@@ -115,7 +177,7 @@ pub(crate) struct Request {
 /// Why a head is refused, each its status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// 400: not an HTTP/1.x request line (RFC 9112 §2.2), or a head longer than [`HEAD_MAX`].
+    /// 400: not an HTTP/1.x request line (RFC 9112 §2.2), or `HEAD_MAX` bytes that do not begin one.
     BadRequest,
     /// 404: another path.
     NotFound,
@@ -123,8 +185,10 @@ pub(crate) enum Refusal {
     MethodNotAllowed(Probe),
     /// 408: no whole head within [`REQUEST_TIME`].
     Timeout,
-    /// 414: a request line longer than [`HEAD_MAX`] (RFC 9112 §3).
+    /// 414: a request line, as far as it goes `method SP /`, longer than [`HEAD_MAX`] (RFC 9112 §3).
     UriTooLong,
+    /// 431: a header section that takes the head past [`HEAD_MAX`] (RFC 6585 §5).
+    HeaderFieldsTooLarge,
     /// 505: an HTTP version whose major is not 1.
     VersionNotSupported,
 }
@@ -145,11 +209,25 @@ pub(crate) fn read(bytes: &[u8]) -> Option<Result<Request, Refusal>> {
             (Some(first), true) => return Some(request(first)),
         }
     }
-    (bytes.len() >= HEAD_MAX).then_some(Err(if first.is_some() {
-        Refusal::BadRequest
-    } else {
-        Refusal::UriTooLong
-    }))
+    (bytes.len() >= HEAD_MAX).then(|| {
+        Err(if first.is_some() {
+            Refusal::HeaderFieldsTooLarge
+        } else if begins_request_line(bytes.rsplit(|&byte| byte == b'\n').next().unwrap_or(bytes)) {
+            Refusal::UriTooLong
+        } else {
+            Refusal::BadRequest
+        })
+    })
+}
+
+/// Whether `partial`, the start of a line with no end, reads `method SP /`: a request line too long, not noise (a TLS
+/// handshake, say) that happens to have no LF.
+fn begins_request_line(partial: &[u8]) -> bool {
+    let Some(space) = partial.iter().position(|&byte| byte == b' ') else {
+        return false;
+    };
+    let (method, rest) = partial.split_at(space);
+    !method.is_empty() && method.iter().all(|&byte| is_tchar(byte)) && rest.get(1) == Some(&b'/')
 }
 
 /// The request line `line`: `method SP request-target SP HTTP-version` (RFC 9112 §3).
@@ -160,9 +238,13 @@ fn request(line: &[u8]) -> Result<Request, Refusal> {
     else {
         return Err(Refusal::BadRequest);
     };
-    // A token (RFC 9110 §5.6.2), a target of visible ASCII starting with `/`, `HTTP/` DIGIT `.` DIGIT.
+    // A token (RFC 9110 §5.6.2), a target of visible ASCII, `HTTP/` DIGIT `.` DIGIT.
     let token = !method.is_empty() && method.iter().all(|&byte| is_tchar(byte));
-    let target_ok = target.first() == Some(&b'/') && target.iter().all(u8::is_ascii_graphic);
+    let path = if target.iter().all(u8::is_ascii_graphic) {
+        path(target)
+    } else {
+        None
+    };
     let major = match version {
         [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
             if major.is_ascii_digit() && minor.is_ascii_digit() =>
@@ -171,13 +253,12 @@ fn request(line: &[u8]) -> Result<Request, Refusal> {
         }
         _ => return Err(Refusal::BadRequest),
     };
-    if !token || !target_ok {
+    let (true, Some(path)) = (token, path) else {
         return Err(Refusal::BadRequest);
-    }
+    };
     if major != b'1' {
         return Err(Refusal::VersionNotSupported);
     }
-    let path = target.split(|&byte| byte == b'?').next().unwrap_or(target);
     let probe = match path {
         b"/livez" => Probe::Live,
         b"/readyz" => Probe::Ready,
@@ -189,6 +270,29 @@ fn request(line: &[u8]) -> Result<Request, Refusal> {
         _ => return Err(Refusal::MethodNotAllowed(probe)),
     };
     Ok(Request { probe, method })
+}
+
+/// The path of the request target `target`, its query dropped: `/path` (origin-form, RFC 9112 §3.2.1) or
+/// `scheme://authority/path`, a server MUST accept (absolute-form, §3.2.2), whose scheme and authority are kept to
+/// their shape (RFC 3986 §3.1, §3.2): a scheme, `://`, a host. `None` for what is neither; `/` for an absolute-form
+/// target with no path.
+fn path(target: &[u8]) -> Option<&[u8]> {
+    let target = target.split(|&byte| byte == b'?').next()?;
+    if target.first() == Some(&b'/') {
+        return Some(target);
+    }
+    let at = target.windows(3).position(|window| window == b"://")?;
+    let (scheme, rest) = (target.get(..at)?, target.get(at + 3..)?);
+    let scheme_ok = scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    let end = rest.iter().position(|&byte| byte == b'/');
+    let authority = rest.get(..end.unwrap_or(rest.len()))?;
+    if !scheme_ok || authority.is_empty() {
+        return None;
+    }
+    Some(end.and_then(|end| rest.get(end..)).unwrap_or(b"/"))
 }
 
 /// A `tchar` of RFC 9110 §5.6.2.
@@ -216,7 +320,7 @@ const fn is_tchar(byte: u8) -> bool {
 /// The response to `read`, `closed` the gates still closed, with the path and the status it is counted under.
 pub(crate) fn respond(
     read: Result<Request, Refusal>,
-    closed: impl FnOnce() -> Vec<&'static str>,
+    closed: impl FnOnce() -> Vec<String>,
 ) -> (Vec<u8>, &'static str, u16) {
     let (status, reason, mut body, probe, method) = match read {
         Ok(Request { probe, method }) => {
@@ -238,6 +342,7 @@ pub(crate) fn respond(
                 Refusal::MethodNotAllowed(probe) => (405, "Method Not Allowed", Some(probe)),
                 Refusal::Timeout => (408, "Request Timeout", None),
                 Refusal::UriTooLong => (414, "URI Too Long", None),
+                Refusal::HeaderFieldsTooLarge => (431, "Request Header Fields Too Large", None),
                 Refusal::VersionNotSupported => (505, "HTTP Version Not Supported", None),
             };
             (status, reason, String::new(), probe, Method::Get)
@@ -264,7 +369,8 @@ pub(crate) fn respond(
     (head.into_bytes(), path, status)
 }
 
-/// Binds the health listener on `address`, before the drop of root as the DNS sockets are (D122).
+/// Binds the health listener on `address`, before the drop of root as the DNS sockets are (D122). An IPv6 address
+/// takes IPv6 alone, as `serve::bind` does.
 ///
 /// # Errors
 ///
@@ -285,84 +391,156 @@ pub(crate) fn bind(address: SocketAddr) -> anyhow::Result<TcpListener> {
     listener().with_context(|| format!("cannot listen for health probes on {address}"))
 }
 
-/// Starts the `dedensd-health` thread, answering on `listener` from `readiness` until the process ends.
+/// Starts the `dedensd-health` thread, answering on `listener` from `readiness` until the process ends; returns once
+/// the thread listens.
 ///
 /// # Errors
 ///
-/// A thread that does not start, a listener without an address.
+/// A thread that does not start, a runtime or a listener it cannot make.
 pub(crate) fn serve(listener: TcpListener, readiness: Readiness) -> io::Result<()> {
     let address = listener.local_addr()?;
+    let (started, listening) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("dedensd-health".to_owned())
         .spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => answer(stream, &readiness),
-                    // Out of descriptors, say: an error that repeats at once would spin.
-                    Err(_) => thread::sleep(ERROR_PAUSE),
+            // Never dropped, as the serving threads' (D107): the process ends with the thread, or not at all.
+            let runtime = match crate::serve::runtime() {
+                Ok(runtime) => ManuallyDrop::new(runtime),
+                Err(error) => return drop(started.send(Err(error))),
+            };
+            runtime.block_on(async move {
+                match compio::net::TcpListener::from_std(listener) {
+                    Ok(listener) => {
+                        let _ = started.send(Ok(()));
+                        accept(listener, readiness, REQUEST_TIME).await;
+                    }
+                    Err(error) => drop(started.send(Err(error))),
                 }
-            }
+            });
         })?;
+    listening
+        .recv()
+        .map_err(|_| io::Error::other("the health thread ended before it listened"))??;
     tracing::info!(%address, "answering health probes");
     Ok(())
 }
 
-/// Reads the head of `stream` and answers it, counted; a connection closed before a whole head is not answered.
-fn answer(mut stream: TcpStream, readiness: &Readiness) {
-    let Some(read) = receive(&mut stream, Instant::now() + REQUEST_TIME) else {
+/// Accepts the connections of `listener`, up to [`CONNECTIONS`] at once, each answered on a task of its own, its head
+/// within `request_time`: one that sends nothing holds a slot, never the loop.
+async fn accept(listener: compio::net::TcpListener, readiness: Readiness, request_time: Duration) {
+    let slots = Slots::new(CONNECTIONS);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let Some(slot) = slots.take() else {
+                    count("other", "full");
+                    continue;
+                };
+                let readiness = readiness.clone();
+                compio::runtime::spawn(async move {
+                    answer(stream, &readiness, request_time).await;
+                    drop(slot);
+                })
+                .detach();
+            }
+            // Out of descriptors, say: an error that repeats at once would spin.
+            Err(error) if exhausted(&error) => {
+                tracing::warn!(%error, "health accept");
+                sleep(ERROR_PAUSE).await;
+            }
+            Err(error) => tracing::debug!(%error, "health accept"),
+        }
+    }
+}
+
+/// Whether `error` is an accept out of descriptors or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), which
+/// repeats until something is freed: the only errors the accept loop pauses on. The others are one connection's
+/// (`ECONNABORTED`: a client that reset before it was accepted), and a pause would be a delay a client can cause.
+#[cfg(unix)]
+fn exhausted(error: &io::Error) -> bool {
+    use nix::errno::Errno;
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
+    )
+}
+
+/// Where `errno` is not told apart: any error pauses.
+#[cfg(not(unix))]
+fn exhausted(_: &io::Error) -> bool {
+    true
+}
+
+/// Counts a probe answered, or a connection that was not, under `path` and `status`.
+fn count(path: &'static str, status: &str) {
+    metrics::counter!(REQUESTS, "path" => path, "status" => status.to_owned()).increment(1);
+}
+
+/// Reads the head of `stream` within `request_time` and answers it, counted; a connection closed before a whole
+/// head is counted `closed` and not answered.
+async fn answer(mut stream: TcpStream, readiness: &Readiness, request_time: Duration) {
+    let deadline = Instant::now() + request_time;
+    let Some(read) = receive(&mut stream, deadline).await else {
+        count("other", "closed");
         return;
     };
     let (response, path, status) = respond(read, || readiness.closed());
-    // A response this small fits the socket's buffer: the timeout only stops a client that never reads.
-    let _ =
-        (stream.set_write_timeout(Some(REQUEST_TIME))).and_then(|()| stream.write_all(&response));
-    metrics::counter!(REQUESTS, "path" => path, "status" => status.to_string()).increment(1);
+    // The timeout only stops a client that holds its window shut.
+    let _ = timeout(WRITE_TIME, stream.write_all(response)).await;
+    count(path, &status.to_string());
+    close(stream, deadline).await;
 }
 
 /// The head `stream` sends by `deadline`, [`Refusal::Timeout`] after; `None` when it closes or fails first.
-fn receive(stream: &mut TcpStream, deadline: Instant) -> Option<Result<Request, Refusal>> {
-    let mut head = [0; HEAD_MAX];
-    let mut len = 0;
+async fn receive(stream: &mut TcpStream, deadline: Instant) -> Option<Result<Request, Refusal>> {
+    let mut head = Vec::with_capacity(HEAD_MAX);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let Ok(BufResult(read, buffer)) = timeout_at(deadline, stream.append(head)).await else {
             return Some(Err(Refusal::Timeout));
-        }
-        // Fails on a connection reset (macOS: EINVAL), which cannot be answered.
-        stream.set_read_timeout(Some(left)).ok()?;
-        match stream.read(head.get_mut(len..)?) {
-            Ok(0) => return None,
-            Ok(read) => {
-                len += read;
-                if let Some(read) = self::read(head.get(..len)?) {
+        };
+        head = buffer;
+        match read {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                if let Some(read) = self::read(&head) {
                     return Some(read);
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Some(Err(Refusal::Timeout));
-            }
-            Err(_) => return None,
+        }
+    }
+}
+
+/// Closes `stream` as RFC 9112 §9.6 has a server do: its write side first, then what the client sent is read away
+/// until the client closes or `deadline`, so that closing with data unread does not reset the connection and take
+/// the response with it (a 400 or 414 is answered with the rest of a long head still queued).
+async fn close(mut stream: TcpStream, deadline: Instant) {
+    if stream.shutdown().await.is_err() {
+        return;
+    }
+    let mut unread = Vec::with_capacity(HEAD_MAX);
+    loop {
+        match timeout_at(deadline, stream.read(unread)).await {
+            Ok(BufResult(Ok(read), buffer)) if read > 0 => unread = buffer,
+            _ => return,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::io::{Read as _, Write as _};
-    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use compio::BufResult;
+    use compio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+    use compio::net::{TcpListener, TcpStream};
+    use compio::runtime::{Runtime, spawn};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     use super::{
-        HEAD_MAX, Method, Probe, REQUEST_TIME, REQUESTS, Readiness, Refusal, Request, answer,
-        describe, read, receive, respond,
+        CONNECTIONS, HEAD_MAX, LISTENERS, Method, Probe, REQUEST_TIME, REQUESTS, Readiness,
+        Refusal, Request, accept, answer, describe, read, receive, respond,
     };
 
     /// The head of `testdata/health/<name>.http`.
@@ -399,6 +577,39 @@ mod tests {
         assert_eq!(read(b"HEAD /livez HTTP/1.1\r\n\r\n"), Some(Ok(live)));
     }
 
+    /// RFC 9112 §3.2.2: a server MUST accept the absolute-form; its scheme and authority are not looked at beyond
+    /// their shape, and nothing after the head's request line is.
+    #[test]
+    fn the_absolute_form_is_read() {
+        for target in [
+            "http://a/readyz",
+            "https://kubernetes.default.svc:8080/readyz?verbose",
+            "HTTP+x-1.2://[::1]:80/readyz",
+        ] {
+            let head = format!("GET {target} HTTP/1.1\r\n\r\n");
+            assert_eq!(read(head.as_bytes()), Some(READY), "{target}");
+        }
+        assert_eq!(
+            read(b"GET http://a/readyz HTTP/1.1\r\nHost: b\r\nHost: c\r\n\r\n"),
+            Some(READY),
+            "the header fields are not read"
+        );
+        for (target, refusal) in [
+            ("http://a", Refusal::NotFound),
+            ("http://a?readyz", Refusal::NotFound),
+            ("http://a/", Refusal::NotFound),
+            ("http:///readyz", Refusal::BadRequest),
+            ("://a/readyz", Refusal::BadRequest),
+            ("1http://a/readyz", Refusal::BadRequest),
+            ("ht tp://a/readyz", Refusal::BadRequest),
+            ("a/readyz", Refusal::BadRequest),
+            ("readyz", Refusal::BadRequest),
+        ] {
+            let head = format!("GET {target} HTTP/1.1\r\n\r\n");
+            assert_eq!(read(head.as_bytes()), Some(Err(refusal)), "{target}");
+        }
+    }
+
     #[test]
     fn what_is_not_a_probe_is_refused() {
         for (head, refusal) in [
@@ -421,7 +632,6 @@ mod tests {
             (b"GET /readyz HTTP/1.x\r\n\r\n", Refusal::BadRequest),
             (b"GET /readyz\r\n\r\n", Refusal::BadRequest),
             (b"GET  /readyz HTTP/1.1\r\n\r\n", Refusal::BadRequest),
-            (b"GET http://a/readyz HTTP/1.1\r\n\r\n", Refusal::BadRequest),
             (b"G(T /readyz HTTP/1.1\r\n\r\n", Refusal::BadRequest),
             (b"GET /ready\x7f HTTP/1.1\r\n\r\n", Refusal::BadRequest),
             (b"\x16\x03\x01\x02\x00\n\n", Refusal::BadRequest),
@@ -430,7 +640,8 @@ mod tests {
         }
     }
 
-    /// [`HEAD_MAX`]: a request line that does not end within it is 414, a head with a longer header section 400.
+    /// [`HEAD_MAX`]: a request line that does not end within it is 414 when what there is of it reads `method SP /`,
+    /// else 400 (noise with no LF is not a long URI); a longer header section is 431.
     #[test]
     fn a_head_longer_than_the_bound_is_refused() {
         let mut long = b"GET /readyz?".to_vec();
@@ -438,10 +649,29 @@ mod tests {
         assert_eq!(read(&long), None);
         long.push(b'a');
         assert_eq!(read(&long), Some(Err(Refusal::UriTooLong)));
+        // After empty lines, the line is the partial one.
+        let mut after_empty = b"\r\n\r\nGET /".to_vec();
+        after_empty.resize(HEAD_MAX, b'a');
+        assert_eq!(read(&after_empty), Some(Err(Refusal::UriTooLong)));
+        let fill = |start: &[u8], byte: u8| {
+            let mut noise = start.to_vec();
+            noise.resize(HEAD_MAX, byte);
+            noise
+        };
+        for (noise, why) in [
+            (fill(b"\x16\x03\x01", 0xff), "a TLS handshake"),
+            (fill(b"", b'\n'), "empty lines"),
+            (fill(b"", b'a'), "no space"),
+            (fill(b"GET ", b'a'), "no path"),
+            (fill(b"G(T /", b'a'), "a method that is no token"),
+            (fill(b" /", b'a'), "no method"),
+        ] {
+            assert_eq!(read(&noise), Some(Err(Refusal::BadRequest)), "{why}");
+        }
         let mut fields = head("kubelet");
         fields.truncate(fields.len() - 2);
         fields.resize(HEAD_MAX, b'a');
-        assert_eq!(read(&fields), Some(Err(Refusal::BadRequest)));
+        assert_eq!(read(&fields), Some(Err(Refusal::HeaderFieldsTooLarge)));
     }
 
     /// `/readyz` names the gates closed; `/livez` does not ask; `HEAD` has `GET`'s headers, without the body.
@@ -454,7 +684,9 @@ mod tests {
             ok,
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
         );
-        let (unready, _, status) = respond(READY, || vec!["listeners", "kubernetes"]);
+        let (unready, _, status) = respond(READY, || {
+            vec!["listeners".to_owned(), "kubernetes".to_owned()]
+        });
         assert_eq!(status, 503);
         assert!(
             String::from_utf8(unready)
@@ -485,6 +717,11 @@ mod tests {
             (Refusal::Timeout, 408, "Request Timeout"),
             (Refusal::UriTooLong, 414, "URI Too Long"),
             (
+                Refusal::HeaderFieldsTooLarge,
+                431,
+                "Request Header Fields Too Large",
+            ),
+            (
                 Refusal::VersionNotSupported,
                 505,
                 "HTTP Version Not Supported",
@@ -503,83 +740,93 @@ mod tests {
         }
     }
 
-    /// A gate opened once stays open; one dropped unopened keeps the server unready.
+    /// A gate is a name: made again, it is the one there is, open if it was; with no handle left it is gone, so what
+    /// was dropped no longer holds the server unready.
     #[test]
     fn readiness_waits_for_every_gate() {
         let readiness = Readiness::default();
-        let (listeners, held) = (readiness.gate("listeners"), readiness.gate("held"));
-        assert_eq!(readiness.closed(), ["listeners", "held"]);
+        let (listeners, kubernetes) = (readiness.gate(LISTENERS), readiness.gate("kubernetes"));
+        assert_eq!(readiness.closed(), ["kubernetes", "listeners"]);
         listeners.open();
+        assert_eq!(readiness.closed(), ["kubernetes"]);
+        // A reload builds again: the same gate, still closed, and still open for the one opened.
+        let (again, listeners_again) = (readiness.gate("kubernetes"), readiness.gate(LISTENERS));
+        assert_eq!(readiness.closed(), ["kubernetes"]);
+        // The old build is dropped after the new one is made: its handles go, the gates stay.
+        drop((kubernetes, listeners));
+        assert_eq!(readiness.closed(), ["kubernetes"]);
+        again.open();
+        assert_eq!(readiness.closed(), Vec::<String>::new());
+        // Dropped unopened, a gate is no longer waited for; made again, it starts closed.
+        let held = readiness.gate("held");
+        assert_eq!(readiness.closed(), ["held"]);
         drop(held);
-        assert_eq!(readiness.closed(), ["held"]);
-        readiness.gate("last").open();
-        assert_eq!(readiness.closed(), ["held"]);
+        assert_eq!(readiness.closed(), Vec::<String>::new());
+        drop((again, listeners_again));
+        assert_eq!(readiness.gate(LISTENERS).readiness.closed(), [LISTENERS]);
     }
 
-    /// A connection to a fresh listener, and its accepted end.
-    fn connected() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        (client, listener.accept().unwrap().0)
+    /// Runs `future` on a runtime of its own, a hang caught after 20 s.
+    fn run<F: Future>(future: F) -> F::Output {
+        Runtime::new().unwrap().block_on(async {
+            compio::time::timeout(Duration::from_secs(20), future)
+                .await
+                .expect("done within 20 s")
+        })
+    }
+
+    /// A connection to a fresh listener: the client's end and the accepted one.
+    async fn connected() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (client, listener.accept().await.unwrap().0)
+    }
+
+    /// What `client` is sent until the server closes it: what was read, a reset ending it.
+    async fn response(client: &mut TcpStream) -> String {
+        let BufResult(_, bytes) = client.read_to_end(Vec::new()).await;
+        String::from_utf8(bytes).unwrap()
     }
 
     /// [`REQUEST_TIME`]: a head sent a byte short is 408 once it is up, not later.
     #[test]
     fn a_head_slower_than_the_bound_times_out() {
-        let (mut client, mut server) = connected();
-        let head = head("kubelet");
-        client.write_all(&head[..head.len() - 1]).unwrap();
-        let start = Instant::now();
-        assert_eq!(
-            receive(&mut server, start + REQUEST_TIME),
-            Some(Err(Refusal::Timeout))
-        );
-        let waited = start.elapsed();
-        assert!(
-            waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
-            "{waited:?}"
-        );
-        // Closed or reset before a whole head: nothing to answer.
-        let (client, mut server) = connected();
-        client.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(
-            receive(&mut server, Instant::now() + Duration::from_secs(5)),
-            None
-        );
-        // Reset while the read waits, so that it fails, not the timeout set before it (macOS: EINVAL once reset).
-        let (client, mut server) = connected();
-        let receiving = std::thread::spawn(move || {
-            receive(&mut server, Instant::now() + Duration::from_secs(5))
+        run(async {
+            let (mut client, mut server) = connected().await;
+            let head = head("kubelet");
+            let BufResult(sent, _) = client.write_all(head[..head.len() - 1].to_vec()).await;
+            sent.unwrap();
+            let start = Instant::now();
+            assert_eq!(
+                receive(&mut server, start + REQUEST_TIME).await,
+                Some(Err(Refusal::Timeout))
+            );
+            let waited = start.elapsed();
+            assert!(
+                waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                "{waited:?}"
+            );
+            // Closed or reset before a whole head: nothing to answer.
+            let (mut client, mut server) = connected().await;
+            client.shutdown().await.unwrap();
+            let in_time = Instant::now() + Duration::from_secs(5);
+            assert_eq!(receive(&mut server, in_time).await, None);
+            // Reset while the read waits, so that it fails, not the timeout set before it.
+            let (client, mut server) = connected().await;
+            let receiving = spawn(async move { receive(&mut server, in_time).await });
+            compio::time::sleep(Duration::from_millis(50)).await;
+            socket2::SockRef::from(&client)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(client);
+            assert_eq!(receiving.await.unwrap(), None);
         });
-        std::thread::sleep(Duration::from_millis(100));
-        socket2::SockRef::from(&client)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(client);
-        assert_eq!(receiving.join().unwrap(), None);
     }
 
-    /// kubelet's probe, answered over a socket and counted by path and status.
-    #[test]
-    fn a_probe_is_answered_and_counted() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let readiness = Readiness::default();
-        let gate = readiness.gate("listeners");
-        let probe = |readiness: &Readiness| {
-            let (mut client, server) = connected();
-            client.write_all(&head("kubelet")).unwrap();
-            metrics::with_local_recorder(&recorder, || {
-                describe();
-                answer(server, readiness);
-            });
-            let mut response = String::new();
-            client.read_to_string(&mut response).unwrap();
-            response
-        };
-        assert!(probe(&readiness).starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
-        gate.open();
-        assert!(probe(&readiness).starts_with("HTTP/1.1 200 OK\r\n"));
+    /// The (name, labels, described, count) of each counter `snapshotter` has, in order.
+    fn counted(snapshotter: &Snapshotter) -> Vec<(String, Vec<String>, bool, u64)> {
         let mut counted: Vec<_> = (snapshotter.snapshot().into_vec().into_iter())
             .map(|(key, _, description, value)| {
                 let labels: Vec<_> = (key.key().labels())
@@ -598,10 +845,199 @@ mod tests {
             })
             .collect();
         counted.sort();
-        let metric = |status: &str| {
-            let labels = vec!["path=/readyz".to_owned(), format!("status={status}")];
-            (REQUESTS.to_owned(), labels, true, 1)
+        counted
+    }
+
+    /// The counter of `path` and `status`, `count` times, described.
+    fn metric(path: &str, status: &str, count: u64) -> (String, Vec<String>, bool, u64) {
+        let labels = vec![format!("path={path}"), format!("status={status}")];
+        (REQUESTS.to_owned(), labels, true, count)
+    }
+
+    /// kubelet's probe, answered over a socket and counted by path and status.
+    #[test]
+    fn a_probe_is_answered_and_counted() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let readiness = Readiness::default();
+        let gate = readiness.gate(LISTENERS);
+        let probe = |readiness: &Readiness| {
+            run(async {
+                let (mut client, server) = connected().await;
+                let BufResult(sent, _) = client.write_all(head("kubelet")).await;
+                sent.unwrap();
+                let readiness = readiness.clone();
+                let answering =
+                    spawn(async move { answer(server, &readiness, REQUEST_TIME).await });
+                let response = response(&mut client).await;
+                drop(client);
+                answering.await.unwrap();
+                response
+            })
         };
-        assert_eq!(counted, [metric("200"), metric("503")]);
+        metrics::with_local_recorder(&recorder, || {
+            describe();
+            assert!(probe(&readiness).starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+            gate.open();
+            assert!(probe(&readiness).starts_with("HTTP/1.1 200 OK\r\n"));
+        });
+        assert_eq!(
+            counted(&snapshotter),
+            [metric("/readyz", "200", 1), metric("/readyz", "503", 1)]
+        );
+    }
+
+    /// A connection closed before a whole head is counted `closed`, not answered.
+    #[test]
+    fn a_connection_closed_before_its_head_is_counted() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            describe();
+            run(async {
+                let (client, server) = connected().await;
+                drop(client);
+                answer(server, &Readiness::default(), REQUEST_TIME).await;
+            });
+        });
+        assert_eq!(counted(&snapshotter), [metric("other", "closed", 1)]);
+    }
+
+    /// RFC 9112 §9.6: a head longer than the bound is refused with the rest of it still queued, and the client reads
+    /// the refusal, not a reset. Then a client that does not close is not waited for past the head's deadline.
+    #[test]
+    fn a_refusal_is_read_and_a_client_that_stays_is_not_waited_for() {
+        run(async {
+            for (head, status) in [
+                (b"GET /".to_vec(), "414 URI Too Long"),
+                (b"\x16\x03".to_vec(), "400 Bad Request"),
+            ] {
+                let (mut client, server) = connected().await;
+                let mut long = head;
+                long.resize(HEAD_MAX * 8, b'a');
+                let BufResult(sent, _) = client.write_all(long).await;
+                sent.unwrap();
+                let answering = spawn(async move {
+                    answer(server, &Readiness::default(), REQUEST_TIME).await;
+                });
+                let response = response(&mut client).await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                    "{response}"
+                );
+                drop(client);
+                answering.await.unwrap();
+            }
+            let (mut client, server) = connected().await;
+            let BufResult(sent, _) = client.write_all(head("kubelet")).await;
+            sent.unwrap();
+            let start = Instant::now();
+            let answering = spawn(async move {
+                answer(server, &Readiness::default(), REQUEST_TIME).await;
+            });
+            let response = response(&mut client).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            // The client keeps its end open: the server waits for it to close, to the deadline.
+            answering.await.unwrap();
+            let waited = start.elapsed();
+            assert!(
+                waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                "{waited:?}"
+            );
+            drop(client);
+        });
+    }
+
+    /// The response to kubelet's probe at `health`, and how long it took.
+    fn probed(health: std::net::SocketAddr) -> (String, Duration) {
+        let start = Instant::now();
+        let mut stream = std::net::TcpStream::connect(health).unwrap();
+        stream.write_all(&head("kubelet")).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        (response, start.elapsed())
+    }
+
+    /// M1 of PR #227's review: connections are answered concurrently. `idle` connections that send nothing are held
+    /// open, and a probe is answered before any of them times out, so it waited for none: one at a time, it would
+    /// wait `REQUEST_TIME` for each. With 63 held, the probe is the 64th, the last [`CONNECTIONS`] allows.
+    #[test]
+    fn a_probe_is_answered_beside_idle_connections() {
+        for idle in [2, CONNECTIONS - 1] {
+            let listener = super::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let health = listener.local_addr().unwrap();
+            super::serve(listener, Readiness::default()).unwrap();
+            let held: Vec<_> = (0..idle)
+                .map(|_| std::net::TcpStream::connect(health).unwrap())
+                .collect();
+            let (response, took) = probed(health);
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{idle}: {response}"
+            );
+            assert!(took < REQUEST_TIME, "{idle} idle connections: {took:?}");
+            drop(held);
+        }
+    }
+
+    /// [`CONNECTIONS`]: with every slot held, a new connection is closed at once and counted `full`, the connections
+    /// held are answered still, and a probe is answered once they are given back, so the cap holds open connections
+    /// only. The head's time is long: it is the clients that close, not the deadline, that free the slots.
+    #[test]
+    fn a_connection_past_the_cap_is_closed_at_once() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            describe();
+            run(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let health = listener.local_addr().unwrap();
+                let long = Duration::from_secs(60);
+                spawn(accept(listener, Readiness::default(), long)).detach();
+                let mut held = Vec::new();
+                for _ in 0..CONNECTIONS {
+                    held.push(TcpStream::connect(health).await.unwrap());
+                }
+                let mut past = TcpStream::connect(health).await.unwrap();
+                let _ = past.write_all(head("kubelet")).await;
+                let answered = response(&mut past).await;
+                assert_eq!(answered, "", "closed at once, not answered");
+                // A connection held is read as ever: its head, whole, is answered.
+                let BufResult(sent, _) = held[0].write_all(head("kubelet")).await;
+                sent.unwrap();
+                let first = response(&mut held[0]).await;
+                assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+                drop(held);
+                // The slots come back as the server sees the connections closed.
+                let mut answered = String::new();
+                for _ in 0..250 {
+                    let mut probe = TcpStream::connect(health).await.unwrap();
+                    let _ = probe.write_all(head("kubelet")).await;
+                    answered = response(&mut probe).await;
+                    if !answered.is_empty() {
+                        break;
+                    }
+                    compio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(answered.starts_with("HTTP/1.1 200 OK\r\n"), "{answered}");
+            });
+        });
+        let counted = counted(&snapshotter);
+        assert!(counted.contains(&metric("other", "full", 1)), "{counted:?}");
+    }
+
+    /// The accept loop pauses on the errors that repeat until something is freed, not on one connection's.
+    #[cfg(unix)]
+    #[test]
+    fn only_exhaustion_pauses_the_accept_loop() {
+        use nix::errno::Errno;
+        let error = |errno: Errno| std::io::Error::from_raw_os_error(errno as i32);
+        for errno in [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM] {
+            assert!(super::exhausted(&error(errno)), "{errno}");
+        }
+        for errno in [Errno::ECONNABORTED, Errno::EINTR, Errno::EPROTO] {
+            assert!(!super::exhausted(&error(errno)), "{errno}");
+        }
+        assert!(!super::exhausted(&std::io::Error::other("no OS error")));
     }
 }
