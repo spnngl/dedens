@@ -141,7 +141,8 @@ pub fn main() -> anyhow::Result<()> {
     let readiness = Readiness::default();
     let listeners = readiness.gate(health::LISTENERS);
     if let Some(health) = health {
-        health::serve(health, readiness).context("cannot start the health thread")?;
+        health::serve(health, readiness, health::REQUEST_TIME)
+            .context("cannot start the health thread")?;
     }
     // As the user, before the listeners start: the first query is answered from the files the secondaries kept (D215).
     let restored = restore(&mut config, (&file, &text), &mut store)?;

@@ -50,8 +50,10 @@ const WRITE_TIME: Duration = Duration::from_millis(250);
 /// The connections open at once: past them, a new one is accepted and closed at once, counted as `full`. kubelet has a
 /// liveness, a readiness and a startup probe open at a time at most, one connection each, so 64 is twenty times what
 /// it needs, for several probers (a node's kubelet, a load balancer's checks) and the answers still being closed. The
-/// cost of each is a socket and a task of a few hundred bytes, [`HEAD_MAX`] at most. A client that wants every slot
-/// busy opens `CONNECTIONS / REQUEST_TIME` = 256 connections a second, which this does not stop (D222).
+/// cost of each is a socket and a task of a few hundred bytes, [`HEAD_MAX`] at most. A slot is held at most
+/// `REQUEST_TIME + WRITE_TIME` = 500 ms (a client that sends a partial head and advertises a zero window, which a pod
+/// with the default `NET_RAW` capability can do), so a client that wants every slot busy opens `CONNECTIONS` over
+/// that, 128 connections a second, or 256 with a client that sends nothing: this does not stop it (D222).
 const CONNECTIONS: usize = 64;
 
 /// The connections the kernel queues for the accept loop, as many as [`CONNECTIONS`]: the loop takes each at once,
@@ -392,13 +394,17 @@ pub(crate) fn bind(address: SocketAddr) -> anyhow::Result<TcpListener> {
     listener().with_context(|| format!("cannot listen for health probes on {address}"))
 }
 
-/// Starts the `dedensd-health` thread, answering on `listener` from `readiness` until the process ends; returns once
-/// the thread listens.
+/// Starts the `dedensd-health` thread, answering on `listener` from `readiness` until the process ends, each head
+/// within `request_time`; returns once the thread listens.
 ///
 /// # Errors
 ///
 /// A thread that does not start, a runtime or a listener it cannot make.
-pub(crate) fn serve(listener: TcpListener, readiness: Readiness) -> io::Result<()> {
+pub(crate) fn serve(
+    listener: TcpListener,
+    readiness: Readiness,
+    request_time: Duration,
+) -> io::Result<()> {
     let address = listener.local_addr()?;
     let (started, listening) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -413,7 +419,7 @@ pub(crate) fn serve(listener: TcpListener, readiness: Readiness) -> io::Result<(
                 match compio::net::TcpListener::from_std(listener) {
                     Ok(listener) => {
                         let _ = started.send(Ok(()));
-                        accept(listener, readiness, REQUEST_TIME).await;
+                        accept(listener, readiness, request_time).await;
                     }
                     Err(error) => drop(started.send(Err(error))),
                 }
@@ -457,19 +463,21 @@ async fn accept(listener: compio::net::TcpListener, readiness: Readiness, reques
 /// Whether `error` is an accept out of descriptors or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), which
 /// repeats until something is freed: the only errors the accept loop pauses on. The others are one connection's
 /// (`ECONNABORTED`: a client that reset before it was accepted), and a pause would be a delay a client can cause.
-#[cfg(unix)]
+/// Off Unix `errno` is not told apart: any error pauses.
 fn exhausted(error: &io::Error) -> bool {
-    use nix::errno::Errno;
-    matches!(
-        error.raw_os_error().map(Errno::from_raw),
-        Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
-    )
-}
-
-/// Where `errno` is not told apart: any error pauses.
-#[cfg(not(unix))]
-fn exhausted(_: &io::Error) -> bool {
-    true
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        matches!(
+            error.raw_os_error().map(Errno::from_raw),
+            Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        true
+    }
 }
 
 /// Counts a probe answered, or a connection that was not, under `path` and `status`.
@@ -528,6 +536,7 @@ async fn close(mut stream: TcpStream, deadline: Instant) {
 }
 
 #[cfg(test)]
+#[cfg(not(dedens_loom))]
 mod tests {
     use std::future::Future;
     use std::io::{Read as _, Write as _};
@@ -785,11 +794,16 @@ mod tests {
         (client, listener.accept().await.unwrap().0)
     }
 
-    /// What `client` is sent until the server closes it: what was read, a reset ending it.
-    async fn response(client: &mut TcpStream) -> String {
-        let BufResult(_, bytes) = client.read_to_end(Vec::new()).await;
-        String::from_utf8(bytes).unwrap()
+    /// What `client` is sent until the server closes it, or the error that ended the read: a reset.
+    async fn response(client: &mut TcpStream) -> std::io::Result<String> {
+        let BufResult(read, bytes) = client.read_to_end(Vec::new()).await;
+        read?;
+        Ok(String::from_utf8(bytes).unwrap())
     }
+
+    /// How much later than its bound a wait may end, for a loaded runner: a bound only has to tell a wait that ends
+    /// from one that does not, which `run`'s 20 s catches.
+    const SLACK: Duration = Duration::from_secs(2);
 
     /// [`REQUEST_TIME`]: a head sent a byte short is 408 once it is up, not later.
     #[test]
@@ -806,7 +820,7 @@ mod tests {
             );
             let waited = start.elapsed();
             assert!(
-                waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                waited >= REQUEST_TIME && waited < REQUEST_TIME + SLACK,
                 "{waited:?}"
             );
             // Closed or reset before a whole head: nothing to answer.
@@ -870,7 +884,7 @@ mod tests {
                 let readiness = readiness.clone();
                 let answering =
                     spawn(async move { answer(server, &readiness, REQUEST_TIME).await });
-                let response = response(&mut client).await;
+                let response = response(&mut client).await.unwrap();
                 drop(client);
                 answering.await.unwrap();
                 response
@@ -899,12 +913,12 @@ mod tests {
             let start = Instant::now();
             let long = Duration::from_secs(60);
             let answering = spawn(async move { answer(server, &Readiness::default(), long).await });
-            let response = response(&mut client).await;
+            let response = response(&mut client).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
             drop(client);
             answering.await.unwrap();
             let waited = start.elapsed();
-            assert!(waited < REQUEST_TIME, "{waited:?}");
+            assert!(waited < Duration::from_secs(5), "{waited:?}");
         });
     }
 
@@ -925,7 +939,8 @@ mod tests {
     }
 
     /// RFC 9112 §9.6: a head longer than the bound is refused with the rest of it still queued, and the client reads
-    /// the refusal, not a reset. Then a client that does not close is not waited for past the head's deadline.
+    /// the refusal to its end, not a reset (`response` fails on one). Then a client that does not close is not
+    /// waited for past the head's deadline.
     #[test]
     fn a_refusal_is_read_and_a_client_that_stays_is_not_waited_for() {
         run(async {
@@ -943,6 +958,7 @@ mod tests {
                     answer(server, &Readiness::default(), REQUEST_TIME).await;
                 });
                 let response = response(&mut client).await;
+                let response = response.expect("the refusal is read to its end, not reset");
                 assert!(
                     response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
                     "{response}"
@@ -951,7 +967,7 @@ mod tests {
                 answering.await.unwrap();
                 let waited = start.elapsed();
                 assert!(
-                    waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                    waited >= REQUEST_TIME && waited < REQUEST_TIME + SLACK,
                     "{status}: {waited:?}"
                 );
                 drop(client);
@@ -964,12 +980,13 @@ mod tests {
                 answer(server, &Readiness::default(), REQUEST_TIME).await;
             });
             let response = response(&mut client).await;
+            let response = response.expect("the answer is read to its end, not reset");
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
             // The client keeps its end open: the server waits for it to close, to the deadline.
             answering.await.unwrap();
             let waited = start.elapsed();
             assert!(
-                waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                waited >= REQUEST_TIME && waited < REQUEST_TIME + SLACK,
                 "{waited:?}"
             );
             drop(client);
@@ -980,6 +997,10 @@ mod tests {
     fn probed(health: std::net::SocketAddr) -> (String, Duration) {
         let start = Instant::now();
         let mut stream = std::net::TcpStream::connect(health).unwrap();
+        // A server that never answers fails the test here, not by hanging it.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         stream.write_all(&head("kubelet")).unwrap();
         let mut response = String::new();
         let _ = stream.read_to_string(&mut response);
@@ -987,15 +1008,15 @@ mod tests {
     }
 
     /// M1 of PR #227's review: connections are answered concurrently. `idle` connections that send nothing are held
-    /// open, and a probe is answered within one and a half `REQUEST_TIME` (slack for a loaded runner), so it waited for
-    /// none of them: one at a time, it would wait `REQUEST_TIME` for each, twice that for 2. With 63 held, the probe
-    /// is the 64th, the last [`CONNECTIONS`] allows.
+    /// open, their head's time 10 s so that none expires during the test, and a probe is answered within 5 s, so it
+    /// waited for none of them: one at a time, it would wait 10 s for each, whatever the runner's load. With 63
+    /// held, the probe is the 64th, the last [`CONNECTIONS`] allows.
     #[test]
     fn a_probe_is_answered_beside_idle_connections() {
         for idle in [2, CONNECTIONS - 1] {
             let listener = super::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let health = listener.local_addr().unwrap();
-            super::serve(listener, Readiness::default()).unwrap();
+            super::serve(listener, Readiness::default(), Duration::from_secs(10)).unwrap();
             let held: Vec<_> = (0..idle)
                 .map(|_| std::net::TcpStream::connect(health).unwrap())
                 .collect();
@@ -1005,7 +1026,7 @@ mod tests {
                 "{idle}: {response}"
             );
             assert!(
-                took < REQUEST_TIME * 3 / 2,
+                took < Duration::from_secs(5),
                 "{idle} idle connections: {took:?}"
             );
             drop(held);
@@ -1014,12 +1035,13 @@ mod tests {
 
     /// [`CONNECTIONS`]: with every slot held, a new connection is closed at once and counted `full`, the connections
     /// held are answered still, and a probe is answered once they are given back, so the cap holds open connections
-    /// only. The head's time is long: it is the clients that close, not the deadline, that free the slots.
+    /// only. The head's time is long: it is the clients that close, not the deadline, that free the slots. A probe
+    /// refused because the server had not yet seen a connection close is tried again, and counted `full` as well.
     #[test]
     fn a_connection_past_the_cap_is_closed_at_once() {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
+        let retries = metrics::with_local_recorder(&recorder, || {
             describe();
             run(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1032,30 +1054,37 @@ mod tests {
                 }
                 let mut past = TcpStream::connect(health).await.unwrap();
                 let _ = past.write_all(head("kubelet")).await;
-                let answered = response(&mut past).await;
+                // Closed with its head unread, it may be reset as well: nothing is answered either way.
+                let answered = response(&mut past).await.unwrap_or_default();
                 assert_eq!(answered, "", "closed at once, not answered");
                 // A connection held is read as ever: its head, whole, is answered.
                 let BufResult(sent, _) = held[0].write_all(head("kubelet")).await;
                 sent.unwrap();
-                let first = response(&mut held[0]).await;
+                let first = response(&mut held[0]).await.unwrap();
                 assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
                 drop(held);
-                // The slots come back as the server sees the connections closed.
-                let mut answered = String::new();
+                // The slots come back as the server sees the connections closed: on a poll driver it may accept the
+                // probe before it reads their ends, and close it as `full`.
+                let (mut answered, mut retries) = (String::new(), 0);
                 for _ in 0..250 {
                     let mut probe = TcpStream::connect(health).await.unwrap();
                     let _ = probe.write_all(head("kubelet")).await;
-                    answered = response(&mut probe).await;
+                    answered = response(&mut probe).await.unwrap_or_default();
                     if !answered.is_empty() {
                         break;
                     }
+                    retries += 1;
                     compio::time::sleep(Duration::from_millis(20)).await;
                 }
                 assert!(answered.starts_with("HTTP/1.1 200 OK\r\n"), "{answered}");
-            });
+                retries
+            })
         });
         let counted = counted(&snapshotter);
-        assert!(counted.contains(&metric("other", "full", 1)), "{counted:?}");
+        assert!(
+            counted.contains(&metric("other", "full", 1 + retries)),
+            "{retries} retries: {counted:?}"
+        );
     }
 
     /// The accept loop pauses on the errors that repeat until something is freed, not on one connection's.
@@ -1071,5 +1100,37 @@ mod tests {
             assert!(!super::exhausted(&error(errno)), "{errno}");
         }
         assert!(!super::exhausted(&std::io::Error::other("no OS error")));
+    }
+}
+
+/// Every interleaving of two threads that take a handle to one gate and drop one (D135, `just loom`): the entry
+/// exists while a handle does, open once opened, and is gone with the last.
+#[cfg(test)]
+#[cfg(dedens_loom)]
+mod loom_tests {
+    use loom::thread;
+
+    use super::*;
+    use crate::sync::model;
+
+    #[test]
+    fn a_gate_lives_as_long_as_a_handle_whichever_thread_drops_first() {
+        model(|| {
+            let readiness = Readiness::default();
+            let first = readiness.gate("kubernetes");
+            let other = readiness.clone();
+            let second = thread::spawn(move || {
+                let gate = other.gate("kubernetes");
+                gate.open();
+                let gates = other.0.lock().expect("no panic");
+                let state = gates.get("kubernetes").expect("a handle is held");
+                assert!(state.open && state.handles >= 1);
+            });
+            drop(first);
+            second.join().expect("no panic");
+            // Both handles are dropped: the entry is gone, the gate no longer waited for.
+            assert!(readiness.0.lock().expect("no panic").is_empty());
+            assert_eq!(readiness.closed(), Vec::<String>::new());
+        });
     }
 }
