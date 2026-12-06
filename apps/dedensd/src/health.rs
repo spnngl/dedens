@@ -917,6 +917,7 @@ mod tests {
                 long.resize(HEAD_MAX * 8, b'a');
                 let BufResult(sent, _) = client.write_all(long).await;
                 sent.unwrap();
+                let start = Instant::now();
                 let answering = spawn(async move {
                     answer(server, &Readiness::default(), REQUEST_TIME).await;
                 });
@@ -925,8 +926,14 @@ mod tests {
                     response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
                     "{response}"
                 );
-                drop(client);
+                // The client stays: what it sent is read away, all of it, then the server waits for it to close.
                 answering.await.unwrap();
+                let waited = start.elapsed();
+                assert!(
+                    waited >= REQUEST_TIME && waited < REQUEST_TIME * 2,
+                    "{status}: {waited:?}"
+                );
+                drop(client);
             }
             let (mut client, server) = connected().await;
             let BufResult(sent, _) = client.write_all(head("kubelet")).await;
