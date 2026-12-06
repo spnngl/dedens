@@ -9,7 +9,8 @@
 //!
 //! ```yaml
 //! listen: ["127.0.0.1:53", "[::1]:53", "tls://0.0.0.0", "quic://0.0.0.0", "https://0.0.0.0/dns-query", "dnscrypt://0.0.0.0"]
-//! health: 0.0.0.0:8080             # kubelet's HTTP probes, GET /livez and /readyz, fixed at start; default: none (D222)
+//! health: 0.0.0.0:8080             # kubelet's HTTP probes, GET /livez and /readyz, fixed at start; default: none (D222);
+//!                                  # an IPv6 address listens on IPv6 alone and is quoted: '[::]:8080'; no access list
 //! threads: 4                       # serving threads, fixed at start, 1 to 1024; default: a core each on Linux, else 1 (D42)
 //! user: dedens                     # Linux, started as root: run as this user, a name or an id, once the sockets are bound (D122);
 //!                                  # a musl build looks a name up in /etc/passwd only, no NSS (D151)

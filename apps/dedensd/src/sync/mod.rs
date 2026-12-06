@@ -1,7 +1,7 @@
-//! The synchronization types of `Current` (`reload.rs`) and `Flights` (`flights.rs`), the two places where threads
-//! share state by a protocol of their own: std's and flume's in the server, loom's under `--cfg dedens_loom`, so that
-//! the loom tests beside those two try every interleaving of their threads (D135, `just loom`). Everything else in
-//! `dedensd` takes its own.
+//! The synchronization types of `Current` (`reload.rs`), `Flights` (`flights.rs`) and `Readiness` (`health.rs`), the
+//! places where threads share state by a protocol of their own: std's and flume's in the server, loom's under
+//! `--cfg dedens_loom`, so that the loom tests beside them try every interleaving of their threads (D135,
+//! `just loom`). Everything else in `dedensd` takes its own.
 
 pub(crate) use std::sync::PoisonError;
 

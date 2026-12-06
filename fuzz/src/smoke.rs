@@ -26,8 +26,8 @@ fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Captured responses, example zone files, DNS-over-HTTPS exchanges, blocklists, RDAP answers and health probes, the directories of the
-/// justfile's `fuzz_seeds`: every target gets every seed, whatever format it parses.
+/// Captured responses, example zone files, DNS-over-HTTPS exchanges, blocklists, RDAP answers and health probes, the
+/// directories of the justfile's `fuzz_seeds`: every target gets every seed, whatever format it parses.
 fn seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds = Vec::new();
     for dir in [
