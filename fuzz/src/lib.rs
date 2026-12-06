@@ -15,6 +15,7 @@ mod coap;
 mod daemon;
 mod dnscrypt;
 mod dnssec;
+mod kubernetes;
 mod net;
 mod odoh;
 mod plugins;
@@ -38,6 +39,7 @@ pub use dnssec::{
     denial, dnssec_crypto, parse_5011_state, parse_root_anchors, parse_trust_anchors, rrsig_verify,
     validate,
 };
+pub use kubernetes::kubernetes_event;
 pub use net::{
     notify_answer, parse_dns_stamp, parse_doh_template, parse_resolv_conf, read_doh_response,
     server_request, transfer_signed, transfer_stream,
@@ -128,4 +130,5 @@ targets! {
     rrset_cache_insert,
     scrub_response,
     resolve_replay,
+    kubernetes_event,
 }
