@@ -3,10 +3,15 @@
 The server binary (D42, D44): sockets, files, signals and threads around `dedens_server::Pipeline`. RFC behaviour
 belongs in `crates/dedens-server` and its sans-IO tests.
 
-- State that `src/reload.rs` and `src/flights.rs` share between threads takes its types from `src/sync/mod.rs`, so the
-  loom tests beside them see it (`just loom`, D135).
-- A new listener applies `action: drop` (`Pipeline::drops`) before it takes a connection slot or does a handshake
-  (D91).
+- State that `src/reload.rs`, `src/flights.rs` and `Readiness` in `src/health.rs` share between threads takes its types
+  from `src/sync/mod.rs`, so the loom tests beside them see it (`just loom`, D135).
+- A new DNS listener applies `action: drop` (`Pipeline::drops`) before it takes a connection slot or does a handshake
+  (D91). The `health` listener is not one: it takes no access list, and answers any peer that reaches it, bounded by
+  its connection cap alone; NetworkPolicy restricts it (D222).
+- What the server waits for before it is ready registers a gate of `Readiness` (`health.rs`, D222): created before the
+  first `build` and cloned to the reload thread, so a rebuild finds its gate as it was; the subsystem holds the `Gate`
+  for as long as it lives, opens it once, and names it by what it is (`kubernetes`), never by a zone, as `/readyz`
+  tells the name to any client.
 - A `dnscrypt://` listener (D99) denies before it decrypts: `Pipeline::denies`, for both actions, in `serve/dnscrypt.rs` (UDP
   and the TCP codec), before any key work. Its keys live in `src/dnscrypt/`, one `Service` for all threads; time comes
   from the thread's `Io`, never `SystemTime`, but at start. `dnscrypt-keygen` is in the command line whatever the

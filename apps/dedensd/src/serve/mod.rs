@@ -68,7 +68,7 @@ const TCP_IDLE: Duration = Duration::from_secs(10);
 
 /// How long to wait before accepting again after `accept` failed, for instance out of file descriptors, or
 /// receiving again after a UDP receive failed twice in a row: an error that repeats at once would spin.
-const ERROR_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// The sockets of one thread for an address of `listen`, bound but not yet on its runtime.
 pub(crate) enum Bound {
@@ -327,13 +327,13 @@ async fn follow(thread: Rc<Thread>) {
 }
 
 /// A count of things in use, up to a limit; a [`Slot`] gives its place back when dropped.
-struct Slots {
+pub(crate) struct Slots {
     used: Rc<Cell<usize>>,
     max: usize,
 }
 
 impl Slots {
-    fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize) -> Self {
         Self {
             used: Rc::default(),
             max,
@@ -341,7 +341,7 @@ impl Slots {
     }
 
     /// A slot, `None` when all are taken.
-    fn take(&self) -> Option<Slot> {
+    pub(crate) fn take(&self) -> Option<Slot> {
         let used = self.used.get();
         (used < self.max).then(|| {
             self.used.set(used + 1);
@@ -351,7 +351,7 @@ impl Slots {
 }
 
 /// A place taken in [`Slots`].
-struct Slot(Rc<Cell<usize>>);
+pub(crate) struct Slot(Rc<Cell<usize>>);
 
 impl Drop for Slot {
     fn drop(&mut self) {

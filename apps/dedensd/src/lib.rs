@@ -13,6 +13,7 @@ mod config;
 mod dnscrypt;
 mod download;
 mod flights;
+mod health;
 mod lists;
 mod log;
 mod notify;
@@ -39,10 +40,13 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use compio::driver::DriverType;
 use dedens_net::io::Compio;
+use dedens_net::tls::{Presented, Trust};
 use dedens_server::Pipeline;
 
 use crate::config::Config;
+use crate::health::Readiness;
 use crate::lists::Store;
 use crate::log::{LogFormat, announce, diagnostics};
 use crate::reload::{Current, Fixed};
@@ -125,12 +129,19 @@ pub fn main() -> anyhow::Result<()> {
     let sockets = (0..config.threads)
         .map(|_| serve::bind(&config.listen))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let health = config.health.map(health::bind).transpose()?;
     // Everything that needs root is done: the sockets are bound, and the keys and lists of the start are read. Nothing
     // has started a thread yet, so none keeps root; a reload reads as the user (D122). What was read as root is
     // replaced, not kept beside what serves.
     if let Some((again, read)) = drop_root(plan, &config, &file, &mut store)? {
         (text, config.pipeline, config.downloads, config.peers) =
             (again, read.pipeline, read.downloads, read.peers);
+    }
+    // Answering from now, not ready until every DNS listener is bound (D222).
+    let readiness = Readiness::default();
+    let listeners = readiness.gate(health::LISTENERS);
+    if let Some(health) = health {
+        health::serve(health, readiness).context("cannot start the health thread")?;
     }
     // As the user, before the listeners start: the first query is answered from the files the secondaries kept (D215).
     let restored = restore(&mut config, (&file, &text), &mut store)?;
@@ -144,6 +155,7 @@ pub fn main() -> anyhow::Result<()> {
         Arc::clone(&current),
         Fixed {
             listen: config.listen,
+            health: config.health,
             threads: config.threads,
             user: config.user,
             trust: config.trust.clone(),
@@ -162,39 +174,17 @@ pub fn main() -> anyhow::Result<()> {
     let (ends, end) = stop_on_signal().context("cannot handle SIGTERM")?;
     let (listening, listened) = mpsc::channel();
     for (index, sockets) in sockets.into_iter().enumerate() {
-        let (current, ends, listening) = (Arc::clone(&current), ends.clone(), listening.clone());
-        let (trust, presented) = (config.trust.clone(), presented.clone());
-        let services = services.clone();
-        let serving = move || {
-            let served = panic::catch_unwind(AssertUnwindSafe(|| {
-                let serving = serve::serve(
-                    sockets,
-                    current,
-                    trust,
-                    presented,
-                    services,
-                    index == 0,
-                    listening,
-                    ends.stopping.clone(),
-                );
-                // Never dropped, not even when `serving` panics: dropping a runtime frees what its ring's
-                // operations in flight still point to, which the kernel may write after (D107). The process
-                // ends once one thread has, and the kernel then closes the ring.
-                serve::runtime().and_then(|runtime| ManuallyDrop::new(runtime).block_on(serving))
-            }));
-            // A panic here is the runtime's, or a driver's: tasks and listeners catch their own (D121).
-            ends.served(served.unwrap_or_else(|payload| Err(isolate::fatal(&*payload))));
-        };
-        thread::Builder::new()
-            .name(format!("dedensd-{index}"))
-            .spawn(serving)
-            .context("cannot start a thread")?;
+        let shared = (config.trust.clone(), presented.clone(), services.clone());
+        let channels = (ends.clone(), listening.clone());
+        start_serving(index, sockets, Arc::clone(&current), shared, channels)?;
     }
     drop((ends, listening));
     // Announced once every thread has its sockets; a thread that failed to start never sends, and `end` has why.
     // `listened` ends once each thread has sent or failed.
     let drivers: Vec<_> = listened.iter().collect();
     if drivers.len() == threads {
+        // Ready before "serving" is logged: a probe after it is answered 200.
+        listeners.open();
         announce(&path.to_string(), &listen, &drivers);
     }
     // Threads serve until one fails to start or panics, which it sends, or until the signal's thread sends the stop.
@@ -208,6 +198,42 @@ pub fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Starts serving thread `index` on `sockets`, which sends its driver on `listening` once it listens, and its end on
+/// `ends`.
+fn start_serving(
+    index: usize,
+    sockets: serve::Sockets,
+    current: Arc<Current>,
+    (trust, presented, services): (Trust, Option<Arc<Presented>>, Services),
+    (ends, listening): (Ending, mpsc::Sender<DriverType>),
+) -> anyhow::Result<()> {
+    let serving = move || {
+        let served = panic::catch_unwind(AssertUnwindSafe(|| {
+            let serving = serve::serve(
+                sockets,
+                current,
+                trust,
+                presented,
+                services,
+                index == 0,
+                listening,
+                ends.stopping.clone(),
+            );
+            // Never dropped, not even when `serving` panics: dropping a runtime frees what its ring's
+            // operations in flight still point to, which the kernel may write after (D107). The process
+            // ends once one thread has, and the kernel then closes the ring.
+            serve::runtime().and_then(|runtime| ManuallyDrop::new(runtime).block_on(serving))
+        }));
+        // A panic here is the runtime's, or a driver's: tasks and listeners catch their own (D121).
+        ends.served(served.unwrap_or_else(|payload| Err(isolate::fatal(&*payload))));
+    };
+    thread::Builder::new()
+        .name(format!("dedensd-{index}"))
+        .spawn(serving)
+        .context("cannot start a thread")?;
+    Ok(())
+}
+
 /// Reads `text` as [`main`] reads its configuration file, `${VAR}` taken from `env`, and builds what it says unless it
 /// names a file to read: the entry of `fuzz/` (D181), which must not open the paths an input names.
 ///
@@ -216,6 +242,13 @@ pub fn main() -> anyhow::Result<()> {
 /// A configuration [`main`] refuses.
 pub fn read_config(text: &str, env: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
     config::read_without_files(text, env)
+}
+
+/// The response the health listener writes for the request head starting `bytes`, every gate open, or `None` while
+/// it waits for more: the entry of `fuzz/` (D181, D222).
+#[must_use]
+pub fn read_probe(bytes: &[u8]) -> Option<Vec<u8>> {
+    health::read(bytes).map(|read| health::respond(read, Vec::new).0)
 }
 
 /// Answers over UDP on `udp` and TCP on `tcp`, both bound before, with `pipeline`, on the runtime `io`, upstream
@@ -399,6 +432,7 @@ impl Ending {
 /// (D121), and on Unix the limit of open descriptors ([`descriptors`]).
 fn process() {
     serve::describe();
+    health::describe();
     rollover::describe();
     secondary::describe();
     notify::describe();
@@ -578,6 +612,15 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    /// The fuzzing entry of the health listener: kubelet's probe answered 200, a head cut short waited on.
+    #[test]
+    fn read_probe_answers_a_whole_head() {
+        let head = std::fs::read(dedens_testkit::path("health/kubelet.http")).unwrap();
+        let response = super::read_probe(&head).expect("a whole head");
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!(super::read_probe(&head[..head.len() - 1]), None);
+    }
+
     fn dirs<'a>(
         config: &'a super::Config,
         zones: &'a std::path::Path,

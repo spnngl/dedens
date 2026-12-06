@@ -77,12 +77,17 @@ Open questions, each with its proposed default. Once answered, record the outcom
   `user:` is left out there too. Default: write the unit with the packaging phase, and the manifest with the Kubernetes
   one. Socket activation (`LISTEN_FDS`) would let the unit bind :53 and start `dedensd` unprivileged, with no `user:`
   and no `AmbientCapabilities`; default: with the unit.
-- The Prometheus exporter (D30) and health endpoints: the counters go nowhere. TelltaleDNS serves `/metrics`,
-  `/livez`, `/healthz` and `/readyz` on one HTTP listener (`crates/telltale/src/http.rs`, axum). Options:
-  `metrics-exporter-prometheus`'s own listener (hyper on tokio), or its recorder rendered by a small HTTP/1.1
-  listener of `dedensd` on a thread of its own, as D57's downloads. Default: the second, with `/metrics`, `/livez`, and
-  `/readyz` once every listener is bound; the entries waiting on the exporter follow it. Decided by `cargo tree` and a
-  bench of the recording on the hot path.
+- The Prometheus exporter (D30): the counters go nowhere. TelltaleDNS serves `/metrics` beside its probes on one HTTP
+  listener (`crates/telltale/src/http.rs`, axum). Options: `metrics-exporter-prometheus`'s own listener (hyper on
+  tokio), or its recorder rendered as `/metrics` by D222's `health` listener. Default: the second; the entries waiting
+  on the exporter follow it. Decided by `cargo tree` and a bench of the recording on the hot path. The health
+  endpoints are D222's.
+- SIGTERM and readiness (D222): on SIGTERM `dedensd` stops at once (`stop_on_signal`), closing its listeners, while
+  kube-proxy and the EndpointSlice controller keep routing to the pod for a few seconds more, so those queries fail;
+  CoreDNS answers with `lameduck` (5 s by default), readiness 503 then. A gate never closes (D222), and the image has
+  no shell. Options: a `preStop` sleep action in the pod spec (`lifecycle.preStop.sleep`, Kubernetes 1.30 and later,
+  no shell needed), or a stop gate that closes on SIGTERM and holds the stop for a delay (amends "a gate never
+  closes"). Default: the `preStop` sleep in step 09's manifests; the stop gate if a deployment cannot have it.
 - Conditional forwarding: a domain or reverse zone sent to its own servers (a home's `lan` to its router, a company's
   domain over its VPN); TelltaleDNS picks the upstream group by longest suffix
   (`crates/telltale-upstream/src/router.rs`). D23's router stage would branch by zone, not built. Options: the

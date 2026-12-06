@@ -72,6 +72,7 @@ These are the foundational RFCs required for modern DNS implementation, includin
 
 ### Encrypted Transport & Privacy
 * **[RFC 6570](https://datatracker.ietf.org/doc/html/rfc6570):** URI Template, the form of a DoH server's address
+* **[RFC 6585](https://datatracker.ietf.org/doc/html/rfc6585):** Additional HTTP Status Codes, the 431 of the health listener
 * **[RFC 6690](https://datatracker.ietf.org/doc/html/rfc6690):** Constrained RESTful Environments (CoRE) Link Format, the list of resources DoC discovery reads
 * **[RFC 7252](https://datatracker.ietf.org/doc/html/rfc7252):** The Constrained Application Protocol (CoAP), the carrier of DoC
 * **[RFC 7641](https://datatracker.ietf.org/doc/html/rfc7641):** Observing Resources in CoAP (for the record: DoC does not use it)
@@ -87,6 +88,7 @@ These are the foundational RFCs required for modern DNS implementation, includin
 * **[RFC 9103](https://datatracker.ietf.org/doc/html/rfc9103):** DNS Zone Transfer over TLS (XoT)
 * **[RFC 9110](https://datatracker.ietf.org/doc/html/rfc9110):** HTTP Semantics, for DoH and the list downloads
 * **[RFC 9111](https://datatracker.ietf.org/doc/html/rfc9111):** HTTP Caching, the freshness of a DoH response
+* **[RFC 9112](https://datatracker.ietf.org/doc/html/rfc9112):** HTTP/1.1, the request heads of the health listener
 * **[RFC 9113](https://datatracker.ietf.org/doc/html/rfc9113):** HTTP/2, the minimum DoH is recommended to run on
 * **[RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114):** HTTP/3, DoH over QUIC
 * **[RFC 9147](https://datatracker.ietf.org/doc/html/rfc9147):** The Datagram Transport Layer Security (DTLS) Protocol Version 1.3, to protect DoC later

@@ -9,6 +9,8 @@
 //!
 //! ```yaml
 //! listen: ["127.0.0.1:53", "[::1]:53", "tls://0.0.0.0", "quic://0.0.0.0", "https://0.0.0.0/dns-query", "dnscrypt://0.0.0.0"]
+//! health: 0.0.0.0:8080             # kubelet's HTTP probes, GET /livez and /readyz, fixed at start; default: none (D222);
+//!                                  # an IPv6 address listens on IPv6 alone and is quoted: '[::]:8080'; no access list
 //! threads: 4                       # serving threads, fixed at start, 1 to 1024; default: a core each on Linux, else 1 (D42)
 //! user: dedens                     # Linux, started as root: run as this user, a name or an id, once the sockets are bound (D122);
 //!                                  # a musl build looks a name up in /etc/passwd only, no NSS (D151)
@@ -165,6 +167,7 @@ mod tsig;
 mod upstream;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -218,6 +221,8 @@ use crate::privileges::{Account, Identity};
 struct File {
     /// Addresses answered on, over UDP and TCP, or TLS or QUIC.
     listen: Vec<Listen>,
+    /// The address kubelet's HTTP probes are answered on (D222). Default: none.
+    health: Option<SocketAddr>,
     /// The certificate presented over TLS and QUIC (D66).
     tls: Option<TlsFile>,
     /// Serving as an Oblivious `DoH` target at the paths of the `https://` addresses (D79).
@@ -275,6 +280,8 @@ pub(crate) fn unix_seconds() -> u64 {
 #[derive(Debug)]
 pub(crate) struct Config {
     pub(crate) listen: Vec<Listen>,
+    /// The health listener's address, fixed at start (D222).
+    pub(crate) health: Option<SocketAddr>,
     /// The certificate presented over TLS and QUIC: there when `listen` has such an address.
     pub(crate) presented: Option<Presented>,
     /// The serving threads, each with its own sockets on every `listen` address (D42, D115).
@@ -466,6 +473,7 @@ fn build(
     }
     Ok(Config {
         listen: file.listen,
+        health: file.health,
         presented,
         threads,
         user,
