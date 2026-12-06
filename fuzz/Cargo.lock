@@ -776,6 +776,7 @@ dependencies = [
  "dedens-cache",
  "dedens-dnscrypt",
  "dedens-dnssec",
+ "dedens-kubernetes",
  "dedens-net",
  "dedens-odoh",
  "dedens-plugins",
@@ -792,6 +793,16 @@ dependencies = [
  "http",
  "libfuzzer-sys",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "dedens-kubernetes"
+version = "0.1.0"
+dependencies = [
+ "dedens-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

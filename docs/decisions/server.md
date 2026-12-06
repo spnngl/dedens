@@ -3576,3 +3576,33 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     API (deprecated by Kubernetes for EndpointSlice).
   - Not yet: multicluster names (`clusterset.local`, ServiceImport), zonal topology names, changes pushed to clients
     (DSO, RFC 8490).
+
+
+- D223 The Kubernetes API's objects (the Kubernetes phase): `dedens-kubernetes`, sans-IO, reads the API server's JSON
+  into typed objects holding the fields D221's records need: Services, EndpointSlices, Namespaces, a page of a list,
+  a watch stream's events, a `Status`. On `serde` and `serde_json` (workspace dependencies), unknown fields ignored.
+  - Boundary: private wire structs, every field optional as the API allows; public objects only after the checks the
+    API server's own validation makes (`pkg/apis/core/validation`, `pkg/apis/discovery/validation`): names, port
+    names and hostnames RFC 1123 §2.1 labels as Kubernetes writes them (`IsDNS1123Label`: 63 bytes, lowercase); an
+    ExternalName and an `FQDN` slice's address domain names of such labels, a trailing dot allowed; `clusterIPs`
+    addresses or `None` alone (else `clusterIP`, CoreDNS `ToService`); an endpoint's addresses of its slice's
+    `addressType`; ports 1 to 65535 of TCP, UDP or SCTP; `conditions.ready` absent read as true (D221).
+  - An object failing a check is refused whole, never half-kept: a `Refusal` with its namespace, name and version as
+    written (the version a mirror holds goes; a watch resumes after it) and the check it failed, an `Invalid` to
+    count by. CoreDNS skips a bad address silently and keeps the rest of the slice. JSON that is not the object's
+    type fails the list or the stream: it is not the API server's.
+  - A watch stream is newline-delimited JSON: `Lines` cuts it into lines of at most `MAX_EVENT_BYTES`, 3 MiB, the
+    API server's `MaxRequestBodyBytes` (so its largest object; etcd's default limit, 1.5 MiB, is lower); a longer
+    line or a stream ending inside one is an error that ends the stream. client-go reads a frame of any length.
+  - Events: `ADDED`, `MODIFIED`, `DELETED` with the object or its refusal, `BOOKMARK` with its `resourceVersion`
+    alone, `ERROR` with a `Status`; any other type is an error. A `Status` of code 410 is `Failure::Expired` (client-go
+    `isExpiredError`), 401 and 403 their own: a watch from a version too old is answered HTTP 200 and one `ERROR` of
+    410, an expired `continue` token HTTP 410 (D220's captures).
+  - Lists: the items, the refusals, `resourceVersion` (required) and `continue` (absent or empty on the last page). A
+    page's size is the caller's, which asked for it (step 07).
+  - The parser of outside data is fuzzed: `kubernetes_event` (framer and events), seeded with the watch captures.
+  - Tests: every capture of both minors read, the expected objects typed (dual-stack, ExternalName, an FQDN slice,
+    `ready` absent, hostnames), each bound reached by a capture changed (`crates/dedens-kubernetes/tests/`).
+  - Rejected: `kube` and `k8s-openapi` (their whole object model and client for five fields, and a release per
+    Kubernetes minor); typed `Deserialize` of the public objects (an invalid field fails the whole list, where one
+    object must go alone); a line bound of CoreDNS's or client-go's (they read any length).

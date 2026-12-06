@@ -31,6 +31,7 @@ dedens-odoh = { path = "../crates/dedens-odoh" }
 dedens-plugins = { path = "../crates/dedens-plugins" }
 dedens-proto = { path = "../crates/dedens-proto" }
 dedens-resolver = { path = "../crates/dedens-resolver" }
+dedens-kubernetes = { path = "../crates/dedens-kubernetes" }
 dedens-roots = { path = "../crates/dedens-roots" }
 dedens-scenario = { path = "../crates/dedens-scenario" }
 dedens-server = { path = "../crates/dedens-server" }
@@ -422,6 +423,13 @@ bench = false
 [[bin]]
 name = "parse_rdap"
 path = "fuzz_targets/parse_rdap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kubernetes_event"
+path = "fuzz_targets/kubernetes_event.rs"
 test = false
 doc = false
 bench = false

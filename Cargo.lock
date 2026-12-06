@@ -1009,6 +1009,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dedens-kubernetes"
+version = "0.1.0"
+dependencies = [
+ "dedens-proto",
+ "dedens-testkit",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "dedens-net"
 version = "0.1.0"
 dependencies = [

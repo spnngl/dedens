@@ -52,6 +52,7 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
     seeds.extend(command_lines());
     seeds.extend(stamps());
     seeds.extend(configs());
+    seeds.extend(kubernetes());
     // Trust anchors: the root's DS records as IANA publishes them (RFC 9718 §2.2).
     seeds.push((
         "root.ds".into(),
@@ -83,6 +84,25 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
     ));
     seeds.sort();
     seeds
+}
+
+/// The watch streams of the Kubernetes API server's captures (D220) but `churn-endpointslices-watch.json`, 273 kB of
+/// the same events as `endpointslices-watch.json`.
+fn kubernetes() -> Vec<(String, Vec<u8>)> {
+    let dir = root().join("../testdata/kubernetes/1.37/api");
+    [
+        "endpointslices-watch",
+        "endpointslices-watch-expired",
+        "namespaces-watch",
+        "services-watch",
+    ]
+    .into_iter()
+    .map(|name| {
+        let path = dir.join(format!("{name}.json"));
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        (format!("kubernetes {name}"), bytes)
+    })
+    .collect()
 }
 
 /// The first datagram each way of every CoAP capture of `testdata/coap/` (hex lines).

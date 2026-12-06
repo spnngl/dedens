@@ -1,0 +1,28 @@
+[package]
+name = "dedens-kubernetes"
+description = "The Kubernetes API objects a cluster domain is built from, read from the API server's JSON (D223)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+autotests = false
+
+[dependencies]
+dedens-proto.workspace = true
+serde.workspace = true
+# `raw_value`: the object of a watch event and the items of a list, kept as text until their kind is known.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+# The captures of `just kind-capture` (D220).
+dedens-testkit = { workspace = true, features = ["kubernetes"] }
+
+[[test]]
+name = "tests"
+path = "tests/tests.rs"
+
+[lints]
+workspace = true
