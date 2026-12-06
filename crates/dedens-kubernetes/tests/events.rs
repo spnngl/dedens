@@ -131,10 +131,10 @@ fn a_stream_cut_inside_a_line_is_truncated() {
     let cut = body.get(..body.len() - 10).expect("a long capture");
     let mut stream = Lines::new();
     stream.push(cut);
-    let mut whole = 0;
-    while stream.line().expect("a line").is_some() {
-        whole += 1;
-    }
+    // Bounded: a framer yielding lines forever must fail here, not take the machine's memory.
+    let whole = (0..=body.len())
+        .take_while(|_| stream.line().expect("a line").is_some())
+        .count();
     let rest = cut.len() - cut.iter().rposition(|&b| b == b'\n').expect("a newline") - 1;
     assert_eq!(stream.finish(), Err(FrameError::Truncated(rest)));
     assert_eq!(whole, lines(&body).len() - 1, "the lines before the cut");
