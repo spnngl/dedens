@@ -888,6 +888,26 @@ mod tests {
         );
     }
 
+    /// A client that closes after its answer ends the connection at once, not at the head's deadline: the drain stops
+    /// at the end of what it sent (the deadline here is 60 s).
+    #[test]
+    fn a_client_that_closes_ends_the_connection_at_once() {
+        run(async {
+            let (mut client, server) = connected().await;
+            let BufResult(sent, _) = client.write_all(head("kubelet")).await;
+            sent.unwrap();
+            let start = Instant::now();
+            let long = Duration::from_secs(60);
+            let answering = spawn(async move { answer(server, &Readiness::default(), long).await });
+            let response = response(&mut client).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            drop(client);
+            answering.await.unwrap();
+            let waited = start.elapsed();
+            assert!(waited < REQUEST_TIME, "{waited:?}");
+        });
+    }
+
     /// A connection closed before a whole head is counted `closed`, not answered.
     #[test]
     fn a_connection_closed_before_its_head_is_counted() {
