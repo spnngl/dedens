@@ -3594,9 +3594,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     listeners' `action: drop` rules, D91, do not apply); any peer that can route to `health` reaches it, from a pod network (a pod
     address) to the whole node (`0.0.0.0` with host networking). It answers `/readyz` with the names of gates
     closed to any of them, and costs a slot to each. At most `CONNECTIONS` 64 are open at once, each for at most
-    `REQUEST_TIME` 250 ms before its head, and `WRITE_TIME` 250 ms for the answer: past 64, a connection is
-    accepted and closed at once (counted `full`), so one client can hold every slot by opening 64 / 250 ms = 256
-    connections a second, and then a kubelet probe is closed too. The cap bounds what the thread holds (a socket and
+    `REQUEST_TIME` 250 ms before its head, and `WRITE_TIME` 250 ms for the answer, 500 ms in all: past 64, a
+    connection is accepted and closed at once (counted `full`), so one client can hold every slot by opening 64 /
+    250 ms = 256 connections a second that send nothing, or 64 / 500 ms = 128 that send a partial head and advertise
+    a zero window (a pod with the default `NET_RAW` capability can), and then a kubelet probe is closed too. The cap bounds what the thread holds (a socket and
     a task of a few hundred bytes each, a head 1 KiB at most), not who gets through: this is a bound on accident,
     not a defence. Restrict the listener to kubelet with a NetworkPolicy (step 09's manifests) or bind the pod's
     address; the alternative, an access list, would be a second one to keep for an address kubelet's range moves
@@ -3635,10 +3636,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Tests: `health.rs` the heads of kubelet's prober (Kubernetes v1.36.6) and of curl, captured by
     `testdata/health/capture.go`, read only whole, each refusal and bound, the responses, gates (one held closed
     stays 503, a name registered twice is one gate, a dropped gate is gone), a probe counted over a socket, a
-    refusal read and not reset, and the concurrency over sockets: with 2 and with 63 idle connections held a probe
-    is answered in under `REQUEST_TIME` (so it waited for none: one at a time it would wait that for each), and past
-    the cap a connection is closed at once and counted, the held ones are answered, and a probe succeeds once slots
-    free (the cap holds open connections, not a count that never comes back); `tests/health.rs` kubelet's head
+    refusal read to its end and not reset, and the concurrency over sockets: with 2 and with 63 idle connections
+    held, their head's time 10 s, a probe is answered within 5 s (so it waited for none: one at a time it would wait
+    10 s for each, whatever the runner's load), and past the cap a connection is closed at once and counted, the held
+    ones are answered, and a probe succeeds once slots free (the cap holds open connections, not a count that never
+    comes back; a probe the server closes as `full` before it has seen the slots freed is tried again, and counted);
+    a loom test of `Readiness` (two threads, one gate: the entry lives as long as a handle and is gone with the
+    last). `WRITE_TIME` is reached by no test: it needs a peer with a zero window. `tests/health.rs` kubelet's head
     answered 200 once "serving" is logged, `HEAD`, 404, a reload moving `health` warned of and kept. The 503 before
     the sockets are bound is tested at `respond` and `answer` only, not through `dedensd`: the start-up window is
     too short to hit, and step 08's gate, which stays closed as long as its source has not listed, is where the 503
