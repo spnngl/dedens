@@ -33,7 +33,7 @@ jobs:
           just-version: "1.59.0"
       # The stable of rust-toolchain.toml: cargo-deny reads `cargo metadata`.
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-deny@${{ env.CARGO_DENY_VERSION }}
       - run: just deny advisories
