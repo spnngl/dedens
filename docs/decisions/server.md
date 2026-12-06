@@ -3625,7 +3625,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     reads `token SP /`, else 400; 431 for a header section that takes the head past it, RFC 6585 §5; Go's server
     reads 1 MiB), `REQUEST_TIME` 250 ms for the whole head (408 after; kubelet sends its head in one segment right
     after it connects, and its `timeoutSeconds` default is 1 s for all; CoreDNS waits 5 s), `CONNECTIONS` 64,
-    `BACKLOG` 16 (Go's `net.Listen`, which CoreDNS's two listeners use, queues `somaxconn`, 128 to 4096; the loop
+    `BACKLOG` 64 (as many as `CONNECTIONS`: a burst finds the queue full otherwise, and Linux drops the SYN, which
+    the client sends again after 1 s, past kubelet's timeout; found by the 63 idle connections test on a loaded CI
+    runner, with 16. Go's `net.Listen`, which CoreDNS's two listeners use, queues `somaxconn`, 128 to 4096; the loop
     takes each connection at once, so a longer queue would only delay what is closed past 64). No `Date` header
     yet (RFC 9110 §6.6.1). Log: `info` once bound, nothing per probe. Metric `dedensd_health_requests_total` by `path`
     (`/livez`, `/readyz`, `other`) and `status` (an HTTP status, `closed` for a connection that closed or reset before
