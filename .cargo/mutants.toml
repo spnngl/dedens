@@ -53,6 +53,11 @@ exclude_re = [
   'dedensd/src/lib\.rs:\d+:\d+: replace .* in descriptors$',
   # The same for the DNSCrypt provider's entry (D99): dedens-sim's `dnscrypt` test calls it.
   'dedensd/src/(lib|serve/mod)\.rs:\d+:\d+: replace simulated_dnscrypt(<N>)? (with \(\)|-> anyhow::Result<\(\)> with Ok\(\(\)\))$',
+  # The health listener's accept pause (D222): no test makes `accept` fail with EMFILE or with one connection's own
+  # error, so no test sees the pause happen or not.
+  'health\.rs:\d+:\d+: replace match guard exhausted\(&error\) with (true|false) in accept$',
+  # The arm of `exhausted` for targets that are not Unix, not built here: the Unix one is tested.
+  'health\.rs:\d+:\d+: replace exhausted -> bool with false$',
   # A key file is read in one `read` or a few: an interrupted read is retried, which no test makes a file do.
   'keys\.rs:\d+:\d+: replace (match guard error\.kind\(\) == io::ErrorKind::Interrupted with (true|false)|== with !=) in read_key$',
   # `high << 4 | low`: the low nibble of the shifted one is clear, so `|`, `^` and `+` agree.
