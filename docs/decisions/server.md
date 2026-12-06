@@ -3580,29 +3580,71 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   probes, `GET` or `HEAD` of `/livez` and `/readyz`, on a listener of its own (`apps/dedensd/src/health.rs`). The
   image is `scratch`: no shell for an exec probe, and a DNS probe of the server's own port says nothing of a stage
   that is not ready. The health half of TODECIDE's exporter entry; `/metrics` stays there.
-  - The listener: plain HTTP/1.1 on the `dedensd-health` thread, blocking `std::net`, no new dependency (no tokio,
-    no hyper; D57's downloads are as plain). Bound with the DNS sockets, before the drop of root (D122), so a taken
-    address fails the start; the thread starts after it. A changed `health` takes a restart (`Fixed`, as `listen`).
-    Each connection is read, answered with `Connection: close`, and closed: no keep-alive, as kubelet's prober asks
-    none (`DisableKeepAlives`, `pkg/probe/http/http.go`).
-  - Readiness: `Readiness` holds named gates, each opened once by what it waits for and never closed again. The
-    gate `listeners` opens once every serving thread has its sockets, just before "serving" is logged; step 08's
-    Kubernetes gate is the next. `/livez` is 200 while the thread runs; `/readyz` 200 once every gate is open,
-    else 503 with `closed: <names>`. CoreDNS splits them (`health` :8080 `/health` with lameduck, `ready` :8181
-    `/ready` once every plugin says); TelltaleDNS serves `/livez`, `/healthz`, `/readyz` on one listener (axum);
-    one listener and the Kubernetes names (`/livez`, `/readyz`, as the API server's) are enough here.
-  - The head (RFC 9112 §2.2, §3): the request line alone, header fields skipped, origin-form only, a query
-    ignored, LF alone a line end, empty lines before it skipped. Other path 404, other method 405 with `Allow`,
-    not HTTP/1.x 400 or 505 (RFC 9110 §15). Bounds: `HEAD_MAX` 1 KiB (414 for a longer request line, 400 for a
-    longer head; Go's server reads 1 MiB), `REQUEST_TIME` 1 s for the whole head (408 after; kubelet's
-    `timeoutSeconds` default; CoreDNS waits 5 s), one connection at a time (a slow client holds the others 1 s at
-    most), `BACKLOG` 16 (three probes a container every 10 s; `std::net`'s 128 would queue clients past their
-    timeout). Log: `info` once bound, nothing per probe. Metric `dedensd_health_requests_total` by `path`
-    (`/livez`, `/readyz`, `other`) and `status`.
+  - The listener: plain HTTP/1.1 on the `dedensd-health` thread, a single-threaded compio runtime (`serve::runtime`)
+    that answers connections concurrently, each on a task: no new dependency (no tokio, no hyper; D57's downloads
+    are as plain). Bound with the DNS sockets, before the drop of root (D122), so a taken address fails the start;
+    the thread starts after it. A changed `health` takes a restart (`Fixed`, as `listen`). An IPv6 address takes
+    IPv6 alone (as `serve::bind`). Each connection is read, answered with `Connection: close`, and closed (RFC 9112
+    §9.6: the write side shut down, what the client already sent read away until it closes or the head's deadline,
+    so that a 400 or 414 sent with the rest of a long head queued is not erased by a reset): no keep-alive, as
+    kubelet's prober asks none (`DisableKeepAlives`, `pkg/probe/http/http.go`). The accept loop pauses
+    (`ERROR_PAUSE`) only on `EMFILE`, `ENFILE`, `ENOBUFS` and `ENOMEM`, which repeat until something is freed; any
+    other error is one connection's, and a pause would be a delay a client causes.
+  - Who reaches it, and what that costs: the listener has no access list (a probe is all it answers, and the DNS
+    listeners' `action: drop` rules, D91, do not apply); any peer that can route to `health` reaches it, from a pod network (a pod
+    address) to the whole node (`0.0.0.0` with host networking). It answers `/readyz` with the names of gates
+    closed to any of them, and costs a slot to each. At most `CONNECTIONS` 64 are open at once, each for at most
+    `REQUEST_TIME` 250 ms before its head, and `WRITE_TIME` 250 ms for the answer: past 64, a connection is
+    accepted and closed at once (counted `full`), so one client can hold every slot by opening 64 / 250 ms = 256
+    connections a second, and then a kubelet probe is closed too. The cap bounds what the thread holds (a socket and
+    a task of a few hundred bytes each, a head 1 KiB at most), not who gets through: this is a bound on accident,
+    not a defence. Restrict the listener to kubelet with a NetworkPolicy (step 09's manifests) or bind the pod's
+    address; the alternative, an access list, would be a second one to keep for an address kubelet's range moves
+    under.
+  - Readiness: `Readiness` holds gates keyed by name, each opened once by what it waits for and never closed while
+    a handle to it lives. Registering a name that exists returns the same gate, so a build that registers on every
+    reload finds it open once it was opened (an open gate stays open across reloads); dropping the last handle
+    removes the entry, so a subsystem that goes no longer holds the server unready. A name is a subsystem's
+    (`listeners`, `kubernetes`), generic, never a zone's: it is told to any client that asks. The gate `listeners`
+    opens once every serving thread has its sockets, just before "serving" is logged. Step 08's Kubernetes gate is
+    the next: `Readiness` is created before the first `build` and a clone handed to the reload thread, the source
+    registers `kubernetes` in its build and opens it once its first list completes. `/livez` is 200 while the
+    `dedensd-health` thread runs, and says nothing of the serving runtimes: a thread that panics ends the process
+    (D121), so a wedged one is `/readyz`'s to tell (queries unanswered), not `/livez`'s. `/readyz` is 200 once every
+    gate is open, else 503 with `closed: <names>`. CoreDNS splits them (`health` :8080 `/health` with lameduck,
+    `ready` :8181 `/ready` once every plugin says); TelltaleDNS serves `/livez`, `/healthz`, `/readyz` on one
+    listener (axum); one listener and the Kubernetes names (`/livez`, `/readyz`, as the API server's) are enough
+    here. What SIGTERM does to readiness is TODECIDE's.
+  - The head (RFC 9112 §2.2, §3): the request line alone, origin-form or absolute-form (§3.2.2: a server MUST
+    accept it; `scheme://authority` is stripped, its shape checked and no more), a query ignored, LF alone a line
+    end, empty lines before it skipped. Header fields are not read, and `Host` is not checked (RFC 9112 §3.2 has a
+    server answer 400 for a request with none or two: a probe's path is what is asked, and the check would refuse
+    kubelet's request for no gain). Other path 404, other method 405 with `Allow` (RFC 9110 §9.1 would have 501 for
+    a method not recognized: kept 405, the path being a probe's and the method the one at fault), not HTTP/1.x 400
+    or 505 (RFC 9110 §15). Bounds: `HEAD_MAX` 1 KiB (414 for a request line longer, only when what there is of it
+    reads `token SP /`, else 400; 431 for a header section that takes the head past it, RFC 6585 §5; Go's server
+    reads 1 MiB), `REQUEST_TIME` 250 ms for the whole head (408 after; kubelet sends its head in one segment right
+    after it connects, and its `timeoutSeconds` default is 1 s for all; CoreDNS waits 5 s), `CONNECTIONS` 64,
+    `BACKLOG` 16 (Go's `net.Listen`, which CoreDNS's two listeners use, queues `somaxconn`, 128 to 4096; the loop
+    takes each connection at once, so a longer queue would only delay what is closed past 64). No `Date` header
+    yet (RFC 9110 §6.6.1). Log: `info` once bound, nothing per probe. Metric `dedensd_health_requests_total` by `path`
+    (`/livez`, `/readyz`, `other`) and `status` (an HTTP status, `closed` for a connection that closed or reset before
+    a whole head, `full` for one closed past the cap).
   - Tests: `health.rs` the heads of kubelet's prober (Kubernetes v1.36.6) and of curl, captured by
     `testdata/health/capture.go`, read only whole, each refusal and bound, the responses, gates (one held closed
-    stays 503), a probe counted over a socket; `tests/health.rs` kubelet's head answered 200 once "serving" is
-    logged, `HEAD`, 404, a reload moving `health` warned of and kept. Fuzz target `read_probe`.
+    stays 503, a name registered twice is one gate, a dropped gate is gone), a probe counted over a socket, a
+    refusal read and not reset, and the concurrency over sockets: with 2 and with 63 idle connections held a probe
+    is answered in under `REQUEST_TIME` (so it waited for none: one at a time it would wait that for each), and past
+    the cap a connection is closed at once and counted, the held ones are answered, and a probe succeeds once slots
+    free (the cap holds open connections, not a count that never comes back); `tests/health.rs` kubelet's head
+    answered 200 once "serving" is logged, `HEAD`, 404, a reload moving `health` warned of and kept. The 503 before
+    the sockets are bound is tested at `respond` and `answer` only, not through `dedensd`: the start-up window is
+    too short to hit, and step 08's gate, which stays closed as long as its source has not listed, is where the 503
+    then 200 is tested end to end. Fuzz target `read_probe`.
   - Rejected: `metrics-exporter-prometheus`'s listener (hyper on tokio, for two paths); the DNS port answering
-    probes (a TCP probe says the socket is bound, not that the server is ready); a thread per connection (unbounded
-    threads for a probe); keep-alive (kubelet sends one request a connection).
+    probes (a TCP probe says the socket is bound, not that the server is ready); one connection at a time on a
+    blocking thread (the first version: a client holding one connection silent held a probe up for its whole head
+    time, measured on the built binary: two idle connections made kubelet's 1 s probe time out, which fails a
+    readiness probe and, on `/livez`, restarts the pod); a thread per connection (unbounded threads for a probe) or
+    a pool (a size to choose, and the same wait once it is full); keep-alive (kubelet sends one request a
+    connection).

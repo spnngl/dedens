@@ -15,7 +15,8 @@ pub fn read_config(data: &[u8]) {
 }
 
 /// Reads `data` as the request head a client sends `dedensd`'s health listener (`dedensd::read_probe`): it waits for
-/// more only below the bound of 1 KiB, and answers HTTP/1.1, the connection closed.
+/// more only below the bound of 1 KiB, and answers HTTP/1.1, the connection closed, with a status of the set the
+/// listener has and a `Content-Length` that is the body's (`GET`'s, which a `HEAD` answer leaves out).
 ///
 /// # Panics
 ///
@@ -27,6 +28,20 @@ pub fn read_probe(data: &[u8]) {
             let response = String::from_utf8(response).expect("a response in UTF-8");
             assert!(response.starts_with("HTTP/1.1 "), "{response}");
             assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+            let status = response.get(9..12).expect("a status");
+            assert!(
+                ["200", "400", "404", "405", "414", "431", "505"].contains(&status),
+                "{response}"
+            );
+            let (head, body) = response.split_once("\r\n\r\n").expect("an end of head");
+            let length = head
+                .split("\r\n")
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .expect("a Content-Length");
+            // A 200 is `ok\n`, its length 3 though a `HEAD` leaves the body out; a refusal has none.
+            let body_length = if status == "200" { 3 } else { 0 };
+            assert_eq!(length, body_length.to_string(), "{response}");
+            assert!(body.is_empty() || body == "ok\n", "{response}");
         }
     }
 }
