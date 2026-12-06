@@ -1,0 +1,4 @@
+file: services.json
+request: GET /api/v1/services
+status: 200
+content-type: application/json

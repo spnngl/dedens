@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 NAMED-PORTS.Labelled.SVC.Cluster.Local A
+NAMED-PORTS.Labelled.SVC.Cluster.Local. A  NOERROR  0.9 ms from 127.0.0.1:30053 over UDP
+answer
+  NAMED-PORTS.Labelled.SVC.Cluster.Local.  30s  A  10.96.195.213
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 79/133 bytes

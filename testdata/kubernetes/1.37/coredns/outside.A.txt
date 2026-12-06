@@ -1,0 +1,6 @@
+$ dedens @127.0.0.1 -p 30053 example.com A
+example.com. A  NOERROR  3.2 ms from 127.0.0.1:30053 over UDP
+answer
+  example.com.  30s  A  104.20.23.154
+                     A  172.66.147.243
+EDNS 1232 bytes · no server cookie · 52/106 bytes

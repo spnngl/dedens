@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 external-name.labelled.svc.cluster.local CNAME
+external-name.labelled.svc.cluster.local. CNAME  NOERROR  1.1 ms from 127.0.0.1:30053 over UDP
+answer
+  external-name.labelled.svc.cluster.local.  30s  CNAME  example.com.
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 81/146 bytes

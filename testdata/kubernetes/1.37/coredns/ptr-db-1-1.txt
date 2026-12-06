@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 -x fd00:10:244::c
+c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.4.4.2.0.0.1.0.0.0.0.d.f.ip6.arpa. PTR  NOERROR  0.8 ms from 127.0.0.1:30053 over UDP
+answer
+  c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.4.4.2.0.0.1.0.0.0.0.d.f.ip6.arpa.  30s  PTR  db-1.db.labelled.svc.cluster.local.
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 113/233 bytes

@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 10-244-0-7.labelled.pod.cluster.local A
+10-244-0-7.labelled.pod.cluster.local. A  NOERROR  0.8 ms from 127.0.0.1:30053 over UDP
+answer
+  10-244-0-7.labelled.pod.cluster.local.  30s  A  10.244.0.7
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 78/131 bytes

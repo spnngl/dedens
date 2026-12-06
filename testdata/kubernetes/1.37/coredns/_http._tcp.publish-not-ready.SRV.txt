@@ -1,0 +1,7 @@
+$ dedens @127.0.0.1 -p 30053 _http._tcp.publish-not-ready.labelled.svc.cluster.local SRV
+_http._tcp.publish-not-ready.labelled.svc.cluster.local. SRV  NOERROR  1.0 ms from 127.0.0.1:30053 over UDP
+answer
+  _http._tcp.publish-not-ready.labelled.svc.cluster.local.  30s  SRV  0 100 8080 10-244-0-8.publish-not-ready.labelled.svc.cluster.local.
+additional
+  10-244-0-8.publish-not-ready.labelled.svc.cluster.local.  30s  A    10.244.0.8
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 96/297 bytes

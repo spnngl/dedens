@@ -1,0 +1,6 @@
+$ dedens @127.0.0.1 -p 30053 manual.labelled.svc.cluster.local AAAA
+manual.labelled.svc.cluster.local. AAAA  NOERROR  27.6 ms from 127.0.0.1:30053 over UDP
+answer
+  manual.labelled.svc.cluster.local.  30s  CNAME  backend.example.com.
+                                           AAAA   2001:db8::10
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 74/201 bytes

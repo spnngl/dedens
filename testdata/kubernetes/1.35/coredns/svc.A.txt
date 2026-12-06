@@ -1,0 +1,6 @@
+$ dedens @127.0.0.1 -p 30053 svc.cluster.local A
+svc.cluster.local. A  NOERROR  1.0 ms from 127.0.0.1:30053 over UDP
+no records
+authority
+  cluster.local.  30s  SOA  ns.dns.cluster.local. hostmaster.cluster.local. 1796548751 7200 1800 86400 30
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 58/151 bytes

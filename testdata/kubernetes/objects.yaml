@@ -1,0 +1,342 @@
+# The objects `capture.sh` applies to the kind cluster (D220): one of each shape the specification (§2.3-§2.5) and
+# CoreDNS's plugin tell apart, each named for what it shows. Every workload runs the pause image the kind node ships
+# (nothing is pulled); a Service's ports, selector and families are what it shows, the pods are only addresses.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: labelled
+  labels:
+    team: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plain
+---
+# Two pods behind the ClusterIP Services below; one namespace holds another `web` with its own Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: labelled
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+            - { name: dns, containerPort: 5300, protocol: UDP }
+---
+# A ClusterIP Service with a named TCP port and a named UDP port: A, and SRV for each (§2.3.2).
+apiVersion: v1
+kind: Service
+metadata:
+  name: named-ports
+  namespace: labelled
+spec:
+  selector: { app: web }
+  ports:
+    - { name: http, port: 80, targetPort: 8080, protocol: TCP }
+    - { name: dns, port: 5300, targetPort: 5300, protocol: UDP }
+---
+# A ClusterIP Service with an unnamed port: A, no SRV.
+apiVersion: v1
+kind: Service
+metadata:
+  name: unnamed-port
+  namespace: labelled
+spec:
+  selector: { app: web }
+  ports:
+    - { port: 8080, protocol: TCP }
+---
+# A dual-stack ClusterIP Service: two cluster IPs, A and AAAA, an EndpointSlice of each family.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dual-stack
+  namespace: labelled
+spec:
+  ipFamilyPolicy: RequireDualStack
+  selector: { app: web }
+  ports:
+    - { name: http, port: 80, targetPort: 8080, protocol: TCP }
+---
+# An IPv6-only ClusterIP Service: AAAA, no A.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ipv6-only
+  namespace: labelled
+spec:
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv6]
+  selector: { app: web }
+  ports:
+    - { name: http, port: 80, targetPort: 8080, protocol: TCP }
+---
+# The headless Service of a StatefulSet: its pods have `hostname` db-0, db-1 and `subdomain` db, so each endpoint has
+# a name (§2.4.1), a record of both families, SRV per endpoint for each named port (§2.4.2), PTR (§2.4.3).
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: labelled
+spec:
+  clusterIP: None
+  ipFamilyPolicy: RequireDualStack
+  selector: { app: db }
+  ports:
+    - { name: sql, port: 5432, protocol: TCP }
+    - { name: statsd, port: 8125, protocol: UDP }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: labelled
+spec:
+  serviceName: db
+  replicas: 2
+  selector:
+    matchLabels: { app: db }
+  template:
+    metadata:
+      labels: { app: db }
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+---
+# A headless Service with `publishNotReadyAddresses`, and a pod that never gets ready (its probe never succeeds):
+# the endpoint is `ready` in its EndpointSlice all the same, and has no `hostname`, so its name is its address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: publish-not-ready
+  namespace: labelled
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: publish-not-ready }
+  ports:
+    - { name: http, port: 8080, protocol: TCP }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: never-ready-published
+  namespace: labelled
+  labels: { app: publish-not-ready }
+spec:
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      readinessProbe:
+        tcpSocket: { port: 9 }
+        periodSeconds: 5
+---
+# The same without `publishNotReadyAddresses`: its endpoint is `ready: false`, so no record, and the name is NXDOMAIN.
+apiVersion: v1
+kind: Service
+metadata:
+  name: not-ready
+  namespace: labelled
+spec:
+  clusterIP: None
+  selector: { app: not-ready }
+  ports:
+    - { name: http, port: 8080, protocol: TCP }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: never-ready
+  namespace: labelled
+  labels: { app: not-ready }
+spec:
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      readinessProbe:
+        tcpSocket: { port: 9 }
+        periodSeconds: 5
+---
+# A headless Service whose pod `capture.sh` deletes: the `preStop` sleep keeps it terminating for ten minutes, its
+# endpoint `ready: false`, `serving: true`, `terminating: true`. `hostname` and `subdomain` are the pod's own.
+apiVersion: v1
+kind: Service
+metadata:
+  name: terminating
+  namespace: labelled
+spec:
+  clusterIP: None
+  selector: { app: terminating }
+  ports:
+    - { name: http, port: 8080, protocol: TCP }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: terminating
+  namespace: labelled
+  labels: { app: terminating }
+spec:
+  hostname: going
+  subdomain: terminating
+  terminationGracePeriodSeconds: 600
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      lifecycle:
+        preStop:
+          sleep: { seconds: 600 }
+---
+# An ExternalName Service: a CNAME (§2.5), and one whose target is an address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: external-name
+  namespace: labelled
+spec:
+  type: ExternalName
+  externalName: example.com
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: external-name-address
+  namespace: labelled
+spec:
+  type: ExternalName
+  externalName: 192.0.2.1
+---
+# A headless Service with no selector and EndpointSlices made by hand: an IPv4 slice whose endpoints are ready, ready
+# with the condition absent, and not ready, one with a `hostname`; an IPv6 slice; an FQDN slice (CoreDNS publishes
+# nothing for it).
+apiVersion: v1
+kind: Service
+metadata:
+  name: manual
+  namespace: labelled
+spec:
+  clusterIP: None
+  ports:
+    - { name: http, port: 8080, protocol: TCP }
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: manual-ipv4
+  namespace: labelled
+  labels: { kubernetes.io/service-name: manual }
+addressType: IPv4
+ports:
+  - { name: http, port: 8080, protocol: TCP }
+endpoints:
+  - { addresses: [192.0.2.10], hostname: manual-a, conditions: { ready: true } }
+  - { addresses: [192.0.2.11] }
+  - { addresses: [192.0.2.12], conditions: { ready: false } }
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: manual-ipv6
+  namespace: labelled
+  labels: { kubernetes.io/service-name: manual }
+addressType: IPv6
+ports:
+  - { name: http, port: 8080, protocol: TCP }
+endpoints:
+  - { addresses: ["2001:db8::10"], conditions: { ready: true } }
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: manual-fqdn
+  namespace: labelled
+  labels: { kubernetes.io/service-name: manual }
+addressType: FQDN
+ports:
+  - { name: http, port: 8080, protocol: TCP }
+endpoints:
+  - { addresses: [backend.example.com], conditions: { ready: true } }
+---
+# The other namespace, unlabelled: its own `web`, and the ServiceAccount whose token has no RBAC (the 403).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: plain
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: plain
+spec:
+  selector: { app: web }
+  ports:
+    - { name: http, port: 80, targetPort: 8080, protocol: TCP }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: no-rbac
+  namespace: plain
+---
+# The churn: `capture.sh` scales this Deployment to ten and rolls it out (a `maxSurge` of 25% replaces a few pods at a
+# time) while it watches the EndpointSlices of the namespace, each pod's readiness an event. Dual-stack, so two slices.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: churn
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: churn
+  namespace: churn
+spec:
+  replicas: 0
+  minReadySeconds: 2
+  strategy:
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 25% }
+  selector:
+    matchLabels: { app: churn }
+  template:
+    metadata:
+      labels: { app: churn }
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: churn
+  namespace: churn
+spec:
+  ipFamilyPolicy: RequireDualStack
+  selector: { app: churn }
+  ports:
+    - { name: http, port: 80, targetPort: 8080, protocol: TCP }

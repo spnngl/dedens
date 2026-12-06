@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 -x 10.244.0.10
+10.0.244.10.in-addr.arpa. PTR  NOERROR  0.9 ms from 127.0.0.1:30053 over UDP
+answer
+  10.0.244.10.in-addr.arpa.  30s  PTR  going.terminating.labelled.svc.cluster.local.
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 65/147 bytes

@@ -1,0 +1,4 @@
+file: churn-endpointslices-list.json
+request: GET /apis/discovery.k8s.io/v1/namespaces/churn/endpointslices
+status: 200
+content-type: application/json

@@ -1,0 +1,4 @@
+file: services-page-1.json
+request: GET /api/v1/services?limit=2
+status: 200
+content-type: application/json

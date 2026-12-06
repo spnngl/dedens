@@ -498,3 +498,41 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   second zone); the zone made unsigned for one mode (the stage serves what it is given: the DO bit is what changes);
   signing in the harness's own code (Knot's `kzonesign` is the signer the captures use, D203); a bench over a zone served
   from memory by a test harness (the transport is part of what a server does).
+
+- D220 (builds on D161, D162, D203, D221) The test data of the Kubernetes names is captured from kind clusters: what
+  a cluster's API server and CoreDNS answer, in `testdata/kubernetes/` (README beside), by `just kind-up [minor]`,
+  `kind-capture` and `kind-down`, and `kind-capture-all` for both minors; outside the gate, as D203's captures. The
+  feature `kubernetes` of `dedens-testkit` reads it (`Request`, `coredns`); no byte invented (D161).
+  - Pins: the kind release (`kind_version` of the `justfile`, which `kind-up` checks; v0.33.0 when this was written)
+    and each node image by digest, from that release's notes. Two Kubernetes minors, the oldest and the newest the
+    project supports upstream: 1.35 and 1.37, each in `testdata/kubernetes/<minor>/` with the CoreDNS kubeadm of its
+    version (`coredns/IMAGE`, `coredns/Corefile`: v1.14.6, kubeadm's Corefile with `ttl 30`). A new minor is a new
+    directory and a row of `MINORS`. `dedensd` reads `discovery.k8s.io/v1` EndpointSlices (Kubernetes 1.21 and after,
+    where the group is stable) and never `v1` Endpoints: 1.35 is the oldest captured and tested, so the oldest supported.
+  - The cluster (`kind.yaml`): one control-plane node, dual-stack (both families of ClusterIPs, pod addresses and
+    slices), the node's port 30053 published on the host's loopback, UDP and TCP; `capture.sh` makes kube-dns a NodePort
+    Service on it so `dedens` on the host asks CoreDNS, with no workload of ours in the cluster. kind's provider is
+    docker, or podman with `DEDENS_CONTAINER=podman`; its kubeconfig is `target/kind/kubeconfig`, never the user's.
+  - The objects (`objects.yaml`), each commented with what it shows: ClusterIP Services with named, unnamed and UDP
+    ports, dual-stack and IPv6-only; a headless StatefulSet's Service (endpoint names, SRV per port, PTR); a pod never
+    ready with and without `publishNotReadyAddresses`; a terminating pod; ExternalName to a name and to an address;
+    EndpointSlices made by hand (an endpoint `ready` true, absent and false, `hostname`, IPv6, FQDN); two namespaces,
+    one labelled; a Deployment for the churn. Every workload runs the pause image the kind node ships.
+  - The capture (`capture.sh`): on a fresh cluster, once. The API server by `curl` with the kubeconfig's client
+    certificate read into a directory removed at exit, so the bytes are as received (`kubectl get -o json` re-encodes;
+    a User-Agent that is not a browser's gets one line): lists, whole and by pages of two with their `continue`
+    tokens; a watch of each kind the server reads (namespaces, Services, EndpointSlices), with bookmarks, from the list's
+    version while the script adds, scales, relabels, patches and deletes; the churn (ten replicas, a rollout with
+    `maxSurge: 25%`, the slices watched); the errors: the 403 of a ServiceAccount without rights, the 401, the 410 of a
+    `continue` token after etcd compacted (HTTP status) and of a watch from a version the cache no longer holds
+    (HTTP 200, the Status in an ERROR event). Beside each `.json`, a `.txt` with its request line, status and content
+    type; a token is said, never kept; no certificate, key or kubeconfig is in a capture (a test reads every file for
+    them). CoreDNS by `dedens @127.0.0.1 -p 30053`, a `.txt` of the command line and the answer per name and type: each
+    object, its endpoints, SRV, PTR, pods, the apex, `dns-version`, unknown names, the state after the deletions.
+  - A recapture differs in uids, times, resource versions, addresses, serials, the order of equal records and round trip
+    times, and in nothing else: a changed shape is a changed Kubernetes or CoreDNS, and the tests of the steps that read
+    it say so.
+  Rejected: invented JSON or a mock API server (D161); `kubectl get -o json` and `-w` (re-encoded, no bookmarks, no
+  raw status); `kubectl proxy` or a port-forward (no UDP); a client pod asking CoreDNS from inside (a workload of ours
+  in the cluster, and `dedens` in an image); one Corefile for both minors (kubeadm's changes with the version); a
+  cluster of several nodes (nothing the server reads changes).

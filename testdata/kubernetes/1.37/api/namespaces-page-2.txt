@@ -1,0 +1,4 @@
+file: namespaces-page-2.json
+request: GET /api/v1/namespaces?limit=2&continue=eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6NzI4LCJzdGFydCI6Ii9kZWZhdWx0XHUwMDAwIn0
+status: 200
+content-type: application/json

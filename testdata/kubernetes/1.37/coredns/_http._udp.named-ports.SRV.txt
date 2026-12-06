@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 _http._udp.named-ports.labelled.svc.cluster.local SRV
+_http._udp.named-ports.labelled.svc.cluster.local. SRV  NXDOMAIN (no such name)  0.7 ms from 127.0.0.1:30053 over UDP
+authority
+  cluster.local.  30s  SOA  ns.dns.cluster.local. hostmaster.cluster.local. 1796548949 7200 1800 86400 30
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 90/183 bytes

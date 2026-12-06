@@ -1,0 +1,4 @@
+file: endpointslices-watch.json
+request: GET /apis/discovery.k8s.io/v1/endpointslices?watch=true&allowWatchBookmarks=true&resourceVersion=679&timeoutSeconds=60
+status: 200
+content-type: application/json

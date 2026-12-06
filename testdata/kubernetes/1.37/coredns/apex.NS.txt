@@ -1,0 +1,7 @@
+$ dedens @127.0.0.1 -p 30053 cluster.local NS
+cluster.local. NS  NOERROR  0.8 ms from 127.0.0.1:30053 over UDP
+answer
+  cluster.local.                           30s  NS  kube-dns.kube-system.svc.cluster.local.
+additional
+  kube-dns.kube-system.svc.cluster.local.  30s  A   10.96.0.10
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 54/173 bytes

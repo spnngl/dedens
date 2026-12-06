@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 fd00-10-244--7.labelled.pod.cluster.local AAAA
+fd00-10-244--7.labelled.pod.cluster.local. AAAA  NOERROR  0.8 ms from 127.0.0.1:30053 over UDP
+answer
+  fd00-10-244--7.labelled.pod.cluster.local.  30s  AAAA  fd00:10:244::7
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 82/151 bytes

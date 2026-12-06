@@ -1,0 +1,7 @@
+$ dedens @127.0.0.1 -p 30053 _http._tcp.terminating.labelled.svc.cluster.local SRV
+_http._tcp.terminating.labelled.svc.cluster.local. SRV  NOERROR  0.9 ms from 127.0.0.1:30053 over UDP
+answer
+  _http._tcp.terminating.labelled.svc.cluster.local.  30s  SRV  0 100 8080 going.terminating.labelled.svc.cluster.local.
+additional
+  going.terminating.labelled.svc.cluster.local.       30s  A    10.244.0.10
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 90/263 bytes

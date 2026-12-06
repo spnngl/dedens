@@ -1,0 +1,5 @@
+$ dedens @127.0.0.1 -p 30053 web.plain.svc.cluster.local A
+web.plain.svc.cluster.local. A  NOERROR  1.8 ms from 127.0.0.1:30053 over UDP
+answer
+  web.plain.svc.cluster.local.  30s  A  10.96.70.103
+authoritative · recursion unavailable · EDNS 1232 bytes · no server cookie · 68/111 bytes
