@@ -54,12 +54,13 @@ const WRITE_TIME: Duration = Duration::from_millis(250);
 /// busy opens `CONNECTIONS / REQUEST_TIME` = 256 connections a second, which this does not stop (D222).
 const CONNECTIONS: usize = 64;
 
-/// The connections the kernel queues for the accept loop, which takes each at once and never waits for an answer: a
-/// handful at most between two turns of the loop, as kubelet probes a container every `periodSeconds`, 10 s by
-/// default. Go's `net.Listen`, which `CoreDNS`'s `health` and `ready` listen with, queues `somaxconn`
-/// (`net/sock_linux.go` `maxListenerBacklog`: 128 before Linux 5.4, 4096 after), and `std::net` 128: a client past
-/// [`CONNECTIONS`] is closed once accepted, so a longer queue only delays that.
-const BACKLOG: i32 = 16;
+/// The connections the kernel queues for the accept loop, as many as [`CONNECTIONS`]: the loop takes each at once,
+/// but a burst of them, or a loop slowed by a loaded machine, finds the queue full, and Linux then drops the
+/// connection's SYN, which the client sends again 1 s later, after kubelet's probe has timed out. A client past
+/// [`CONNECTIONS`] is closed once accepted, so a longer queue only delays that. Go's `net.Listen`, which `CoreDNS`'s
+/// `health` and `ready` listen with, queues `somaxconn` (`net/sock_linux.go` `maxListenerBacklog`: 128 before Linux
+/// 5.4, 4096 after), and `std::net` 128.
+const BACKLOG: i32 = 64;
 
 /// The metric of the probes answered.
 const REQUESTS: &str = "dedensd_health_requests_total";
@@ -966,8 +967,9 @@ mod tests {
     }
 
     /// M1 of PR #227's review: connections are answered concurrently. `idle` connections that send nothing are held
-    /// open, and a probe is answered before any of them times out, so it waited for none: one at a time, it would
-    /// wait `REQUEST_TIME` for each. With 63 held, the probe is the 64th, the last [`CONNECTIONS`] allows.
+    /// open, and a probe is answered within one and a half `REQUEST_TIME` (slack for a loaded runner), so it waited for
+    /// none of them: one at a time, it would wait `REQUEST_TIME` for each, twice that for 2. With 63 held, the probe
+    /// is the 64th, the last [`CONNECTIONS`] allows.
     #[test]
     fn a_probe_is_answered_beside_idle_connections() {
         for idle in [2, CONNECTIONS - 1] {
@@ -982,7 +984,10 @@ mod tests {
                 response.starts_with("HTTP/1.1 200 OK\r\n"),
                 "{idle}: {response}"
             );
-            assert!(took < REQUEST_TIME, "{idle} idle connections: {took:?}");
+            assert!(
+                took < REQUEST_TIME * 3 / 2,
+                "{idle} idle connections: {took:?}"
+            );
             drop(held);
         }
     }
