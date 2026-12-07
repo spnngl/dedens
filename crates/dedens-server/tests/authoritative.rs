@@ -19,7 +19,7 @@ use crate::util::{decode, run, servers, wire};
 
 /// The zone file `file` of `testdata/zones`, loaded with `origin` as its apex, records without a TTL at 3600
 /// seconds, as dedensd loads them (D208), its `$INCLUDE` the mailboxes of RFC 1035 §5.3.
-fn load(file: &str, origin: &str) -> Arc<Zone> {
+pub(crate) fn load(file: &str, origin: &str) -> Arc<Zone> {
     let text =
         std::fs::read(dedens_testkit::path(&format!("zones/{file}"))).expect("the zone file");
     let source = Source {
