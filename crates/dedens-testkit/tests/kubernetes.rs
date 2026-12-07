@@ -263,6 +263,18 @@ fn each_object_answers_as_it_is() {
             ("db-0.db.A", "NOERROR"),
             ("nonexistent.A", "NXDOMAIN"),
             ("pod-name.A", "NOERROR"),
+            ("pod-name-mapped.A", "A  192.0.2.1"),
+            ("pod-name-mapped.AAAA", "no records"),
+            ("pod-name-endpoint.A", "A  192.0.2.1"),
+            ("pod-name-no-address.A", "NXDOMAIN"),
+            ("pod-name-unknown.ANY", "no records"),
+            (
+                "pod-name-unknown.SRV",
+                "0 100 0 192-0-2-1.labelled.pod.cluster.local.",
+            ),
+            ("pod.A", "no records"),
+            ("pod-namespace.A", "no records"),
+            ("nothing.svc.SOA", "no records"),
         ] {
             assert!(
                 answer(minor, stem).contains(wanted),
