@@ -16,8 +16,8 @@
 //!
 //! - `dedensd_authoritative_answers_total{kind}`: answers of the authoritative stage (D208), by where the way from
 //!   the name asked ends: `data`, `nodata`, `nxdomain`, `referral`, `yxdomain`, `synthesized` (the CNAME of a
-//!   DNAME asked for, or a cluster's answer for its pod and namespace names, D224) or `open` (a chain leaving the
-//!   zone); `unavailable` is the SERVFAIL of a secondary zone without a version (D215).
+//!   DNAME asked for) or `open` (a chain leaving the zone); `unavailable` is the SERVFAIL of a secondary zone without
+//!   a version (D215), `cluster` the answer of a Kubernetes cluster for its pod and namespace names (D224).
 //! - [`TRANSFERS_TOTAL`]`{type, outcome}`: zone transfers out (D214). This stage counts the requests it refuses
 //!   (`outcome=refused`: the transfer list denies the client, or the transport carries no stream), by `type`, `axfr` or
 //!   `ixfr`; the daemon counts the others, as it sends them.
@@ -148,6 +148,7 @@ pub(crate) struct Answers {
     synthesized: metrics::Counter,
     open: metrics::Counter,
     unavailable: metrics::Counter,
+    cluster: metrics::Counter,
     refused_axfr: metrics::Counter,
     refused_ixfr: metrics::Counter,
     notify_accepted: metrics::Counter,
@@ -167,7 +168,8 @@ impl Answers {
         metrics::describe_counter!(
             ANSWERS,
             "Answers of the authoritative stage, by kind: data, nodata, nxdomain, referral, yxdomain, synthesized, \
-             open, or unavailable (SERVFAIL for a zone without a version)."
+             open, unavailable (SERVFAIL for a zone without a version), or cluster (a Kubernetes cluster's pod and \
+             namespace names)."
         );
         metrics::describe_counter!(
             NOTIFIES,
@@ -182,6 +184,7 @@ impl Answers {
             synthesized: metrics::counter!(ANSWERS, "kind" => "synthesized"),
             open: metrics::counter!(ANSWERS, "kind" => "open"),
             unavailable: metrics::counter!(ANSWERS, "kind" => "unavailable"),
+            cluster: metrics::counter!(ANSWERS, "kind" => "cluster"),
             refused_axfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "axfr", "outcome" => "refused"),
             refused_ixfr: metrics::counter!(TRANSFERS_TOTAL, "type" => "ixfr", "outcome" => "refused"),
             notify_accepted: metrics::counter!(NOTIFIES, "outcome" => "accepted"),
@@ -202,6 +205,11 @@ impl Answers {
     /// Counts a SERVFAIL for a zone without a version (D215).
     pub(crate) fn unavailable(&self) {
         self.unavailable.increment(1);
+    }
+
+    /// Counts an answer of a cluster for its pod and namespace names (D224).
+    pub(crate) fn cluster(&self) {
+        self.cluster.increment(1);
     }
 
     /// A transfer request refused: an `ixfr` or an AXFR.
@@ -247,6 +255,12 @@ impl Answers {
         reason = "the same calls with and without the feature"
     )]
     pub(crate) const fn unavailable(&self) {}
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the same calls with and without the feature"
+    )]
+    pub(crate) const fn cluster(&self) {}
 
     #[expect(
         clippy::unused_self,

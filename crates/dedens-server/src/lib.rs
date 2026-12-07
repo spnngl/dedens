@@ -40,9 +40,9 @@ mod validate;
 mod zone_access;
 
 pub use access::{Access, Denial, Network, NetworkError};
-pub use authoritative::{Authoritative, Authority, Duplicate, Notified};
+pub use authoritative::{Authoritative, Authority, ClusterError, Duplicate, Notified};
 pub use budget::{Budget, BudgetError, Budgets, MAX_BUDGET, Slot, Spent};
-pub use cluster::Cluster;
+pub use cluster::{Cluster, Pods};
 pub use cookie::{Cookies, Secret, SecretError, Secrets, Standing};
 pub use forward::{Forward, OdohProxy, Server, Via};
 pub use metrics::TRANSFERS_TOTAL;

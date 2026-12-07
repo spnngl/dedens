@@ -1,7 +1,7 @@
 //! [`Zone`]: the checked content of one zone, immutable (D204).
 
 use dedens_proto::rdata::{RData, Soa};
-use dedens_proto::{Class, Name, Record, RecordType, Ttl};
+use dedens_proto::{Class, Name, Record, RecordType, Ttl, WireRdata};
 
 use crate::denial::Denial;
 use crate::keys::Keys;
@@ -19,6 +19,8 @@ pub struct Zone {
     pub(crate) class: Class,
     pub(crate) soa: Soa<'static>,
     pub(crate) soa_ttl: Ttl,
+    /// The SOA's RDATA as the apex holds it: what [`Zone::denial_soa`] borrows.
+    pub(crate) soa_rdata: WireRdata<'static>,
     pub(crate) nodes: Vec<(Name<'static>, Node)>,
     /// The key of each node's name, in the same order.
     pub(crate) keys: Keys,
@@ -50,6 +52,26 @@ impl Zone {
     #[must_use]
     pub const fn soa_ttl(&self) -> Ttl {
         self.soa_ttl
+    }
+
+    /// Whether the zone is signed: the SOA at its apex has signatures (RFC 4035 §2). A signed zone proves what it
+    /// denies, which a server answering a name from outside the zone cannot do.
+    #[must_use]
+    pub fn is_signed(&self) -> bool {
+        self.apex_node()
+            .is_some_and(|apex| apex.signatures(RecordType::SOA).is_some())
+    }
+
+    /// The SOA as a negative answer carries it: borrowed from the zone, its TTL the lower of its own and its
+    /// MINIMUM (RFC 2308 §3, §5).
+    #[must_use]
+    pub fn denial_soa(&self) -> Record<'_> {
+        Record {
+            name: self.apex.reborrow(),
+            class: self.class,
+            ttl: self.soa_ttl.min(Ttl::from_wire(self.soa.minimum)),
+            rdata: self.soa_rdata.reborrow(),
+        }
     }
 
     /// The node of `name`, if the zone has it: with a record, or as an empty non-terminal.

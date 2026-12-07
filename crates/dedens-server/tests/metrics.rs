@@ -8,7 +8,7 @@ use dedens_proto::edns::{Cookie, Edns, EdnsOption};
 use dedens_proto::{Flags, Message, Opcode, Question, RecordType, Transport};
 use dedens_server::{
     Access, Action, Allowance, Authoritative, Budget, Budgets, Clock, Cluster, Cookies, Denial,
-    Grant, Network, Pipeline, Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step,
+    Grant, Network, Pipeline, Pods, Rate, RateLimit, RateLimitConfig, Secret, Secrets, Stage, Step,
     Validating, ZoneAccess,
 };
 use dedens_testkit::dnssec::Captures;
@@ -83,17 +83,22 @@ pub(crate) fn counted(
 }
 
 /// `dedensd_authoritative_answers_total{kind}` counts the answers of the authoritative stage by kind (D208), the
-/// SERVFAIL of a zone without a version too (D215), a cluster's pod and namespace names as synthesized (D224); a
+/// SERVFAIL of a zone without a version too (D215), a cluster's pod and namespace names as `cluster` (D224); a
 /// query it passes on counts nothing.
 #[test]
 fn authoritative_answers_are_counted_by_kind() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let pipeline = metrics::with_local_recorder(&recorder, || {
-        let stage = Authoritative::new([crate::authoritative::example()])
+        let isi = crate::authoritative::load("rfc1035_isi.zone", "cluster.local");
+        let stage = Authoritative::new([crate::authoritative::example(), isi])
             .and_then(|stage| stage.with_unavailable([(dns("net"), ZoneAccess::default())]))
-            .expect("two apexes")
-            .with_cluster(&dns("example"), Arc::new(Cluster::new(["labelled"])));
+            .expect("three apexes")
+            .with_cluster(
+                &dns("cluster.local"),
+                Arc::new(Cluster::new(["labelled"], Pods::Insecure)),
+            )
+            .expect("an unsigned zone");
         Pipeline::new(vec![Stage::Authoritative(stage)])
     });
     let mut out = vec![0; 65535];
@@ -105,8 +110,8 @@ fn authoritative_answers_are_counted_by_kind() {
         ("www.a.example", RecordType::A),
         ("example.net", RecordType::A),
         ("example.org", RecordType::A),
-        ("10-0-0-1.labelled.pod.example", RecordType::A),
-        ("svc.example", RecordType::A),
+        ("10-0-0-1.labelled.pod.cluster.local", RecordType::A),
+        ("svc.cluster.local", RecordType::A),
     ] {
         let query = client_query(name, qtype, Flags::NONE, false);
         let _ = pipeline.query(
@@ -126,11 +131,11 @@ fn authoritative_answers_are_counted_by_kind() {
     assert_eq!(
         counted(&snapshotter, "dedensd_authoritative_answers_total", "kind"),
         kinds(&[
+            ("cluster", 2),
             ("data", 2),
             ("nodata", 1),
             ("nxdomain", 1),
             ("referral", 1),
-            ("synthesized", 2),
             ("unavailable", 1)
         ])
     );
