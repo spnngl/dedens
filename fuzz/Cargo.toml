@@ -26,6 +26,7 @@ dedens-dnscrypt = { path = "../crates/dedens-dnscrypt" }
 dedens-dnssec = { path = "../crates/dedens-dnssec", features = [
   "fetch-anchors",
 ] }
+dedens-kubernetes = { path = "../crates/dedens-kubernetes" }
 dedens-net = { path = "../crates/dedens-net", features = ["odoh", "dnscrypt"] }
 dedens-odoh = { path = "../crates/dedens-odoh" }
 dedens-plugins = { path = "../crates/dedens-plugins" }
@@ -43,9 +44,14 @@ hickory-proto = { version = "0.26.3", default-features = false, features = [
 ] }
 # The messages of `doh`; the same version as the workspace's (D82).
 http = "1.5.0"
+# The Kubernetes objects of `kubernetes_object`, read as kube-rs reads them; the same versions as the workspace's
+# (D223), the Kubernetes minor `.cargo/config.toml`'s.
+k8s-openapi = { version = "0.29.0", default-features = false }
 libfuzzer-sys = "0.4"
 # The randomness of `odoh` and `dnscrypt`; the same version as the workspace's (D78).
 rand_core = "0.10.1"
+serde = "1.0.229"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 # The responses of the captured resolutions, seeds of the smoke test (D188).
@@ -429,6 +435,13 @@ bench = false
 [[bin]]
 name = "parse_rdap"
 path = "fuzz_targets/parse_rdap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kubernetes_object"
+path = "fuzz_targets/kubernetes_object.rs"
 test = false
 doc = false
 bench = false

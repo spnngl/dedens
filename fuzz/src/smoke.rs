@@ -52,6 +52,7 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
     seeds.extend(command_lines());
     seeds.extend(stamps());
     seeds.extend(configs());
+    seeds.extend(kubernetes());
     // Trust anchors: the root's DS records as IANA publishes them (RFC 9718 §2.2).
     seeds.push((
         "root.ds".into(),
@@ -82,6 +83,26 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
         include_bytes!("../seeds/example.journal").to_vec(),
     ));
     seeds.sort();
+    seeds
+}
+
+/// The lists of the Kubernetes API server's captures (D220), both minors: every Service, `EndpointSlice` and Namespace
+/// of the cluster, the objects `kubernetes_object` reads (D223).
+fn kubernetes() -> Vec<(String, Vec<u8>)> {
+    let mut seeds = Vec::new();
+    for minor in ["1.35", "1.37"] {
+        let dir = root().join(format!("../testdata/kubernetes/{minor}/api"));
+        for name in [
+            "endpointslices",
+            "endpointslices-db",
+            "namespaces",
+            "services",
+        ] {
+            let path = dir.join(format!("{name}.json"));
+            let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            seeds.push((format!("kubernetes {minor} {name}"), bytes));
+        }
+    }
     seeds
 }
 
