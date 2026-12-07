@@ -1,13 +1,15 @@
 //! The pod and namespace names of a cluster domain (D224), answered as `CoreDNS` answers them with `pods insecure`
-//! (`plugin/kubernetes/kubernetes.go`, `findPods`; the Kubernetes DNS specification has no such names, its §3 lets
-//! an implementation add them): the cases of `CoreDNS`'s `handler_pod_insecure_test.go`, the answers captured from
-//! `CoreDNS` (D220), and each name form, AA, with the zone's SOA as a denial has it (RFC 2308 §2.2, §3).
+//! and `pods disabled` (`plugin/kubernetes/kubernetes.go`, `findPods`; the Kubernetes DNS specification has no such
+//! names, its §3 lets an implementation add them): the cases of `CoreDNS`'s `handler_pod_insecure_test.go` and
+//! `handler_pod_disabled_test.go`, the answers captured from `CoreDNS` (D220), and each name form, AA, with the
+//! zone's SOA as a denial has it (RFC 2308 §2.2, §3).
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
+use dedens_proto::edns::EdnsFlags;
 use dedens_proto::{Flags, Message, Rcode, RecordType, Transport};
-use dedens_server::{Authoritative, Cluster, Pipeline, Stage, Step};
+use dedens_server::{Authoritative, Cluster, ClusterError, Pipeline, Pods, Stage, Step};
 use dedens_testkit::dns;
 use dedens_testkit::kubernetes::{MINORS, Request, coredns};
 
@@ -22,12 +24,18 @@ fn zone() -> Arc<dedens_zone::Zone> {
     load("rfc1035_isi.zone", APEX)
 }
 
-/// An authoritative server for [`zone`], the domain of the cluster of `namespaces`.
-fn served(namespaces: &[&str]) -> Pipeline {
+/// An authoritative server for [`zone`], the domain of the cluster of `namespaces`, pods as `pods`.
+fn served_pods(namespaces: &[&str], pods: Pods) -> Pipeline {
     let stage = Authoritative::new([zone()])
         .expect("one zone")
-        .with_cluster(&dns(APEX), Arc::new(Cluster::new(namespaces)));
+        .with_cluster(&dns(APEX), Arc::new(Cluster::new(namespaces, pods)))
+        .expect("an unsigned zone");
     Pipeline::new(vec![Stage::Authoritative(stage)])
+}
+
+/// [`served_pods`] with `pods insecure`, the default.
+fn served(namespaces: &[&str]) -> Pipeline {
+    served_pods(namespaces, Pods::Insecure)
 }
 
 /// The reply of `pipeline` to the query for `name` and `qtype`, DO set as `dnssec`.
@@ -163,8 +171,8 @@ fn captured(text: &str) -> (&str, &str, &str, Vec<[String; 3]>, bool) {
                 fields[2].to_owned(),
                 fields[3..].join(" "),
             ]);
-        } else {
-            assert_eq!((section, fields[2]), ("authority", "SOA"), "{line}");
+        } else if section == "authority" {
+            assert_eq!(fields[2], "SOA", "{line}");
             soa = true;
         }
     }
@@ -172,10 +180,15 @@ fn captured(text: &str) -> (&str, &str, &str, Vec<[String; 3]>, bool) {
 }
 
 /// The names of the captured answers this step answers: pod names and the namespaces' own.
-const CAPTURED: [&str; 8] = [
+const CAPTURED: [&str; 13] = [
     "pod-name.A",
     "pod-name.AAAA",
     "pod-name-unknown.A",
+    "pod-name-mapped.A",
+    "pod-name-mapped.AAAA",
+    "pod-name-no-address.A",
+    "pod.A",
+    "pod-namespace.A",
     "pod-name-nonexistent-namespace.A",
     "nonexistent-namespace.A",
     "labelled.svc.A",
@@ -222,6 +235,48 @@ fn the_captured_core_dns_answers() {
                 .collect();
             assert_eq!(got, answer, "{what}");
             assert_eq!(authority == [SOA], soa, "{what}");
+        }
+    }
+}
+
+/// The captured answers D224 differs from, each with what `CoreDNS` said and what is said here: ANY and SRV of a pod
+/// name, an endpoint label below it, SOA of a name below the apex.
+#[test]
+fn the_differences_from_the_captured_core_dns_answers() {
+    let pipeline = served(&["labelled"]);
+    for minor in MINORS {
+        let answers = coredns(minor);
+        for (stem, rcode, records, ours) in [
+            (
+                "pod-name-unknown.ANY",
+                Rcode::NOERROR,
+                0,
+                (Rcode::NOERROR, 1),
+            ),
+            (
+                "pod-name-unknown.SRV",
+                Rcode::NOERROR,
+                1,
+                (Rcode::NOERROR, 0),
+            ),
+            (
+                "pod-name-endpoint.A",
+                Rcode::NOERROR,
+                1,
+                (Rcode::NXDOMAIN, 0),
+            ),
+            ("nothing.svc.SOA", Rcode::NOERROR, 0, (Rcode::NXDOMAIN, 0)),
+        ] {
+            let (_, text) = answers
+                .iter()
+                .find(|(captured, _)| captured == stem)
+                .expect("a captured answer");
+            let (name, qtype, said, answer, _) = captured(text);
+            let what = format!("{minor} {stem}");
+            assert_eq!(said, rcode.to_string(), "{what}");
+            assert_eq!(answer.len(), records, "{what}");
+            let reply = reply(&pipeline, name, qtype.parse().expect("a type"), false);
+            assert_eq!((reply.rcode(), reply.answer.len()), ours, "{what}");
         }
     }
 }
@@ -273,6 +328,17 @@ fn every_pod_name_form() {
         ("10-244-0-7.nothing.pod", RecordType::A, nxdomain, None),
         ("10-244-0.labelled.pod", RecordType::A, nxdomain, None),
         ("x.10-244-0-7.labelled.pod", RecordType::A, nxdomain, None),
+        (
+            "FD00--1.plain.pod",
+            RecordType::AAAA,
+            noerror,
+            Some("AAAA fd00::1"),
+        ),
+        // A label of bytes that are no hex digit or hyphen is no address, however `parse` reads it.
+        ("10.244.0.7.labelled.pod", RecordType::A, nxdomain, None),
+        ("--ffff-1.2.3.4.plain.pod", RecordType::A, nxdomain, None),
+        ("fe80--1%eth0.plain.pod", RecordType::AAAA, nxdomain, None),
+        ("fd000--1.plain.pod", RecordType::AAAA, nxdomain, None),
     ] {
         let name = format!("{name}.{APEX}");
         let answer = answer.map(|data| format!("{name}. 60 IN {data}"));
@@ -283,6 +349,37 @@ fn every_pod_name_form() {
             answer.as_slice(),
             &what,
         );
+    }
+}
+
+/// A name of a type that is no address, at a pod name, a namespace's and `pod.<zone>`: NODATA, the SOA alone, for
+/// every type (RFC 2308 §2.2).
+#[test]
+fn a_pod_name_has_no_data_but_its_address() {
+    let pipeline = served(&["labelled"]);
+    for qtype in [
+        RecordType::DS,
+        RecordType::NS,
+        RecordType::SOA,
+        RecordType::CNAME,
+        RecordType::SRV,
+        RecordType::MX,
+        RecordType::PTR,
+    ] {
+        for name in [
+            "10-244-0-7.labelled.pod.cluster.local",
+            "labelled.pod.cluster.local",
+            "pod.cluster.local",
+            "labelled.svc.cluster.local",
+            "svc.cluster.local",
+        ] {
+            assert_reply(
+                &reply(&pipeline, name, qtype, false),
+                Rcode::NOERROR,
+                &EMPTY,
+                &format!("{name} {qtype}"),
+            );
+        }
     }
 }
 
@@ -302,6 +399,11 @@ fn namespace_names_exist_where_the_zone_has_none() {
         ("nothing.svc.cluster.local", RecordType::A, Rcode::NXDOMAIN),
         (
             "web.labelled.svc.cluster.local",
+            RecordType::A,
+            Rcode::NXDOMAIN,
+        ),
+        (
+            "a.b.labelled.svc.cluster.local",
             RecordType::A,
             Rcode::NXDOMAIN,
         ),
@@ -329,23 +431,25 @@ fn namespace_names_exist_where_the_zone_has_none() {
     );
 }
 
-/// A zone without a cluster has no pod names; a cluster given for an apex no zone has changes nothing, and one
-/// given again replaces the one before.
+/// A zone without a cluster has no pod names; a cluster given again replaces the one before.
 #[test]
 fn a_zone_without_a_cluster_is_unaffected() {
     let plain = Pipeline::new(vec![Stage::Authoritative(
-        Authoritative::new([zone()])
-            .expect("one zone")
-            .with_cluster(
-                &dns("cluster.example"),
-                Arc::new(Cluster::new(["labelled"])),
-            ),
+        Authoritative::new([zone()]).expect("one zone"),
     )]);
     let replaced = Pipeline::new(vec![Stage::Authoritative(
         Authoritative::new([zone()])
             .expect("one zone")
-            .with_cluster(&dns(APEX), Arc::new(Cluster::new(["labelled"])))
-            .with_cluster(&dns(APEX), Arc::new(Cluster::new(["plain"]))),
+            .with_cluster(
+                &dns(APEX),
+                Arc::new(Cluster::new(["labelled"], Pods::Insecure)),
+            )
+            .expect("an unsigned zone")
+            .with_cluster(
+                &dns(APEX),
+                Arc::new(Cluster::new(["plain"], Pods::Insecure)),
+            )
+            .expect("an unsigned zone"),
     )]);
     for (pipeline, name, rcode) in [
         (
@@ -370,20 +474,87 @@ fn a_zone_without_a_cluster_is_unaffected() {
     }
 }
 
-/// The names of a cluster are not signed, even in a signed zone and for a client with DO (D224).
+/// A cluster is refused for an apex no zone has and for a signed zone, whose answers a cluster's names would
+/// leave unsigned and unproved (D224).
 #[test]
-fn a_cluster_answer_is_unsigned() {
+fn a_cluster_is_refused_where_it_cannot_answer() {
+    let cluster = || Arc::new(Cluster::new(["labelled"], Pods::Insecure));
+    let refused = |apex: &str| {
+        Authoritative::new([example(), zone()])
+            .expect("two zones")
+            .with_cluster(&dns(apex), cluster())
+            .err()
+    };
+    assert_eq!(
+        refused("cluster.example"),
+        Some(ClusterError::NoZone(dns("cluster.example")))
+    );
+    assert_eq!(
+        refused("example"),
+        Some(ClusterError::Signed(dns("example")))
+    );
+    assert_eq!(refused(APEX), None);
+}
+
+/// A signed zone answers a pod name as it does without the cluster, its proofs and signatures to a client with DO
+/// (D224): the NXDOMAIN of the zone, not a synthesized answer.
+#[test]
+fn a_signed_zone_answers_as_without_a_cluster() {
     let pipeline = Pipeline::new(vec![Stage::Authoritative(
-        Authoritative::new([example()])
-            .expect("one zone")
-            .with_cluster(&dns("example"), Arc::new(Cluster::new(["labelled"]))),
+        Authoritative::new([example()]).expect("one zone"),
     )]);
-    for (name, qtype) in [
-        ("10-244-0-7.labelled.pod.example", RecordType::A),
-        ("10-244-0-7.labelled.pod.example", RecordType::AAAA),
-        ("10-244-0-7.nothing.pod.example", RecordType::A),
+    for name in [
+        "10-244-0-7.labelled.pod.example",
+        "labelled.svc.example",
+        "svc.example",
+    ] {
+        let reply = reply(&pipeline, name, RecordType::A, true);
+        assert_eq!(reply.rcode(), Rcode::NXDOMAIN, "{name}");
+        let (answer, authority) = records(&reply);
+        assert!(answer.is_empty(), "{name}");
+        for rtype in [" SOA ", " NSEC ", " RRSIG "] {
+            assert!(
+                authority.iter().any(|record| record.contains(rtype)),
+                "{name} {rtype}: {authority:?}"
+            );
+        }
+    }
+}
+
+/// An unsigned zone answers a client with DO without signatures or proofs, the DO bit copied and no AD (RFC 4035
+/// §3.2.3: a server that does not validate does not set AD).
+#[test]
+fn a_cluster_answer_to_do_has_no_signatures() {
+    let pipeline = served(&["labelled"]);
+    for (name, qtype, rcode) in [
+        (
+            "10-244-0-7.labelled.pod.cluster.local",
+            RecordType::A,
+            Rcode::NOERROR,
+        ),
+        (
+            "10-244-0-7.labelled.pod.cluster.local",
+            RecordType::AAAA,
+            Rcode::NOERROR,
+        ),
+        (
+            "10-244-0-7.nothing.pod.cluster.local",
+            RecordType::A,
+            Rcode::NXDOMAIN,
+        ),
+        ("labelled.svc.cluster.local", RecordType::A, Rcode::NOERROR),
     ] {
         let reply = reply(&pipeline, name, qtype, true);
+        assert_eq!(reply.rcode(), rcode, "{name} {qtype}");
+        assert!(!reply.header.flags.contains(Flags::AD), "{name} {qtype}");
+        assert_eq!(
+            reply
+                .edns
+                .as_ref()
+                .map(|edns| edns.flags.contains(EdnsFlags::DO)),
+            Some(true),
+            "{name} {qtype}: DO copied"
+        );
         let (answer, authority) = records(&reply);
         assert!(
             answer
@@ -392,10 +563,46 @@ fn a_cluster_answer_is_unsigned() {
                 .all(|record| !record.contains(" RRSIG ") && !record.contains(" NSEC")),
             "{name} {qtype}: {answer:?} {authority:?}"
         );
-        assert_eq!(
-            authority.len(),
-            usize::from(answer.is_empty()),
-            "{name} {qtype}"
+    }
+}
+
+/// The cases of `CoreDNS`'s `handler_pod_disabled_test.go`, and the namespace names that `pods disabled` leaves as
+/// they were: every name below `pod.<zone>` is NXDOMAIN, an address or not, its namespace there or not (`findPods`
+/// has `podModeDisabled` answer `errNoItems`), where `pod.<zone>` and the services' names are the same.
+#[test]
+fn core_dns_pod_disabled_cases() {
+    let pipeline = served_pods(&["podns", "labelled"], Pods::Disabled);
+    let (noerror, nxdomain) = (Rcode::NOERROR, Rcode::NXDOMAIN);
+    for (name, qtype, rcode) in [
+        (
+            "10-240-0-1.podns.pod.cluster.local",
+            RecordType::A,
+            nxdomain,
+        ),
+        ("172-0-0-2.podns.pod.cluster.local", RecordType::A, nxdomain),
+        (
+            "fd00--1.podns.pod.cluster.local",
+            RecordType::AAAA,
+            nxdomain,
+        ),
+        (
+            "10-240-0-1.nothing.pod.cluster.local",
+            RecordType::A,
+            nxdomain,
+        ),
+        ("blah.podns.pod.cluster.local", RecordType::A, nxdomain),
+        ("podns.pod.cluster.local", RecordType::A, nxdomain),
+        ("nothing.pod.cluster.local", RecordType::A, nxdomain),
+        ("pod.cluster.local", RecordType::A, noerror),
+        ("svc.cluster.local", RecordType::A, noerror),
+        ("labelled.svc.cluster.local", RecordType::A, noerror),
+        ("nothing.svc.cluster.local", RecordType::A, nxdomain),
+    ] {
+        assert_reply(
+            &reply(&pipeline, name, qtype, false),
+            rcode,
+            &EMPTY,
+            &format!("{name} {qtype}"),
         );
     }
 }

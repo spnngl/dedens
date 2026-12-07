@@ -387,8 +387,9 @@ impl<'l> Builder<'l> {
         let denial = Denial::new(chain, &mut nodes, self.apex.label_count());
         let soa = find(&nodes, &keys, &self.apex).and_then(|(_, apex)| {
             let set = apex.rrset(RecordType::SOA)?;
-            match set.rdatas().first()?.data() {
-                RData::Soa(soa) => Some((soa.into_owned(), set.ttl())),
+            let rdata = set.rdatas().first()?;
+            match rdata.data() {
+                RData::Soa(soa) => Some((soa.into_owned(), set.ttl(), rdata.clone())),
                 _ => None,
             }
         });
@@ -401,7 +402,7 @@ impl<'l> Builder<'l> {
         if !has_ns {
             self.error(None, ErrorKind::NoApexNs);
         }
-        let (Some((soa, soa_ttl)), Some(class), true) =
+        let (Some((soa, soa_ttl, soa_rdata)), Some(class), true) =
             (soa, self.class, self.report.errors.is_empty())
         else {
             return Err(self.report);
@@ -422,6 +423,7 @@ impl<'l> Builder<'l> {
                 class,
                 soa,
                 soa_ttl,
+                soa_rdata,
                 nodes,
                 keys,
                 records: self.records,

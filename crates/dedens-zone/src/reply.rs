@@ -2,7 +2,7 @@
 
 use dedens_proto::edns::{Edns, EdnsFlags};
 use dedens_proto::rdata::RData;
-use dedens_proto::{EncodeError, Flags, Message, Name, Record, RecordType, Ttl, WireRdata};
+use dedens_proto::{EncodeError, Flags, Message, Name, Record, RecordType, WireRdata};
 
 use crate::answer::{Answer, End, Entry, Link, Match};
 use crate::denial::Proofs;
@@ -280,22 +280,27 @@ impl<'m> Out<'m> {
         }
     }
 
-    /// Adds the SOA, with the TTL of a negative answer: the lower of its own and its MINIMUM (RFC 2308 §3, §5),
-    /// then under DO its signatures with that TTL too.
+    /// Adds the SOA of [`Zone::denial_soa`], then under DO its signatures with its TTL too (RFC 2308 §3, §5).
     fn soa(self, out: &mut Vec<Record<'m>>) {
         let zone = self.zone;
-        let Some(apex) = zone.apex_node() else {
-            return;
-        };
-        let ttl = zone.soa_ttl().min(Ttl::from_wire(zone.soa().minimum));
-        let signatures = apex.signatures(RecordType::SOA).filter(|_| self.dnssec);
-        let sets = apex.rrset(RecordType::SOA).into_iter().chain(signatures);
-        out.extend(sets.flat_map(RrSet::rdatas).map(|rdata| Record {
-            name: zone.apex().reborrow(),
-            class: zone.class(),
-            ttl,
-            rdata: rdata.reborrow(),
-        }));
+        let soa = zone.denial_soa();
+        let ttl = soa.ttl;
+        out.push(soa);
+        let signatures = zone
+            .apex_node()
+            .and_then(|apex| apex.signatures(RecordType::SOA))
+            .filter(|_| self.dnssec);
+        out.extend(
+            signatures
+                .into_iter()
+                .flat_map(RrSet::rdatas)
+                .map(|rdata| Record {
+                    name: zone.apex().reborrow(),
+                    class: zone.class(),
+                    ttl,
+                    rdata: rdata.reborrow(),
+                }),
+        );
     }
 
     /// Adds the NSEC or NSEC3 records of `proofs`, each with its signatures.

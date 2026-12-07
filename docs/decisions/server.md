@@ -3747,31 +3747,65 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the k8s-openapi minor (above).
 - D224 (amends D208, D221) The pod and namespace names of a Kubernetes cluster domain: what the authoritative stage
   answers below `pod.<zone>` and for the namespaces' own names, which no version of the zone holds. The spec has
-  none (its §3 allows more); they are CoreDNS's with `pods insecure`, the default of kubeadm's and kind's Corefile
-  (`plugin/kubernetes` `kubernetes.go` `findPods`, `findServices`, `parse.go`, at D221's commit).
-  - `dedens_server::Cluster` (`cluster.rs`): the namespaces of one version of the cluster, compared without case;
-    `Authoritative::with_cluster(apex, Arc<Cluster>)` gives it to the zone of that apex (no such zone: unchanged), a
-    new version replacing it (amends D208; steps 06 and 08 fill and swap it). A stage without one searches nothing.
-  - Answered before the zone: `pod.<zone>` NODATA; `<ns>.pod.<zone>` NODATA, NXDOMAIN for a namespace that does not
-    exist; `<addr>.<ns>.pod.<zone>` the address `<addr>` writes: with three `-` and no `--` an IPv4 address with `.`
-    for `-`, else an IPv6 one with `:` for `-` (`fd00--0` and `fd00--` both `fd00::`), an IPv4-mapped one its IPv4
-    address (CoreDNS answers it A, Go's `To4`); A for IPv4 and AAAA for IPv6, to their type and ANY, NODATA to
-    another; NXDOMAIN when the namespace does not exist, the label writes no address, or the name is longer. Read
-    in place: no allocation.
+  none (its §3 allows more); they are CoreDNS's with `pods insecure` or `pods disabled`, `insecure` the default of
+  kubeadm's and kind's Corefile (`plugin/kubernetes` `kubernetes.go` `findPods`, `findServices`, `parse.go`, at
+  D221's commit).
+  - `dedens_server::Cluster` (`cluster.rs`): the namespaces of one version of the cluster, compared without case,
+    and its `Pods` mode; `Authoritative::with_cluster(apex, Arc<Cluster>)` gives it to the zone of that apex, a new
+    version replacing it (amends D208; steps 06 and 08 fill and swap it). It is an error where the names would
+    answer wrongly: `ClusterError::NoZone` when no zone has the apex (a cluster on a misspelled apex would be
+    silent), `ClusterError::Signed` when the zone is signed (`Zone::is_signed`: its apex SOA has signatures): the
+    names carry no signature and no NSEC or NSEC3 proof, which a validating resolver finds bogus (RFC 4035 §5),
+    so a signed zone answers them as it does without a cluster, from its own records. A stage without a cluster
+    searches nothing.
+  - Answered before the zone, with `pods insecure`: `pod.<zone>` NODATA; `<ns>.pod.<zone>` NODATA, NXDOMAIN for a
+    namespace that does not exist; `<addr>.<ns>.pod.<zone>` the address `<addr>` writes: only `[0-9A-Fa-f-]`
+    bytes (a `.`, `:` or `%` is refused though Rust's parser would read it), with three `-` and no `--` an IPv4
+    address with `.` for `-`, else an IPv6 one with `:` for `-` (`fd00--0` and `fd00--` both `fd00::`), an
+    IPv4-mapped one its IPv4 address (CoreDNS answers it A, Go's `To4`); A for IPv4 and AAAA for IPv6, to their type
+    and ANY, NODATA to another; NXDOMAIN when the namespace does not exist, the label writes no address, or the
+    name is longer. Read in place: no allocation.
+  - `pods disabled` (`Pods::Disabled`, CoreDNS's `findPods` with `podModeDisabled`, `handler_pod_disabled_test.go`):
+    `pod.<zone>` NODATA, every name below it NXDOMAIN, an address or not, `<ns>.pod.<zone>` too, its namespace
+    there or not; the namespace names of `svc` as above. The setting is the configuration's (step 08), default
+    `insecure` as CoreDNS's kubeadm Corefile and the plan have it; `disabled` is the opt-out.
+  - The threat of `insecure`: any `<addr>.<ns>.pod.<zone>` resolves to any `<addr>`, a name a client of the cluster
+    can have the server confirm for an address of its choosing: `169-254-169-254.<ns>.pod.cluster.local` is the
+    metadata service, `127-0-0-1.<ns>.pod.cluster.local` the loopback. An SSRF filter that trusts the cluster
+    domain (an allow-list of `*.svc.cluster.local` and `*.pod.cluster.local`, or one that resolves a name and
+    checks the address after a first check on the name) is bypassed, as are the rebinding exemptions of resolvers
+    (Unbound's `private-domain`, dnsmasq's `rebind-domain-ok`), which let a domain answer private addresses. Any
+    name under the cluster domain answers a private address by design (`svc` names do); the pod names answer
+    addresses of anyone's. `disabled` closes it; `insecure` is kept the default for the workloads that use pod
+    names, which kubeadm's Corefile enables.
+  - The zone must hold no name at or below `pod.<zone>`: such a name is answered by the cluster, the zone's record
+    unreachable, though AXFR and IXFR still send it. Step 08's generated zones hold none and refuse UPDATE (D216),
+    so a client cannot add one.
   - `svc.<zone>`, and `<ns>.svc.<zone>` of a namespace that exists: NODATA where the zone says NXDOMAIN (CoreDNS
     `findServices`), so no NXDOMAIN denies the Services below (RFC 8020 §2); the zone's answer otherwise.
   - The reply: AA; the record's owner the name asked, its TTL the SOA's minimum, the zone's TTL (D221); a denial
-    with the zone's SOA at min(its TTL, minimum) (RFC 2308 §3); not signed (a cluster's zone is not, D221); counted
-    `synthesized` by `dedensd_authoritative_answers_total`. AXFR and IXFR send the zone alone: these names are not
-    its records.
+    with the zone's SOA at min(its TTL, minimum) (RFC 2308 §3), `Zone::denial_soa`, borrowed, which the zone's own
+    denials use too (D206); not signed (a cluster's zone is not, above); counted `cluster` by
+    `dedensd_authoritative_answers_total` (a metric of their own: pod names are most of a cluster's queries, and
+    D208's `synthesized` is the zone's DNAME). AXFR and IXFR send the zone alone: these names are not its records.
   - Any address answers in a namespace that exists (`192-0-2-1.labelled.pod`, captured): `pods insecure` asks no
     pod list; `pods verified` is rejected by D221.
-  - Tests (`crates/dedens-server/tests/cluster.rs`): CoreDNS's `handler_pod_insecure_test.go` cases, the captured
-    answers of step 01 (D220) for the names of this decision, each name form, a zone without a cluster, a signed
-    zone. Each matches its capture but for the TTL, the zone's SOA minimum where CoreDNS has its 30 s.
+  - Tests (`crates/dedens-server/tests/cluster.rs`, `allocations.rs`): CoreDNS's `handler_pod_insecure_test.go` and
+    `handler_pod_disabled_test.go` cases, the captured answers of step 01 (D220) for the names of this decision, each
+    name form and refused label, each type at a pod name, a zone without a cluster, a cluster refused, a signed
+    zone answering as without one, the allocations of a pod answer, NODATA and NXDOMAIN. Each matches its capture
+    but for the TTL, the zone's SOA minimum where CoreDNS has its 30 s.
   - Differences from CoreDNS: a name one or two labels below `<addr>.<ns>.pod.<zone>` (`parse.go` reads them as an
     endpoint, or a port and protocol) is the pod's address there, NXDOMAIN here; SRV of a pod name is a record
     there (port 0, its target the name, `backend_lookup.go` `SRV`), NODATA here (docs/TODECIDE.md, "Pod names past
-    D224").
+    D224"); ANY at a pod name is NODATA there (capture `pod-name-unknown.ANY`), the pod's address here (RFC 8482
+    §4.2 allows either); SOA asked of a name below the apex is NODATA with the apex SOA there for every name
+    (capture `nothing.svc.SOA`), the zone's own answer here, NXDOMAIN for a name it has none of, as D221 has an SOA
+    at the apex alone.
+  - What the cluster does not resolve: a CNAME of the zone (an ExternalName Service's) to a name of the cluster is
+    not followed through it: the chain ends at the zone, `<addr>.<ns>.pod.<zone>` and an empty `<ns>.svc.<zone>`
+    end its answer as a CNAME alone. Recorded, not resolved: a chain through the cluster would make `Cluster` a
+    zone.
   - Rejected: the names as records of each version of the zone (a record per possible address cannot be held);
-    reverse names of pods (CoreDNS has none with `pods insecure`).
+    reverse names of pods (CoreDNS has none with `pods insecure`); signing a cluster's names (a key in the
+    cluster's version, and a proof for every possible address).

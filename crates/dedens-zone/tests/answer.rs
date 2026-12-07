@@ -1194,3 +1194,37 @@ fn s2_the_addresses_of_the_hosts_are_collected_only_up_to_the_size_of_the_respon
     // 15 hosts take 66 000 bytes: the first number of whole hosts over 65 535.
     assert_eq!(collected(&zone, MAX_MESSAGE_LEN), 3000);
 }
+
+// --- Zone::denial_soa, Zone::is_signed ---
+
+#[test]
+fn rfc2308_s3_the_soa_of_a_denial_has_the_lesser_of_its_ttl_and_its_minimum() {
+    let soa = |ttl: &str| {
+        zone(
+            "example.",
+            &format!(
+                "$ORIGIN example.\n$TTL 1h\n@ {ttl} SOA ns hostmaster 1 1d 2h 4w 10m\n@ NS ns\nns A 192.0.2.1\n"
+            ),
+        )
+    };
+    for (zone, ttl) in [(soa("2h"), 600), (soa("5"), 5)] {
+        let record = zone.denial_soa().to_string().replace('\t', " ");
+        assert_eq!(
+            record,
+            format!(
+                "example. {ttl} IN SOA ns.example. hostmaster.example. 1 86400 7200 2419200 600"
+            )
+        );
+        // The same record a name error has in its authority section.
+        assert_eq!(
+            ask(&zone, "nothing.example.", RecordType::A).authority,
+            [record]
+        );
+    }
+}
+
+#[test]
+fn a_zone_is_signed_when_its_apex_soa_has_signatures() {
+    assert!(zone("example.", &zone_file("rfc5155_appendix_a.zone")).is_signed());
+    assert!(!example("").is_signed());
+}

@@ -39,9 +39,9 @@ pub struct Authoritative {
     unavailable_access: Box<[ZoneAccess]>,
     /// The changes that led to the zone at the same index of `zones`, IXFR's answers (D214).
     histories: Box<[History]>,
-    /// The clusters whose domain is the apex of a zone, sorted by apex as `zones`: their pod and namespace names
-    /// (D224). Empty but for a Kubernetes zone.
-    clusters: Box<[(Name<'static>, Arc<Cluster>)]>,
+    /// The cluster whose domain is the apex of the zone at the same index of `zones`, if any: its pod and namespace
+    /// names (D224). None but for a Kubernetes zone.
+    clusters: Box<[Option<Arc<Cluster>>]>,
     answers: Answers,
 }
 
@@ -55,6 +55,25 @@ pub enum Authority<'a> {
     /// then the contents (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`); an UPDATE is refused, as for
     /// every secondary; a NOTIFY goes through its lists, to start a refresh (D217).
     Unavailable(&'a ZoneAccess),
+}
+
+/// What holds a name: the index of a zone in `zones`, or of a zone without a version in `unavailable`.
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    Zone(usize),
+    Unavailable(usize),
+}
+
+/// A cluster ([`Authoritative::with_cluster`]) that cannot be a zone's: its names would answer wrongly.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClusterError {
+    /// No zone of the stage has the apex: the cluster's names would be silently off.
+    #[error("no zone `{0}` to be the domain of a cluster")]
+    NoZone(Name<'static>),
+    /// The zone is signed: the cluster's answers carry no signatures and prove no denial, so a validating resolver
+    /// would find them bogus (RFC 4035 §5) (D224).
+    #[error("zone `{0}` is signed: a cluster's names cannot be")]
+    Signed(Name<'static>),
 }
 
 /// Two zones of [`Authoritative::new`] have the same apex: which answers would be a guess.
@@ -92,11 +111,11 @@ impl Authoritative {
         let (zones, access): (Vec<_>, Vec<_>) = zones.into_iter().unzip();
         Ok(Self {
             histories: vec![History::default(); zones.len()].into(),
+            clusters: vec![None; zones.len()].into(),
             zones: zones.into(),
             access: access.into(),
             unavailable: Box::default(),
             unavailable_access: Box::default(),
-            clusters: Box::default(),
             answers: Answers::new(),
         })
     }
@@ -151,21 +170,24 @@ impl Authoritative {
     }
 
     /// The same stage, the zone of apex `apex` the domain of `cluster`, whose pod and namespace names it answers
-    /// before the zone (D224); unchanged when no zone has that apex. A cluster given again for an apex replaces the
-    /// one before.
-    #[must_use]
-    pub fn with_cluster(mut self, apex: &Name<'_>, cluster: Arc<Cluster>) -> Self {
-        let Some(index) = self.apex(apex) else {
-            return self;
-        };
-        let apex = self.zones[index].apex();
-        let mut clusters = std::mem::take(&mut self.clusters).into_vec();
-        match clusters.binary_search_by(|(held, _)| held.cmp(apex)) {
-            Ok(at) => clusters[at].1 = cluster,
-            Err(at) => clusters.insert(at, (apex.clone(), cluster)),
+    /// before the zone (D224). A cluster given again for an apex replaces the one before.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterError::NoZone`] when no zone has that apex, [`ClusterError::Signed`] when the zone is signed.
+    pub fn with_cluster(
+        mut self,
+        apex: &Name<'_>,
+        cluster: Arc<Cluster>,
+    ) -> Result<Self, ClusterError> {
+        let index = self
+            .apex(apex)
+            .ok_or_else(|| ClusterError::NoZone(apex.clone().into_owned()))?;
+        if self.zones[index].is_signed() {
+            return Err(ClusterError::Signed(self.zones[index].apex().clone()));
         }
-        self.clusters = clusters.into();
-        self
+        self.clusters[index] = Some(cluster);
+        Ok(self)
     }
 
     /// The index in `zones` of the zone of apex `apex`.
@@ -193,7 +215,12 @@ impl Authoritative {
     #[must_use]
     pub fn access(&self, name: &Name<'_>) -> Option<Authority<'_>> {
         let mut buf = [0; MAX_NAME_LEN];
-        self.holder(name.to_wire(&mut buf), name.label_count())
+        Some(
+            match self.holder(name.to_wire(&mut buf), name.label_count())? {
+                Held::Zone(i) => Authority::Zone(&self.zones[i], &self.access[i]),
+                Held::Unavailable(i) => Authority::Unavailable(&self.unavailable_access[i]),
+            },
+        )
     }
 
     /// Whether a zone, with or without a version, holds `name`: this stage is the authority for it.
@@ -215,18 +242,17 @@ impl Authoritative {
 
     /// What holds the name `wire`, uncompressed, of `count` labels: the zone or the unavailable apex that is the
     /// longest it is at or below.
-    fn holder(&self, wire: &[u8], count: usize) -> Option<Authority<'_>> {
+    fn holder(&self, wire: &[u8], count: usize) -> Option<Held> {
         let zone = find(&self.zones, |zone| zone.apex(), wire, count);
         let unavailable = find(&self.unavailable, |apex| apex, wire, count);
-        let held = |i: usize| Authority::Zone(&self.zones[i], &self.access[i]);
         match (zone, unavailable) {
             (Some(zone), Some(i))
                 if self.zones[zone].apex().label_count() > self.unavailable[i].label_count() =>
             {
-                Some(held(zone))
+                Some(Held::Zone(zone))
             }
-            (_, Some(i)) => Some(Authority::Unavailable(&self.unavailable_access[i])),
-            (Some(zone), None) => Some(held(zone)),
+            (_, Some(i)) => Some(Held::Unavailable(i)),
+            (Some(zone), None) => Some(Held::Zone(zone)),
             (None, None) => None,
         }
     }
@@ -234,7 +260,7 @@ impl Authoritative {
     /// What answers `question`: what holds its name, but for a DS, which the parent zone holds (RFC 4035
     /// §3.1.4.1): what holds the name's parent when there is one, else the name's own. Knot and NSD search the
     /// zone for a DS the same way (`process_query.c:186-201`, `query.c:1497-1535`).
-    fn authority(&self, question: &Question<'_>) -> Option<Authority<'_>> {
+    fn authority(&self, question: &Question<'_>) -> Option<Held> {
         let mut buf = [0; MAX_NAME_LEN];
         let wire = question.name.to_wire(&mut buf);
         let count = question.name.label_count();
@@ -254,9 +280,9 @@ impl Authoritative {
     /// zone's passes on: the zone refuses any other name it is not the authority for.
     pub(crate) fn reply(&self, client: &Client<'_>, out: &mut [u8]) -> Option<Step> {
         let question = client.question.as_ref()?;
-        let zone = match self.authority(question)? {
-            Authority::Zone(zone, _) => zone,
-            Authority::Unavailable(_) => {
+        let at = match self.authority(question)? {
+            Held::Zone(at) => at,
+            Held::Unavailable(_) => {
                 if question.qclass != Class::IN && question.qclass != Class::ANY {
                     return None;
                 }
@@ -273,11 +299,13 @@ impl Authoritative {
                 );
             }
         };
+        let zone = &self.zones[at];
         if question.qclass != zone.class() && question.qclass != Class::ANY {
             return None;
         }
-        let said = self.cluster(zone).map_or(Said::Zone, |cluster| {
-            cluster.said(&question.name, zone.apex())
+        let said = self.clusters[at].as_deref().map_or(Said::Zone, |cluster| {
+            let depth = question.name.label_count() - zone.apex().label_count();
+            cluster.said(&question.name, depth)
         });
         if !matches!(said, Said::Zone | Said::Exists) {
             return Some(self.synthesized(client, question, zone, said, out));
@@ -297,19 +325,11 @@ impl Authoritative {
         )
     }
 
-    /// The cluster whose domain is the apex of `zone`, if any: no comparison for a stage without one.
-    fn cluster(&self, zone: &Zone) -> Option<&Cluster> {
-        let at = self
-            .clusters
-            .binary_search_by(|(apex, _)| apex.cmp(zone.apex()))
-            .ok()?;
-        Some(&self.clusters[at].1)
-    }
-
     /// The answer of `zone`'s cluster, `said` neither [`Said::Zone`] nor [`Said::Exists`], to `client` (D224): AA, the
     /// address of a pod name when the question asks its type or ANY, its owner the name asked and its TTL the
     /// SOA's minimum, the zone's TTL (D221); else NODATA or NXDOMAIN with the SOA as a denial of the zone has it
-    /// (RFC 2308 §2.2, §3). Unsigned: a cluster's zone is (D221).
+    /// ([`Zone::denial_soa`], RFC 2308 §2.2, §3). Unsigned: a cluster's zone is (D221), as [`Authoritative::with_cluster`]
+    /// checks.
     fn synthesized<'q>(
         &self,
         client: &Client<'q>,
@@ -318,7 +338,7 @@ impl Authoritative {
         said: Said,
         out: &mut [u8],
     ) -> Step {
-        self.answers.count(&End::Synthesized);
+        self.answers.cluster();
         let mut message = Message::default();
         let rcode = if said == Said::NxDomain {
             Rcode::NXDOMAIN
@@ -339,9 +359,7 @@ impl Authoritative {
                 .answer
                 .push(Record::new(owner, zone.class(), minimum, &rdata));
         } else {
-            let mut soa = zone.soa_record();
-            soa.ttl = zone.soa_ttl().min(minimum);
-            message.authority.push(soa);
+            message.authority.push(zone.denial_soa());
         }
         client
             .authoritative(message, rcode, out)
@@ -667,9 +685,9 @@ mod tests {
     /// What holds `name`: the apex of its zone, or `!` and the unavailable apex.
     fn held(stage: &Authoritative, name: &str, qtype: RecordType) -> Option<String> {
         let question = Question::new(name.parse().expect("a name"), qtype);
-        stage.authority(&question).map(|authority| match authority {
-            Authority::Zone(zone, _) => zone.apex().to_string(),
-            Authority::Unavailable(_) => "unavailable".to_owned(),
+        stage.authority(&question).map(|held| match held {
+            Held::Zone(at) => stage.zones[at].apex().to_string(),
+            Held::Unavailable(_) => "unavailable".to_owned(),
         })
     }
 
