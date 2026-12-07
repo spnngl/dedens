@@ -3,6 +3,7 @@
 
 mod access;
 mod authoritative;
+mod cluster;
 mod dnssec;
 #[cfg(feature = "metrics")]
 mod metrics;

@@ -9,11 +9,13 @@ use std::sync::Arc;
 use dedens_proto::edns::InfoCode;
 use dedens_proto::rdata::RData;
 use dedens_proto::{
-    Class, MAX_NAME_LEN, Message, Name, Query, Question, Rcode, RecordType, Serial, Transport,
+    Class, MAX_NAME_LEN, Message, Name, Query, Question, Rcode, Record, RecordType, Serial,
+    Transport, Ttl,
 };
-use dedens_zone::Zone;
+use dedens_zone::{End, Zone};
 
 use crate::Step;
+use crate::cluster::{Cluster, Said};
 use crate::metrics::Answers;
 use crate::pipeline::VerifiedKey;
 use crate::reply::Client;
@@ -37,6 +39,9 @@ pub struct Authoritative {
     unavailable_access: Box<[ZoneAccess]>,
     /// The changes that led to the zone at the same index of `zones`, IXFR's answers (D214).
     histories: Box<[History]>,
+    /// The clusters whose domain is the apex of a zone, sorted by apex as `zones`: their pod and namespace names
+    /// (D224). Empty but for a Kubernetes zone.
+    clusters: Box<[(Name<'static>, Arc<Cluster>)]>,
     answers: Answers,
 }
 
@@ -91,6 +96,7 @@ impl Authoritative {
             access: access.into(),
             unavailable: Box::default(),
             unavailable_access: Box::default(),
+            clusters: Box::default(),
             answers: Answers::new(),
         })
     }
@@ -141,6 +147,24 @@ impl Authoritative {
         if let Some(index) = self.apex(apex) {
             self.histories[index] = history;
         }
+        self
+    }
+
+    /// The same stage, the zone of apex `apex` the domain of `cluster`, whose pod and namespace names it answers
+    /// before the zone (D224); unchanged when no zone has that apex. A cluster given again for an apex replaces the
+    /// one before.
+    #[must_use]
+    pub fn with_cluster(mut self, apex: &Name<'_>, cluster: Arc<Cluster>) -> Self {
+        let Some(index) = self.apex(apex) else {
+            return self;
+        };
+        let apex = self.zones[index].apex();
+        let mut clusters = std::mem::take(&mut self.clusters).into_vec();
+        match clusters.binary_search_by(|(held, _)| held.cmp(apex)) {
+            Ok(at) => clusters[at].1 = cluster,
+            Err(at) => clusters.insert(at, (apex.clone(), cluster)),
+        }
+        self.clusters = clusters.into();
         self
     }
 
@@ -252,13 +276,76 @@ impl Authoritative {
         if question.qclass != zone.class() && question.qclass != Class::ANY {
             return None;
         }
+        let said = self.cluster(zone).map_or(Said::Zone, |cluster| {
+            cluster.said(&question.name, zone.apex())
+        });
+        if !matches!(said, Said::Zone | Said::Exists) {
+            return Some(self.synthesized(client, question, zone, said, out));
+        }
         let answer = zone.answer(question);
+        if said == Said::Exists
+            && answer.chain.is_empty()
+            && matches!(answer.end, End::NxDomain { .. })
+        {
+            return Some(self.synthesized(client, question, zone, Said::NoData, out));
+        }
         self.answers.count(&answer.end);
         Some(
             client
                 .zone(zone, &answer, out)
                 .map_or(Step::Drop, Step::Reply),
         )
+    }
+
+    /// The cluster whose domain is the apex of `zone`, if any: no comparison for a stage without one.
+    fn cluster(&self, zone: &Zone) -> Option<&Cluster> {
+        let at = self
+            .clusters
+            .binary_search_by(|(apex, _)| apex.cmp(zone.apex()))
+            .ok()?;
+        Some(&self.clusters[at].1)
+    }
+
+    /// The answer of `zone`'s cluster, `said` neither [`Said::Zone`] nor [`Said::Exists`], to `client` (D224): AA, the
+    /// address of a pod name when the question asks its type or ANY, its owner the name asked and its TTL the
+    /// SOA's minimum, the zone's TTL (D221); else NODATA or NXDOMAIN with the SOA as a denial of the zone has it
+    /// (RFC 2308 §2.2, §3). Unsigned: a cluster's zone is (D221).
+    fn synthesized<'q>(
+        &self,
+        client: &Client<'q>,
+        question: &Question<'q>,
+        zone: &Zone,
+        said: Said,
+        out: &mut [u8],
+    ) -> Step {
+        self.answers.count(&End::Synthesized);
+        let mut message = Message::default();
+        let rcode = if said == Said::NxDomain {
+            Rcode::NXDOMAIN
+        } else {
+            Rcode::NOERROR
+        };
+        let minimum = Ttl::from_wire(zone.soa().minimum);
+        let rdata = match (said, question.qtype) {
+            (Said::Address(IpAddr::V4(v4)), RecordType::A | RecordType::ANY) => Some(RData::A(v4)),
+            (Said::Address(IpAddr::V6(v6)), RecordType::AAAA | RecordType::ANY) => {
+                Some(RData::Aaaa(v6))
+            }
+            _ => None,
+        };
+        if let Some(rdata) = rdata {
+            let owner = question.name.clone();
+            message
+                .answer
+                .push(Record::new(owner, zone.class(), minimum, &rdata));
+        } else {
+            let mut soa = zone.soa_record();
+            soa.ttl = zone.soa_ttl().min(minimum);
+            message.authority.push(soa);
+        }
+        client
+            .authoritative(message, rcode, out)
+            .map_or(Step::Drop, Step::Reply)
     }
 }
 

@@ -36,7 +36,11 @@ zeroize.workspace = true
 [dev-dependencies]
 dedens-net.workspace = true
 dedens-roots.workspace = true
-dedens-testkit = { workspace = true, features = ["authoritative", "recursion"] }
+dedens-testkit = { workspace = true, features = [
+  "authoritative",
+  "kubernetes",
+  "recursion",
+] }
 metrics.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 stats_alloc.workspace = true

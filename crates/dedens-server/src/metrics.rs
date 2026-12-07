@@ -16,8 +16,8 @@
 //!
 //! - `dedensd_authoritative_answers_total{kind}`: answers of the authoritative stage (D208), by where the way from
 //!   the name asked ends: `data`, `nodata`, `nxdomain`, `referral`, `yxdomain`, `synthesized` (the CNAME of a
-//!   DNAME asked for) or `open` (a chain leaving the zone); `unavailable` is the SERVFAIL of a secondary zone without
-//!   a version (D215).
+//!   DNAME asked for, or a cluster's answer for its pod and namespace names, D224) or `open` (a chain leaving the
+//!   zone); `unavailable` is the SERVFAIL of a secondary zone without a version (D215).
 //! - [`TRANSFERS_TOTAL`]`{type, outcome}`: zone transfers out (D214). This stage counts the requests it refuses
 //!   (`outcome=refused`: the transfer list denies the client, or the transport carries no stream), by `type`, `axfr` or
 //!   `ixfr`; the daemon counts the others, as it sends them.

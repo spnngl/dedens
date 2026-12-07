@@ -2726,7 +2726,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     record after a refused one kept (a hole breaks the chain); one `Changeset` per RRset (RFC 1995 §4's sequence is
     per version); keeping a changeset over the limit alone and dropping the rest (the oldest of a chain is what
     goes first, NSD).
-- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217, D221) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
+- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217, D221, D224) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
   `authoritative` stage): `dedensd` answers the zones it is the authority for, from `dedens-zone`'s `Zone` (D204,
   D206), in the same pipeline as its other stages (the phase's choice 1: no second binary). The stage holds its
   zones as `Arc<Zone>` sorted by apex in canonical order (RFC 4034 §6.1), no apex twice (`Duplicate`); the zone of a
@@ -3529,7 +3529,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (choice 13); silence for a denied NOTIFY (§3.10 says ignore and log; REFUSED with EDE 18 tells the
     operator, as a denied transfer does); a queue of every target to one socket each without a zone bound (a reload
     of 10 000 zones with 16 targets would open 160 000 sockets).
-- D221 (amends D208) The records of a Kubernetes cluster domain (the Kubernetes phase): what a zone of the cluster
+- D221 (amends D208; amended by D224) The records of a Kubernetes cluster domain (the Kubernetes phase): what a zone of the cluster
   publishes for its Services and their endpoints, by the Kubernetes DNS-Based Service Discovery specification,
   version 1.1.0 (`kubernetes/dns` `docs/specification.md` at `618ea77a`, "the spec" below, `docs/rfc/list.md`), and
   CoreDNS's `kubernetes` plugin (`plugin/kubernetes`, `35bd9c3c4`) for what the spec leaves open.
@@ -3554,7 +3554,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - The apex: SOA `ns.dns.<zone>` `hostmaster.<zone>`, refresh 7200, retry 1800, expire 86400, minimum the TTL, its
     own TTL min(TTL, 300) (CoreDNS `SOA`, `backend_lookup.go`); NS `ns.dns.<zone>`, whose A and AAAA are the
     ClusterIPs of `dedensd`'s own Service (CoreDNS `ns.go`; how it is found, step 08). Pod and namespace names:
-    step 05.
+    D224.
   - _hostname_ (§2.1): the endpoint's `hostname`, else its address with `.` and `:` written `-` and a trailing `-`
     followed by `0` (CoreDNS `endpointHostname`), so every ready endpoint has a name.
   - _ready_ (§2.1): an endpoint of an EndpointSlice of the Service (label `kubernetes.io/service-name`) whose
@@ -3567,7 +3567,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (CoreDNS).
   - TTL: 5 s for every record but `dns-version` (CoreDNS `defaultTTL`), set per zone from 0 to 3600 (CoreDNS's
     bounds, `setup.go`); a denial's is the SOA's minimum, so the same (RFC 2308 §5).
-  - Beyond the spec (§3 allows more records): dedens publishes the spec's records alone; CoreDNS also answers the
+  - Beyond the spec (§3 allows more records): dedens publishes the spec's records alone, and the pod and namespace
+    names of D224; CoreDNS also answers the
     endpoint names of ClusterIP Services and their PTR, SRV at `<svc>.<ns>.svc.<zone>` with every port, and port
     labels without `_` (docs/TODECIDE.md, "Kubernetes names past the spec").
   - Tests: none in this step beyond `repo.rs`; steps 06 and 10 check each record against CoreDNS's captured answers
@@ -3744,3 +3745,33 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     for step 07 (README choice 2, revised), and parsing the same bytes twice buys nothing; typed `Deserialize` of the
     public objects (an invalid field would fail the whole list, where one object must go alone); a dev-dependency for
     the k8s-openapi minor (above).
+- D224 (amends D208, D221) The pod and namespace names of a Kubernetes cluster domain: what the authoritative stage
+  answers below `pod.<zone>` and for the namespaces' own names, which no version of the zone holds. The spec has
+  none (its §3 allows more); they are CoreDNS's with `pods insecure`, the default of kubeadm's and kind's Corefile
+  (`plugin/kubernetes` `kubernetes.go` `findPods`, `findServices`, `parse.go`, at D221's commit).
+  - `dedens_server::Cluster` (`cluster.rs`): the namespaces of one version of the cluster, compared without case;
+    `Authoritative::with_cluster(apex, Arc<Cluster>)` gives it to the zone of that apex (no such zone: unchanged), a
+    new version replacing it (amends D208; steps 06 and 08 fill and swap it). A stage without one searches nothing.
+  - Answered before the zone: `pod.<zone>` NODATA; `<ns>.pod.<zone>` NODATA, NXDOMAIN for a namespace that does not
+    exist; `<addr>.<ns>.pod.<zone>` the address `<addr>` writes: with three `-` and no `--` an IPv4 address with `.`
+    for `-`, else an IPv6 one with `:` for `-` (`fd00--0` and `fd00--` both `fd00::`), an IPv4-mapped one its IPv4
+    address (CoreDNS answers it A, Go's `To4`); A for IPv4 and AAAA for IPv6, to their type and ANY, NODATA to
+    another; NXDOMAIN when the namespace does not exist, the label writes no address, or the name is longer. Read
+    in place: no allocation.
+  - `svc.<zone>`, and `<ns>.svc.<zone>` of a namespace that exists: NODATA where the zone says NXDOMAIN (CoreDNS
+    `findServices`), so no NXDOMAIN denies the Services below (RFC 8020 §2); the zone's answer otherwise.
+  - The reply: AA; the record's owner the name asked, its TTL the SOA's minimum, the zone's TTL (D221); a denial
+    with the zone's SOA at min(its TTL, minimum) (RFC 2308 §3); not signed (a cluster's zone is not, D221); counted
+    `synthesized` by `dedensd_authoritative_answers_total`. AXFR and IXFR send the zone alone: these names are not
+    its records.
+  - Any address answers in a namespace that exists (`192-0-2-1.labelled.pod`, captured): `pods insecure` asks no
+    pod list; `pods verified` is rejected by D221.
+  - Tests (`crates/dedens-server/tests/cluster.rs`): CoreDNS's `handler_pod_insecure_test.go` cases, the captured
+    answers of step 01 (D220) for the names of this decision, each name form, a zone without a cluster, a signed
+    zone. Each matches its capture but for the TTL, the zone's SOA minimum where CoreDNS has its 30 s.
+  - Differences from CoreDNS: a name one or two labels below `<addr>.<ns>.pod.<zone>` (`parse.go` reads them as an
+    endpoint, or a port and protocol) is the pod's address there, NXDOMAIN here; SRV of a pod name is a record
+    there (port 0, its target the name, `backend_lookup.go` `SRV`), NODATA here (docs/TODECIDE.md, "Pod names past
+    D224").
+  - Rejected: the names as records of each version of the zone (a record per possible address cannot be held);
+    reverse names of pods (CoreDNS has none with `pods insecure`).
