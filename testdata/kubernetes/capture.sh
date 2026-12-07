@@ -201,6 +201,15 @@ ip="$(kubectl -n labelled get pod db-0 -o jsonpath='{.status.podIPs[1].ip}')"
 dns pod-name.AAAA "${ip//:/-}.labelled.pod.cluster.local" AAAA
 dns pod-name-unknown.A 192-0-2-1.labelled.pod.cluster.local A
 dns pod-name-nonexistent-namespace.A 192-0-2-1.nonexistent.pod.cluster.local A
+dns pod-name-mapped.A -- --ffff-c000-201.labelled.pod.cluster.local A
+dns pod-name-mapped.AAAA -- --ffff-c000-201.labelled.pod.cluster.local AAAA
+dns pod-name-unknown.ANY 192-0-2-1.labelled.pod.cluster.local ANY
+dns pod-name-unknown.SRV 192-0-2-1.labelled.pod.cluster.local SRV
+dns pod-name-endpoint.A x.192-0-2-1.labelled.pod.cluster.local A
+dns pod.A pod.cluster.local A
+dns pod-namespace.A labelled.pod.cluster.local A
+dns pod-name-no-address.A blah.labelled.pod.cluster.local A
+dns nothing.svc.SOA nothing.svc.cluster.local SOA
 
 # Watches on every resource the server reads, from the version of a list, while the objects change.
 namespaces_version="$(version_of "$out/api/namespaces.json")"
