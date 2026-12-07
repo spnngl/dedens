@@ -359,7 +359,7 @@ image:
 
 # The directories, from fuzz/, every fuzz target starts from: all of testdata/, whatever format the target reads,
 # with the seeds `fuzz-seeds` writes out.
-fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdata/odoh ../testdata/dnscrypt ../testdata/doh ../testdata/plugins ../testdata/rdap ../testdata/health target/seeds/coap target/seeds/command_lines target/seeds/stamps target/seeds/configs target/seeds/roots target/seeds/recursion target/seeds/journal target/seeds/transfer target/seeds/update"
+fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdata/odoh ../testdata/dnscrypt ../testdata/doh ../testdata/plugins ../testdata/rdap ../testdata/health target/seeds/coap target/seeds/command_lines target/seeds/stamps target/seeds/configs target/seeds/roots target/seeds/recursion target/seeds/journal target/seeds/transfer target/seeds/update target/seeds/kubernetes"
 
 # The CoAP datagrams of testdata/coap, kept there as hex lines, one to a file in fuzz/target/seeds/coap; the command
 # lines of fuzz/seeds/command_lines.txt, NUL between two arguments, in fuzz/target/seeds/command_lines; the stamps
@@ -373,15 +373,21 @@ fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdat
 # zone transfers and NOTIFY exchanges (D217) over TCP of testdata/authoritative/recordings, each message behind its
 # length in two octets, but the unsigned root's (D210), one to a file in fuzz/target/seeds/transfer, and the request
 # of each alone, over any transport, beside it (D214); the first request of each UPDATE recording there (D216), one to a file in
-# fuzz/target/seeds/update.
+# fuzz/target/seeds/update; the lists of Services, EndpointSlices and Namespaces of testdata/kubernetes/<minor>/api
+# (D223), each minor's in fuzz/target/seeds/kubernetes.
 # `seeds()` of fuzz/src/smoke.rs reads the same.
 [private]
 fuzz-seeds:
     #!/usr/bin/env bash
     set -euo pipefail
-    rm -rf fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update
-    mkdir -p fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update
+    rm -rf fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update fuzz/target/seeds/kubernetes
+    mkdir -p fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update fuzz/target/seeds/kubernetes
     cp fuzz/seeds/example.journal fuzz/target/seeds/journal/
+    for minor in 1.35 1.37; do
+        for name in endpointslices endpointslices-db namespaces services; do
+            cp "testdata/kubernetes/$minor/api/$name.json" "fuzz/target/seeds/kubernetes/$minor-$name.json"
+        done
+    done
     cp crates/dedens-dnssec/src/root.ds crates/dedens-roots/src/named.root crates/dedens-roots/tests/data/tlds.json \
         crates/dedens-dnssec/src/icannbundle.pem fuzz/seeds/root-5011.state fuzz/target/seeds/roots/
     perl -ne 'next if /^#/; my $hex = (split)[2]; open my $out, ">", "fuzz/target/seeds/coap/$." or die; print $out pack "H*", $hex' testdata/coap/*.txt

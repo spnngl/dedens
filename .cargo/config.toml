@@ -35,6 +35,13 @@ rustflags = [
 # crate adds these to `CFLAGS` and `TARGET_CFLAGS` (or `HOST_CFLAGS`) for the C of every crate built for the
 # target; a variable of the same name in the environment replaces them (cargo's `[env]`). `dedensd`'s
 # `tests/huge_pages.rs` fails if the define is lost.
+#
+# D223: the Kubernetes minor whose API k8s-openapi is built for, which its build script requires exactly one of (a
+# `v1_*` feature, or this variable, the same minor twice being one). `dedens-kubernetes`, a library, enables no
+# feature; this one value serves every build of the workspace and of `fuzz/` (`cargo doc` and `just rapx` included,
+# which build no dev-dependency), the oldest minor of `testdata/kubernetes/`. A crate that enables a `v1_*` feature
+# names this minor, or the build stops; the environment overrides it, to build for another.
 [env]
 CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
 CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
+K8S_OPENAPI_ENABLED_VERSION = "1.35"
