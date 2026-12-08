@@ -1,6 +1,6 @@
 //! Services, `EndpointSlices` and Namespaces (`core/v1`, `discovery/v1`) as k8s-openapi reads them, mapped: the fields
-//! of the records of D221 typed, names checked as RFC 1123 §2.1 labels the way Kubernetes writes them, an object failing
-//! a check refused whole and an endpoint or a port of a slice failing one dropped alone (D223).
+//! of the records of D221 typed, names checked as RFC 1123 §2.1 labels the way Kubernetes writes them, an object
+//! failing a check refused whole and an endpoint or a port of a slice failing one dropped alone (D223).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
@@ -175,8 +175,8 @@ fn services_of_every_kind_are_typed() {
 
 #[test]
 fn an_external_name_that_is_an_address_is_an_address_not_a_name() {
-    // D221 publishes nothing for it, where a name is a CNAME: told apart here, so that step 06 cannot make a CNAME of an
-    // address.
+    // D221 publishes nothing for it, where a name is a CNAME: told apart here, so that step 06 cannot make a CNAME of
+    // an address.
     let services: Vec<Service> = items("services");
     assert_eq!(
         service(&services, "labelled/external-name-address").kind(),
@@ -469,8 +469,80 @@ fn an_endpoint_with_a_bad_hostname_is_dropped_alone() {
     assert_eq!(addresses(&manual).len(), 2);
 }
 
-/// A port of a slice is checked here, the API checking only its name, protocol and uniqueness: `port: 0` is valid there.
-/// Dropped alone, the other port of the slice and its endpoints kept. A 1.35 capture changed.
+/// An address the API refuses for an endpoint (`ValidateEndpointIP`) drops its endpoint alone, whichever family: the
+/// unspecified address, loopback, link-local and link-local multicast, and the neighbours of each range kept. A 1.35
+/// capture changed.
+#[test]
+fn an_address_the_api_refuses_for_an_endpoint_drops_its_endpoint_alone() {
+    let bytes = body_of("1.35", "endpointslices");
+    for (from, manual, refused, kept) in [
+        (
+            "192.0.2.10",
+            "manual-ipv4",
+            [
+                "0.0.0.0",
+                "127.0.0.1",
+                "127.255.255.254",
+                "169.254.1.1",
+                "224.0.0.1",
+            ],
+            [
+                "126.255.255.255",
+                "128.0.0.1",
+                "169.253.0.1",
+                "169.255.0.1",
+                "224.0.1.1",
+            ],
+        ),
+        (
+            "2001:db8::10",
+            "manual-ipv6",
+            ["::", "::1", "fe80::1", "febf::1", "ff02::1"],
+            ["::2", "fec0::1", "ff03::1", "ff05::1", "2001:db8::10"],
+        ),
+    ] {
+        let from = format!("\"{from}\"");
+        for text in refused {
+            let slice = slice_of(&replace(&bytes, &from, &format!("\"{text}\"")), manual);
+            assert_eq!(slice.dropped(), [Invalid::Address], "{text}");
+        }
+        for text in kept {
+            let slice = slice_of(&replace(&bytes, &from, &format!("\"{text}\"")), manual);
+            assert_eq!(slice.dropped(), [], "{text}");
+        }
+    }
+    // The mapped form of an address of the range is no more one: `IsValidIP` and the strict text.
+    let slice = slice_of(
+        &replace(&bytes, "\"192.0.2.10\"", "\"::ffff:127.0.0.1\""),
+        "manual-ipv4",
+    );
+    assert_eq!(slice.dropped(), [Invalid::Address]);
+}
+
+/// An address of an FQDN slice is a name of two labels at least (`IsFullyQualifiedDomainName`), a trailing dot not
+/// counting: `backend` and `backend.` drop their endpoint, `a.b` and `a.b.` are kept.
+#[test]
+fn an_fqdn_address_of_one_label_drops_its_endpoint() {
+    let from = "\"addresses\":[\"backend.example.com\"]";
+    for (name, dropped) in [
+        ("backend", &[Invalid::Address][..]),
+        ("backend.", &[Invalid::Address]),
+        ("a.b", &[]),
+        ("a.b.", &[]),
+    ] {
+        let to = format!("\"addresses\":[\"{name}\"]");
+        let list = changed::<EndpointSlice>("endpointslices", from, &to);
+        let fqdn = list
+            .items()
+            .iter()
+            .find(|s| s.name() == "manual-fqdn")
+            .expect("the slice");
+        assert_eq!(fqdn.dropped(), dropped, "{name}");
+    }
+}
+
+/// A port of a slice is checked here, the API checking only its name, protocol and uniqueness: `port: 0` is valid
+/// there. Dropped alone, the other port of the slice and its endpoints kept. A 1.35 capture changed.
 #[test]
 fn a_slice_port_outside_1_to_65535_is_dropped_alone() {
     for port in ["0", "65536", "-1"] {
@@ -489,6 +561,51 @@ fn a_slice_port_outside_1_to_65535_is_dropped_alone() {
         assert_eq!(named.dropped(), [Invalid::Port], "{port}");
         assert_eq!(named.ports().len(), 1, "{port}: the other port is kept");
         assert_eq!(addresses(named).len(), 2, "{port}: the endpoints are kept");
+    }
+}
+
+/// SCTP is a protocol of a slice's port, and one absent is TCP, as the API defaults it. A 1.35 capture changed.
+#[test]
+fn a_slice_port_may_be_sctp_and_has_tcp_for_none() {
+    let from = "\"name\":\"dns\",\"protocol\":\"UDP\",\"port\":5300";
+    for (to, protocol) in [
+        (
+            "\"name\":\"dns\",\"protocol\":\"SCTP\",\"port\":5300",
+            Protocol::Sctp,
+        ),
+        ("\"name\":\"dns\",\"port\":5300", Protocol::Tcp),
+        (
+            "\"name\":\"dns\",\"protocol\":null,\"port\":5300",
+            Protocol::Tcp,
+        ),
+    ] {
+        let bytes = replace(&body_of("1.35", "endpointslices"), from, to);
+        let list = List::<EndpointSlice>::parse(&bytes).expect("a list");
+        let named = list
+            .items()
+            .iter()
+            .find(|s| s.name().starts_with("named-ports-"))
+            .expect("the slice");
+        assert_eq!(named.dropped(), [], "{to}");
+        let seen: Vec<_> = named
+            .ports()
+            .iter()
+            .map(|p| {
+                (
+                    p.name().map(Label::as_str),
+                    p.protocol(),
+                    p.number().map(NonZeroU16::get),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("http"), Protocol::Tcp, Some(8080)),
+                (Some("dns"), protocol, Some(5300))
+            ],
+            "{to}"
+        );
     }
 }
 
@@ -515,6 +632,21 @@ fn a_slice_port_with_a_bad_name_or_protocol_is_dropped_alone() {
             .flat_map(|s| s.dropped().iter().copied())
             .collect();
         assert_eq!(dropped, [why], "{to}");
+    }
+}
+
+/// A slice whose `addressType` is absent or `null`, a required field k8s-openapi reads as `""`, is refused whole.
+#[test]
+fn an_absent_address_type_refuses_the_slice() {
+    let from = "\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[\"192.0.2.10\"]";
+    let rest = "\"endpoints\":[{\"addresses\":[\"192.0.2.10\"]";
+    for to in [rest.to_owned(), format!("\"addressType\":null,{rest}")] {
+        let refusal = refused::<EndpointSlice>("endpointslices", from, &to);
+        assert_eq!(
+            (refusal.name(), refusal.reason()),
+            (Some("manual-ipv4"), Invalid::AddressType),
+            "{to}"
+        );
     }
 }
 
@@ -608,7 +740,9 @@ fn explicit_nulls_are_absent_fields() {
     assert!(endpoints.iter().all(|e| e.hostname().is_none()));
 }
 
-/// `null` for a list of a slice is an empty list: the slice is read, nothing is dropped.
+/// `null` for a list of a slice is an empty list: the slice is read, nothing is dropped; an endpoint whose `addresses`
+/// is `null` has none, which the API refuses: the endpoint is dropped. In 1.36 and after k8s-openapi types `endpoints`
+/// `Option<Vec<_>>`, so the `null` is `None` there: both shapes are read (`just check` runs this for each minor).
 #[test]
 fn null_lists_of_a_slice_are_empty() {
     let endpoints = r#"[{"addresses":["backend.example.com"],"conditions":{"ready":true}}]"#;
@@ -619,11 +753,13 @@ fn null_lists_of_a_slice_are_empty() {
         format!(r#""addressType":"FQDN","endpoints":{endpoints},"ports":{ports}"#)
     };
     let no_addresses = r#"[{"addresses":null,"conditions":{"ready":true}}]"#;
-    // What is left of the slice: its endpoints, the addresses of the first, its ports.
-    for (to, (found, addressed, ported)) in [
-        (with("null", ports), (0, 0, 1)),
-        (with(endpoints, "null"), (1, 1, 0)),
-        (with(no_addresses, ports), (1, 0, 1)),
+    let empty_addresses = r#"[{"addresses":[],"conditions":{"ready":true}}]"#;
+    // What is left of the slice: its endpoints, the addresses of the first, its ports, what was dropped.
+    for (to, (found, addressed, ported, dropped)) in [
+        (with("null", ports), (0, 0, 1, &[][..])),
+        (with(endpoints, "null"), (1, 1, 0, &[])),
+        (with(no_addresses, ports), (0, 0, 1, &[Invalid::Address])),
+        (with(empty_addresses, ports), (0, 0, 1, &[Invalid::Address])),
     ] {
         let list = changed::<EndpointSlice>("endpointslices", &from, &to);
         assert_eq!(list.refused(), [], "{to}");
@@ -641,7 +777,7 @@ fn null_lists_of_a_slice_are_empty() {
             (found, addressed, ported),
             "{to}"
         );
-        assert_eq!(fqdn.dropped(), [], "{to}");
+        assert_eq!(fqdn.dropped(), dropped, "{to}");
     }
 }
 
@@ -721,6 +857,34 @@ fn a_sloppy_cluster_ip_refuses_the_service() {
     }
 }
 
+/// A Service port whose `port` is absent, a required field k8s-openapi reads as `0`, refuses the Service.
+#[test]
+fn an_absent_service_port_number_refuses_the_service() {
+    let refusal = refused::<Service>("services", "\"port\":5432,", "");
+    assert_eq!(refusal.reason(), Invalid::Port);
+}
+
+/// Each check has its own label for a metric, one word of lowercase letters and `_`, not `Display`'s sentence.
+#[test]
+fn each_check_names_a_metric_label() {
+    let labels = [
+        (Invalid::Name, "name"),
+        (Invalid::Namespace, "namespace"),
+        (Invalid::ClusterIp, "cluster_ip"),
+        (Invalid::ExternalName, "external_name"),
+        (Invalid::Port, "port"),
+        (Invalid::PortName, "port_name"),
+        (Invalid::Protocol, "protocol"),
+        (Invalid::AddressType, "address_type"),
+        (Invalid::Address, "address"),
+        (Invalid::Hostname, "hostname"),
+        (Invalid::ServiceName, "service_name"),
+    ];
+    for (invalid, label) in labels {
+        assert_eq!(invalid.as_str(), label);
+    }
+}
+
 /// A refusal is one line whatever the object's name: escaped and cut, the name being unchecked.
 #[test]
 fn a_refusal_shows_a_name_escaped_and_cut() {
@@ -747,4 +911,6 @@ fn a_namespace_that_is_no_label_is_refused() {
         (refusal.namespace(), refusal.name(), refusal.reason()),
         (None, Some("Plain"), Invalid::Name)
     );
+    // No namespace to show: the name stands alone, not behind a `/`.
+    assert_eq!(refusal.to_string(), "Plain: name not a label");
 }

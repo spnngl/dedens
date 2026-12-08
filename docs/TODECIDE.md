@@ -448,8 +448,9 @@ Open questions, each with its proposed default. Once answered, record the outcom
   captures say a client reads it.
 - Sloppy `clusterIP` text (D223): the API accepts `010.0.0.1` and an IPv4-mapped address in `clusterIP(s)` before
   Kubernetes 1.36; dedens refuses the Service. CoreDNS reads a `clusterIP` with Go's `net.ParseIP` when it publishes
-  (`plugin/backend_lookup.go`, `plugin/kubernetes/ns.go`): not the leading zeros (Go 1.17+), the mapped form as IPv4. Default:
-  refused, counted; alternative: read as Go does if a cluster of 1.35 turns out to hold them. The slice half is
+  (`plugin/backend_lookup.go`, `plugin/kubernetes/ns.go`): not the leading zeros (Go 1.17+), the mapped form as
+  IPv4. Default: refused, counted; alternative: read as Go does if a cluster of 1.35 turns out to hold them. The
+  slice half is
   settled: CoreDNS reads a slice's addresses with `netip.ParseAddr` and keeps those whose `Is4`/`Is6` is the slice's
   `addressType` (`object/endpoint.go:125-133`), which refuses `010.0.0.1` and skips the mapped form in an `IPv4`
   slice, as dedens drops them.

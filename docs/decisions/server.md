@@ -3563,7 +3563,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     folds `publishNotReadyAddresses` into `ready` (Kubernetes `staging/src/k8s.io/endpointslice/utils.go`,
     `ready := service.Spec.PublishNotReadyAddresses || (serving && !terminating)`), so `serving` and
     `terminating` are not read; the fold is the controller's (`endpointslice-controller.k8s.io`), a manual or mirrored
-    slice carries its writer's `ready` alone, so `publishNotReadyAddresses` has no effect on it (D223). A slice of `addressType: FQDN` publishes nothing (CoreDNS).
+    slice carries its writer's `ready` alone, so `publishNotReadyAddresses` has no effect on it (D223). A slice of `addressType: FQDN` publishes nothing
+    (CoreDNS).
   - TTL: 5 s for every record but `dns-version` (CoreDNS `defaultTTL`), set per zone from 0 to 3600 (CoreDNS's
     bounds, `setup.go`); a denial's is the SOA's minimum, so the same (RFC 2308 §5).
   - Beyond the spec (§3 allows more records): dedens publishes the spec's records alone; CoreDNS also answers the
@@ -3666,21 +3667,30 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `[env]`, the oldest minor captured (D220), one value for every build of the workspace and of `fuzz/`. A
     dev-dependency with `v1_35` was rejected: `cargo doc` and `just rapx` build the library alone, without
     dev-dependencies, and would find no minor. A crate enabling a feature (step 07's `dedensd`) names the same minor,
-    the build stopping otherwise; the environment overrides the file to build for another. The fields read are in
-    every minor captured.
+    the build stopping otherwise; the environment overrides the file for the builds of no crate enabling one, and a
+    new minor changes the value and `dedensd`'s feature together. The file is found from the working directory, so a
+    build from outside the repository gets no minor until step 07 (as the linker settings, D150, D151). The fields
+    read are in every minor captured, but not in one shape: k8s-openapi types `EndpointSlice::endpoints` as `Vec` up
+    to 1.35 and as `Option<Vec>` from 1.36, which the library and the fuzz target read through the `Items` trait, one
+    code for both, and `just check` builds and tests the library and builds the fuzz crate for each minor captured
+    (`kubernetes-minors`: 1.35 and 1.37).
   - Boundary: public objects only after the checks the API server's own validation makes (`pkg/apis/core/validation`,
-    `pkg/apis/discovery/validation`), except where listed below: names, port names and hostnames RFC 1123 §2.1
-    labels as Kubernetes writes them (`IsDNS1123Label`: 63 bytes, lowercase); an ExternalName and an `FQDN` slice's
-    address domain names of such labels, a trailing dot allowed, an ExternalName that is an address
-    `ServiceKind::ExternalAddress` (D221 publishes nothing for it); `clusterIPs` addresses or `None` alone (else
-    `clusterIP`, CoreDNS `ToService`), read whatever the Service's `type`; an endpoint's addresses of its slice's
-    `addressType`; Service ports 1 to 65535 of TCP, UDP or SCTP; `conditions.ready` absent read as true (D221). A
+    `pkg/apis/discovery/validation`) on the fields mapped, except where listed below: names, port names and
+    hostnames RFC 1123 §2.1 labels as Kubernetes writes them (`IsDNS1123Label`: 63 bytes, lowercase); an
+    ExternalName domain names of such labels, a trailing dot allowed, an ExternalName that is an address
+    `ServiceKind::ExternalAddress` (D221 publishes nothing for it); an `FQDN` slice's address such a name of two
+    labels at least (`IsFullyQualifiedDomainName`); `clusterIPs` addresses or `None` alone (else `clusterIP`,
+    CoreDNS `ToService`), read whatever the Service's `type`; an endpoint has an address at least (`Endpoint::addresses`
+    is never empty), each of its slice's `addressType` and none of the API's refusals for an endpoint
+    (`ValidateEndpointIP`: unspecified, loopback, link-local, link-local multicast); Service ports 1 to 65535 of
+    TCP, UDP or SCTP, a slice port's protocol absent TCP; `conditions.ready` absent read as true (D221). A
     required field k8s-openapi finds absent or `null` is its type's default (`addressType` `""`, refused; a Service
     port `0`, refused), an optional one `null` is absent. Of the labels only `kubernetes.io/service-name` of an
     EndpointSlice is read.
   - Departures from the API's checks, each why: (1) an EndpointSlice's port number is not validated by the API
     (`validation.go` checks name, uniqueness and protocol only), so one outside 1 to 65535 is dropped; (2) an
-    address is parsed strictly (Rust's `Ipv4Addr` and `Ipv6Addr`, `IsValidIP` of `apimachinery/pkg/util/validation/ip.go`):
+    address is parsed strictly (Rust's `Ipv4Addr` and `Ipv6Addr`, `IsValidIP` of
+    `apimachinery/pkg/util/validation/ip.go`):
     before Kubernetes 1.36 the API accepts in an `IPv4` slice (`IsValidIPForLegacyField`, the feature gate
     `StrictIPCIDRValidation` off) leading-zero octets (`010.0.0.1`, which libc reads as octal: one text, two
     addresses) and IPv4-mapped text (`::ffff:10.0.0.1`), and an `IPv6` slice never takes the mapped form; neither is
@@ -3688,10 +3698,16 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     at); (3) the label rule is lowercase only and 63 bytes, which the API's `IsDNS1123Subdomain` does not cap per
     label for an ExternalName (`validation.go`), a longer label is refused; (4) an unknown Service `type` is read by
     its `clusterIPs`, the API's types being its own to add.
+  - Not repeated here, each why: the uniqueness of port names, and of port numbers and protocols, in a Service or a
+    slice, and of a slice's endpoints' addresses (this crate maps one object at a time; step 06, which holds them
+    together, deduplicates the records it makes); the counts (endpoints 1000, addresses 100, ports, `clusterIPs`: the
+    memory bounds given up below); `IsDNS1035Label` for a Service's name (the 1123 label read is a superset: the
+    object is kept, a name starting with a digit published); the rest of the API's fields, unread.
   - Refusal is as narrow as the field it concerns: per endpoint, a step coarser than CoreDNS, whose `endpoint.go`
     skips a bad address and keeps the rest of the endpoint (the addresses of an endpoint being one pod's). An
     EndpointSlice port outside 1 to 65535, of a bad name or protocol drops that port; an endpoint whose address does
-    not parse as its slice's `addressType`, or whose hostname is no label, drops that endpoint; both go to
+    not parse as its slice's `addressType`, is one the API refuses for an endpoint, or is absent, or whose hostname
+    is no label, drops that endpoint; both go to
     `EndpointSlice::dropped`, an `Invalid` for each, for the caller to count. `dropped` describes the version it is
     read from, not the event: a gauge per slice, or counted when it changes, since an update or a relist repeats a
     bad endpoint it did not change. What makes the object meaningless refuses it whole: its name, namespace, the
@@ -3700,7 +3716,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     alike) and the `Invalid` to count by; its `Display` escapes and cuts what it quotes at 253 bytes, the text being
     the API's. The object's `resourceVersion` is not read: the watcher resumes from it, the mirror keys by name.
   - Memory, accepted (user, 2026-12-07): kube-rs reads a watch line of any length (`LinesCodec::new()`,
-    `kube-client/src/client/mod.rs:364`) and a list body whole, and k8s-openapi holds every field and label of an
+    `kube-client/src/client/mod.rs:364-367`) and a list body whole, and k8s-openapi holds every field and label of an
     object. The API server is reached over TLS checked against the cluster's CA (step 07): what it sends is bounded
     by what it stores (etcd's value limit, 1.5 MiB of protobuf by default, and its JSON can be longer), not by
     dedens. Given up against this decision's first design (PR #230's own parser): a watch line capped at 3 MiB, the
@@ -3712,15 +3728,18 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - For step 06: Services and EndpointSlices are selected server-side with `labelSelector` as CoreDNS does (its
     `fieldSelector` is for Pods only), from `labels`; `namespace_labels` is a `labelSelector` on the Namespace watch,
     joined to the objects by namespace in step 06, so the objects keep no labels but `service-name`; an endpoint's
-    `addresses` have the first address only used, as Kubernetes sets one per endpoint (issue 106267);
+    `addresses` have the first address only used, as Kubernetes sets one per endpoint (issue 106267), and the
+    records are deduplicated (a slice may repeat an address or a port the API's uniqueness would refuse);
     `publishNotReadyAddresses` is folded by the API's controller only for slices it manages
     (`endpointslice-controller.k8s.io`), not for a manual or mirrored one (D221).
   - Fuzzed: `kubernetes_object` reads arbitrary bytes with k8s-openapi as each type and as a list of each, then maps
-    them, checking that each endpoint and port of a slice is kept or counted and a refusal is shown on one line;
-    seeded with the lists of both minors' captures, with a dictionary.
+    them, checking that each endpoint and port of a slice is kept or counted, that each kept address is of its
+    slice's type and allowed, and that a refusal is shown on one line; seeded with the lists of both minors'
+    captures, with a dictionary.
   - Tests: every object of every capture of both minors, list and watch, mapped with none refused; the expected
     objects typed (dual-stack, ExternalName, an FQDN slice, `ready` absent, hostnames); each refusal and drop reached
-    by a capture changed; explicit `null`s (`crates/dedens-kubernetes/tests/`).
+    by a capture changed, the ranges of `ValidateEndpointIP` of both families, SCTP and an absent protocol, an absent
+    `addressType` and port; explicit `null`s (`crates/dedens-kubernetes/tests/`).
   - Rejected: our own JSON parser (PR #230's first design, two reviews passed): kube-rs reads the API with its types
     for step 07 (README choice 2, revised), and parsing the same bytes twice buys nothing; typed `Deserialize` of the
     public objects (an invalid field would fail the whole list, where one object must go alone); a dev-dependency for

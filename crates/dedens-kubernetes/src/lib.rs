@@ -9,6 +9,6 @@
 mod object;
 
 pub use object::{
-    Endpoint, EndpointPort, EndpointSlice, Endpoints, Invalid, Label, LabelError, Namespace,
+    Endpoint, EndpointPort, EndpointSlice, Endpoints, Invalid, Items, Label, LabelError, Namespace,
     Protocol, Refusal, Service, ServiceKind, ServicePort,
 };
