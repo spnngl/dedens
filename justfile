@@ -24,6 +24,8 @@ container := env("DEDENS_CONTAINER", "docker")
 kind_version := "v0.33.0"
 kind_node_1_35 := "kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0"
 kind_node_1_37 := "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+# The Kubernetes minors of testdata/kubernetes/, oldest first: `MINORS` of dedens-testkit's `kubernetes` module. Change both.
+kubernetes_minors := "1.35 1.37"
 kind := env("DEDENS_KIND", "kind")
 kind_kubeconfig := "target/kind/kubeconfig"
 # The nfpm image of `just packages` (D156).
@@ -40,7 +42,7 @@ toolchains:
     rustup toolchain install {{ nightly }} --profile minimal --component rustfmt,rust-src
 
 # The gate of every change: format, spelling, unused dependencies, lint, docs, tests.
-check: (rustfmt "--check")
+check: (rustfmt "--check") && kubernetes-minors
     taplo fmt --check
     typos
     cargo shear --locked --deny-warnings
@@ -51,6 +53,21 @@ check: (rustfmt "--check")
     cargo test --workspace --all-features --doc
     cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
     cargo test --manifest-path fuzz/Cargo.toml --lib
+
+# D223: dedens-kubernetes, its tests and the fuzz crate build and pass for every Kubernetes minor captured, as
+# `.cargo/config.toml`'s `K8S_OPENAPI_ENABLED_VERSION` is the oldest only and k8s-openapi's types differ between minors.
+# The library gets a target directory per minor, so none rebuilds k8s-openapi for the next; the fuzz crate, whose
+# dependencies are many, its own as it is, rebuilding only k8s-openapi and what reads it. Part of `just check`.
+[private]
+kubernetes-minors:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for minor in {{ kubernetes_minors }}; do
+        export K8S_OPENAPI_ENABLED_VERSION="$minor"
+        CARGO_TARGET_DIR="target/kubernetes-$minor" cargo check -p dedens-kubernetes --all-targets
+        CARGO_TARGET_DIR="target/kubernetes-$minor" cargo test -p dedens-kubernetes
+        cargo check --manifest-path fuzz/Cargo.toml --all-targets
+    done
 
 # Format Rust (pinned nightly rustfmt) and TOML.
 fmt: rustfmt
@@ -383,7 +400,7 @@ fuzz-seeds:
     rm -rf fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update fuzz/target/seeds/kubernetes
     mkdir -p fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update fuzz/target/seeds/kubernetes
     cp fuzz/seeds/example.journal fuzz/target/seeds/journal/
-    for minor in 1.35 1.37; do
+    for minor in {{ kubernetes_minors }}; do
         for name in endpointslices endpointslices-db namespaces services; do
             cp "testdata/kubernetes/$minor/api/$name.json" "fuzz/target/seeds/kubernetes/$minor-$name.json"
         done

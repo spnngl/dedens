@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use dedens_testkit::authoritative::{Peer, Recording, Transport};
+use dedens_testkit::kubernetes::MINORS;
 use dedens_testkit::recursion::Resolution;
 
 use crate::{Entry, TARGETS};
@@ -90,7 +91,7 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
 /// of the cluster, the objects `kubernetes_object` reads (D223).
 fn kubernetes() -> Vec<(String, Vec<u8>)> {
     let mut seeds = Vec::new();
-    for minor in ["1.35", "1.37"] {
+    for minor in MINORS {
         let dir = root().join(format!("../testdata/kubernetes/{minor}/api"));
         for name in [
             "endpointslices",

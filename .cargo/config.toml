@@ -40,7 +40,9 @@ rustflags = [
 # `v1_*` feature, or this variable, the same minor twice being one). `dedens-kubernetes`, a library, enables no
 # feature; this one value serves every build of the workspace and of `fuzz/` (`cargo doc` and `just rapx` included,
 # which build no dev-dependency), the oldest minor of `testdata/kubernetes/`. A crate that enables a `v1_*` feature
-# names this minor, or the build stops; the environment overrides it, to build for another.
+# names this minor, or the build stops; the environment overrides it for the builds of no crate enabling one, and a
+# new minor changes this value and `dedensd`'s feature together. Found from the working directory: a build from outside
+# the repository gets no minor until step 07 (as the linker settings, D150, D151). `just check` builds each minor.
 [env]
 CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
 CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"

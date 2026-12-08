@@ -4,18 +4,22 @@
 //! or `null` is its type's default here (an empty `addressType`, a Service port `0`), and an optional one `null` is
 //! absent.
 //!
-//! The checks are the API server's own validation (`kubernetes` at `1b2171b110b`, `pkg/apis/core/validation`,
-//! `pkg/apis/discovery/validation`) made again at the boundary, except where listed here. Names and port names are
-//! RFC 1123 §2.1 labels as Kubernetes writes them (`IsDNS1123Label`: lowercase letters, digits and `-`, 63 bytes at
-//! most); an `ExternalName` and an address of an `FQDN` slice are domain names of such labels (`IsDNS1123Subdomain`, a
-//! trailing dot allowed); an address is one of the slice's `addressType`; a port is 1 to 65535 of TCP, UDP or SCTP.
+//! The checks are the API server's own validation of the fields mapped (`kubernetes` at `1b2171b110b`,
+//! `pkg/apis/core/validation`, `pkg/apis/discovery/validation`) made again at the boundary, except where listed here.
+//! Names and port names are RFC 1123 §2.1 labels as Kubernetes writes them (`IsDNS1123Label`: lowercase letters,
+//! digits and `-`, 63 bytes at most); an `ExternalName` is a domain name of such labels (`IsDNS1123Subdomain`, a
+//! trailing dot allowed), an address of an `FQDN` slice one of at least two labels (`IsFullyQualifiedDomainName`); an
+//! address is one of the slice's `addressType` that is none of the API's refusals for an endpoint
+//! (`ValidateEndpointIP`: unspecified, loopback, link-local, link-local multicast), and an endpoint has one at least; a
+//! port is 1 to 65535 of TCP, UDP or SCTP.
 //!
 //! What a failed check costs is what the field affects, per endpoint: a step coarser than `CoreDNS`
 //! (`plugin/kubernetes/object/endpoint.go`, `endpointSliceToEndpoints`), which skips a bad address and keeps the rest
 //! of the endpoint:
 //!
-//! - an endpoint whose address is not of the slice's `addressType`, or whose hostname is not a label, and a slice port
-//!   whose number, name or protocol fails, are dropped alone, each counted in [`EndpointSlice::dropped`];
+//! - an endpoint without an address, one whose address is not of the slice's `addressType` or is one the API refuses
+//!   for an endpoint, or whose hostname is not a label, and a slice port whose number, name or protocol fails, are
+//!   dropped alone, each counted in [`EndpointSlice::dropped`];
 //! - an object whose name, namespace or `kubernetes.io/service-name` label fails, a slice of an unknown `addressType`,
 //!   and a Service whose `clusterIPs`, `externalName` or ports fail, mean nothing: the object is refused whole
 //!   ([`Refusal`]).
@@ -34,6 +38,16 @@
 //! - **Labels are lowercase only**, as `IsDNS1123Label`, and an `ExternalName`'s labels are bounded to 63 bytes
 //!   where `IsDNS1123Subdomain` bounds only the whole name (`core/validation/validation.go:6723-6725`).
 //! - **An unknown Service `type`** is read by its `clusterIPs`, as `CoreDNS` does, not refused.
+//!
+//! Not repeated here, each why:
+//!
+//! - **Uniqueness** of a port's name, and of a port's number and protocol, in a Service or a slice
+//!   (`discovery/validation`, `validateServicePort`): this crate maps one object at a time, and step 06, which holds
+//!   the objects together, deduplicates the records it makes of them.
+//! - **The counts**: 100 addresses an endpoint, and the other limits of the API, are bounds on memory, which D223
+//!   accepts leaving to the API server.
+//! - **A Service's name as an `IsDNS1035Label`** (a letter first, unless the API's `RelaxedServiceNameValidation` is
+//!   on): the check here is the RFC 1123 label, the relaxed superset, which names a Service the API once accepted.
 //!
 //! Of the labels of an object only `kubernetes.io/service-name` is read: step 06 selects by label on the server
 //! (`labelSelector`), where `CoreDNS` selects too (D223).
@@ -93,8 +107,10 @@ impl Refusal {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        shown(f, self.namespace.as_deref().unwrap_or(""))?;
-        f.write_str("/")?;
+        if let Some(namespace) = self.namespace.as_deref() {
+            shown(f, namespace)?;
+            f.write_str("/")?;
+        }
         shown(f, self.name.as_deref().unwrap_or(""))?;
         write!(f, ": {}", self.reason)
     }
@@ -143,8 +159,10 @@ pub enum Invalid {
     /// The slice's `addressType` is none of `IPv4`, `IPv6` and `FQDN`.
     #[error("unknown address type")]
     AddressType,
-    /// An endpoint's address is not of the slice's address type, as strict text: the endpoint is dropped.
-    #[error("address not of the slice's type")]
+    /// An endpoint has no address, or one that is not of the slice's address type as strict text, or one the API
+    /// refuses for an endpoint (`ValidateEndpointIP`: unspecified, loopback, link-local, link-local multicast; an
+    /// `FQDN` of one label): the endpoint is dropped.
+    #[error("address missing, not of the slice's type or not allowed")]
     Address,
     /// An endpoint's hostname is not a label: the endpoint is dropped.
     #[error("hostname not a label")]
@@ -152,6 +170,27 @@ pub enum Invalid {
     /// The slice's `kubernetes.io/service-name` label is not a label.
     #[error("service name not a label")]
     ServiceName,
+}
+
+impl Invalid {
+    /// The check's name, for a metric label: lowercase letters and `_`, one per variant, which `Display` is not (it is
+    /// a sentence).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Namespace => "namespace",
+            Self::ClusterIp => "cluster_ip",
+            Self::ExternalName => "external_name",
+            Self::Port => "port",
+            Self::PortName => "port_name",
+            Self::Protocol => "protocol",
+            Self::AddressType => "address_type",
+            Self::Address => "address",
+            Self::Hostname => "hostname",
+            Self::ServiceName => "service_name",
+        }
+    }
 }
 
 /// A DNS label as Kubernetes writes names (RFC 1123 §2.1, `IsDNS1123Label`): 1 to 63 lowercase letters, digits and
@@ -370,8 +409,9 @@ pub struct Endpoint<A> {
 }
 
 impl<A> Endpoint<A> {
-    /// The addresses: one for those of the `EndpointSlice` controller, and `discovery/v1` lets a consumer use the
-    /// first only (kubernetes/kubernetes#106267), which is for step 06 to say.
+    /// The addresses, never none (an endpoint without one is dropped, the API refusing it): one for those of the
+    /// `EndpointSlice` controller, and `discovery/v1` lets a consumer use the first only
+    /// (kubernetes/kubernetes#106267), which is for step 06 to say.
     #[must_use]
     pub fn addresses(&self) -> &[A] {
         &self.addresses
@@ -499,17 +539,34 @@ fn domain(text: &str) -> Option<Name<'static>> {
     Name::from_labels(text.split('.').map(str::as_bytes)).ok()
 }
 
-/// An address of an `IPv4` slice: strict text, without the leading zeros the API accepts before Kubernetes 1.36 (see
-/// the module's docs).
-fn ipv4(text: &str) -> Option<Ipv4Addr> {
-    text.parse().ok()
+/// A domain name of at least two labels (`IsFullyQualifiedDomainName`), an address of an `FQDN` slice.
+fn fqdn(text: &str) -> Option<Name<'static>> {
+    domain(text).filter(|name| name.label_count() >= 2)
 }
 
-/// An address of an `IPv6` slice: strict text, without the IPv4-mapped form (`IsValidIP`).
+/// An address of an `IPv4` slice: strict text, without the leading zeros the API accepts before Kubernetes 1.36 (see
+/// the module's docs), and none the API refuses for an endpoint: unspecified, loopback (`127.0.0.0/8`), link-local
+/// (`169.254.0.0/16`) and link-local multicast (`224.0.0.0/24`), `ValidateEndpointIP`.
+fn ipv4(text: &str) -> Option<Ipv4Addr> {
+    text.parse::<Ipv4Addr>().ok().filter(|address| {
+        !(address.is_unspecified()
+            || address.is_loopback()
+            || address.is_link_local()
+            || matches!(address.octets(), [224, 0, 0, _]))
+    })
+}
+
+/// An address of an `IPv6` slice: strict text, without the IPv4-mapped form (`IsValidIP`), and none the API refuses for
+/// an endpoint: unspecified, loopback (`::1`), link-local (`fe80::/10`) and link-local multicast (`ValidateEndpointIP`,
+/// Go's `IsLinkLocalMulticast`: scope 2 of any flags, `ff02::` to `ffe2::`, as its code has it, not as its comment).
 fn ipv6(text: &str) -> Option<Ipv6Addr> {
-    text.parse::<Ipv6Addr>()
-        .ok()
-        .filter(|address| address.to_ipv4_mapped().is_none())
+    text.parse::<Ipv6Addr>().ok().filter(|address| {
+        address.to_ipv4_mapped().is_none()
+            && !(address.is_unspecified()
+                || address.is_loopback()
+                || address.is_unicast_link_local()
+                || address.segments()[0] & 0xff0f == 0xff02)
+    })
 }
 
 /// A `clusterIP`: strict text of either family, as an address of a slice is (see the module's docs).
@@ -624,7 +681,7 @@ fn typed_slice(slice: &discovery::EndpointSlice) -> Result<EndpointSlice, Invali
     let endpoints = match slice.address_type.as_str() {
         "IPv4" => Endpoints::Ipv4(endpoints(slice, ipv4, &mut dropped)),
         "IPv6" => Endpoints::Ipv6(endpoints(slice, ipv6, &mut dropped)),
-        "FQDN" => Endpoints::Fqdn(endpoints(slice, domain, &mut dropped)),
+        "FQDN" => Endpoints::Fqdn(endpoints(slice, fqdn, &mut dropped)),
         _ => return Err(Invalid::AddressType),
     };
     let ports = kept(slice.ports.iter().flatten().map(slice_port), &mut dropped);
@@ -645,21 +702,48 @@ fn endpoints<A>(
     dropped: &mut Vec<Invalid>,
 ) -> Vec<Endpoint<A>> {
     kept(
-        slice.endpoints.iter().map(|wire| endpoint(wire, &address)),
+        slice
+            .endpoints
+            .items()
+            .iter()
+            .map(|wire| endpoint(wire, &address)),
         dropped,
     )
+}
+
+/// A list that k8s-openapi types `Vec<T>` up to Kubernetes 1.35 and `Option<Vec<T>>` from 1.36
+/// (`EndpointSlice::endpoints`), read the same whichever the minor the crate is built for (`.cargo/config.toml`).
+pub trait Items<T> {
+    /// The items, none for a `null` list.
+    fn items(&self) -> &[T];
+}
+
+impl<T> Items<T> for Vec<T> {
+    fn items(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T> Items<T> for Option<Vec<T>> {
+    fn items(&self) -> &[T] {
+        self.as_deref().unwrap_or_default()
+    }
 }
 
 fn endpoint<A>(
     endpoint: &discovery::Endpoint,
     address: impl Fn(&str) -> Option<A>,
 ) -> Result<Endpoint<A>, Invalid> {
+    let addresses: Vec<A> = endpoint
+        .addresses
+        .iter()
+        .map(|a| address(a).ok_or(Invalid::Address))
+        .collect::<Result<_, _>>()?;
+    if addresses.is_empty() {
+        return Err(Invalid::Address);
+    }
     Ok(Endpoint {
-        addresses: endpoint
-            .addresses
-            .iter()
-            .map(|a| address(a).ok_or(Invalid::Address))
-            .collect::<Result<_, _>>()?,
+        addresses,
         ready: endpoint
             .conditions
             .as_ref()

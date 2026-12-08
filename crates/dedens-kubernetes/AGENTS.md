@@ -7,9 +7,14 @@ The Kubernetes API's objects mapped from k8s-openapi's types, sans-IO (D223); th
   `K8S_OPENAPI_ENABLED_VERSION` in `.cargo/config.toml` (`1.35`), which every build of the workspace and of `fuzz/`
   reads, `cargo doc` and `just rapx` included (a dev-dependency's feature would leave those without one). A crate
   that enables a `v1_*` feature (step 07's `dedensd`) names the same minor, or the build stops ("Both v1_… and v1_…
-  features are enabled"); a new minor is that variable and that feature changed together.
-- Map only fields every minor of `testdata/kubernetes/` has (`MINORS` of `dedens-testkit`): the same code builds for
-  each.
+  features are enabled"); the environment overrides it for builds of no crate enabling a `v1_*` feature, and a new
+  minor changes this value and `dedensd`'s feature together. `[env]` is found from the working directory: a build
+  from outside the repository gets no minor until step 07 (as the linker settings, D150, D151). A k8s-openapi update
+  checks that its `build.rs` `MIN..=MAX` still holds this minor.
+- Map only fields every minor of `testdata/kubernetes/` has (`MINORS` of `dedens-testkit`), and in a shape the types
+  of each minor agree on: where they differ (`EndpointSlice::endpoints` is `Vec` to 1.35, `Option<Vec>` from 1.36)
+  read through `Items`. `just check` runs `kubernetes-minors`: library and fuzz crate built and the library tested
+  for each captured minor (`kubernetes_minors` of the `justfile`, to change with `MINORS`).
 - A `Refusal` is the version of an object this crate would not hold: the caller drops that key's version it held
   (an update and a deletion alike), it does not keep the old one. Narrow what a check refuses (D223): a field of one
   element drops that element (`EndpointSlice::dropped`), counted by the caller; only what makes the object
