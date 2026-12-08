@@ -54,12 +54,16 @@ impl Zone {
         self.soa_ttl
     }
 
-    /// Whether the zone is signed: the SOA at its apex has signatures (RFC 4035 §2). A signed zone proves what it
-    /// denies, which a server answering a name from outside the zone cannot do.
+    /// Whether the zone is signed: it has an NSEC or NSEC3 chain, or a signature on any node (RFC 4035 §2). A
+    /// signed zone proves what it denies, which a server answering a name from outside the zone cannot do, and a
+    /// dynamic update would leave stale (D216). The cost is O(nodes).
     #[must_use]
     pub fn is_signed(&self) -> bool {
-        self.apex_node()
-            .is_some_and(|apex| apex.signatures(RecordType::SOA).is_some())
+        !matches!(self.denial, Denial::Unsigned)
+            || self
+                .nodes
+                .iter()
+                .any(|(_, node)| !node.signatures.is_empty())
     }
 
     /// The SOA as a negative answer carries it: borrowed from the zone, its TTL the lower of its own and its

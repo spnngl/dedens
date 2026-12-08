@@ -328,8 +328,8 @@ impl Authoritative {
     /// The answer of `zone`'s cluster, `said` neither [`Said::Zone`] nor [`Said::Exists`], to `client` (D224): AA, the
     /// address of a pod name when the question asks its type or ANY, its owner the name asked and its TTL the
     /// SOA's minimum, the zone's TTL (D221); else NODATA or NXDOMAIN with the SOA as a denial of the zone has it
-    /// ([`Zone::denial_soa`], RFC 2308 §2.2, §3). Unsigned: a cluster's zone is (D221), as [`Authoritative::with_cluster`]
-    /// checks.
+    /// ([`Zone::denial_soa`], RFC 2308 §2.2, §3). Unsigned: a cluster's zone is (D221), as
+    /// [`Authoritative::with_cluster`] checks.
     fn synthesized<'q>(
         &self,
         client: &Client<'q>,

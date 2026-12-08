@@ -1224,7 +1224,12 @@ fn rfc2308_s3_the_soa_of_a_denial_has_the_lesser_of_its_ttl_and_its_minimum() {
 }
 
 #[test]
-fn a_zone_is_signed_when_its_apex_soa_has_signatures() {
+fn a_zone_is_signed_when_it_has_a_chain_or_a_signature_on_any_node() {
     assert!(zone("example.", &zone_file("rfc5155_appendix_a.zone")).is_signed());
     assert!(!example("").is_signed());
+    // A signature on a node other than the apex's SOA, and no chain: signed still (D216).
+    assert!(
+        example("ns RRSIG A 13 2 3600 20300101000000 20200101000000 12345 example. AAAAAAAA\n")
+            .is_signed()
+    );
 }
