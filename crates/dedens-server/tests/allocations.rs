@@ -1,7 +1,8 @@
 //! The allocations of an authoritative reply (D206, D209, D224): the message's sections, each allocated once, and
-//! the proofs under DO; no record's owner name is copied, nor the SOA of a denial, a cluster's too. One test per file: the allocator counts every thread, and a
-//! second test's allocations would show in the first's. libtest's main thread still books the test it just started,
-//! so one round of several at the count proves it: a reply that allocates more would show in every round.
+//! the proofs under DO; no record's owner name is copied, nor the SOA of a denial, a cluster's too. One test per
+//! file: the allocator counts every thread, and a second test's allocations would show in the first's. libtest's
+//! main thread still books the test it just started, so one round of several at the count proves it: a reply that
+//! allocates more would show in every round.
 
 use std::alloc::System;
 use std::net::{IpAddr, Ipv4Addr};

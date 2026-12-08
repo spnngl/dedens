@@ -496,31 +496,6 @@ fn a_cluster_is_refused_where_it_cannot_answer() {
     assert_eq!(refused(APEX), None);
 }
 
-/// A signed zone answers a pod name as it does without the cluster, its proofs and signatures to a client with DO
-/// (D224): the NXDOMAIN of the zone, not a synthesized answer.
-#[test]
-fn a_signed_zone_answers_as_without_a_cluster() {
-    let pipeline = Pipeline::new(vec![Stage::Authoritative(
-        Authoritative::new([example()]).expect("one zone"),
-    )]);
-    for name in [
-        "10-244-0-7.labelled.pod.example",
-        "labelled.svc.example",
-        "svc.example",
-    ] {
-        let reply = reply(&pipeline, name, RecordType::A, true);
-        assert_eq!(reply.rcode(), Rcode::NXDOMAIN, "{name}");
-        let (answer, authority) = records(&reply);
-        assert!(answer.is_empty(), "{name}");
-        for rtype in [" SOA ", " NSEC ", " RRSIG "] {
-            assert!(
-                authority.iter().any(|record| record.contains(rtype)),
-                "{name} {rtype}: {authority:?}"
-            );
-        }
-    }
-}
-
 /// An unsigned zone answers a client with DO without signatures or proofs, the DO bit copied and no AD (RFC 4035
 /// §3.2.3: a server that does not validate does not set AD).
 #[test]

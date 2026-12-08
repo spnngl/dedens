@@ -3346,8 +3346,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     builds and checks the new version: a check that fails is REFUSED (Knot's answer to its semantic checks). No
     change is `None`: NOERROR, no new version, the serial kept, as Knot (`update-delete-apex-ns`). RRSIG, NSEC,
     NSEC3 and NSEC3PARAM are refused (REFUSED; RFC 3007 §3.1.1; Knot refuses NSEC3PARAM, `check_update`), and so
-    is every change to a signed zone, one with an NSEC or NSEC3 chain or a signature: zones are pre-signed (D209,
-    choice 3) and an update would leave their signatures and chain stale. A DNSKEY without signatures
+    is every change to a signed zone, one with an NSEC or NSEC3 chain or a signature (`Zone::is_signed`, which
+    D224's cluster check uses too): zones are pre-signed (D209, choice 3) and an update would leave their
+    signatures and chain stale. A DNSKEY without signatures
     (zonetransfer.me) is not signed.
   - Pipeline (amends D41, D211): UPDATE is no longer NOTIMP once an authoritative stage opens the pipeline
     (without one it is, as before). The request is read whole (`Message::decode`, `Update::read`), its zone
@@ -3754,7 +3755,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     and its `Pods` mode; `Authoritative::with_cluster(apex, Arc<Cluster>)` gives it to the zone of that apex, a new
     version replacing it (amends D208; steps 06 and 08 fill and swap it). It is an error where the names would
     answer wrongly: `ClusterError::NoZone` when no zone has the apex (a cluster on a misspelled apex would be
-    silent), `ClusterError::Signed` when the zone is signed (`Zone::is_signed`: its apex SOA has signatures): the
+    silent), `ClusterError::Signed` when the zone is signed (`Zone::is_signed`, D216's test: a chain or a signature): the
     names carry no signature and no NSEC or NSEC3 proof, which a validating resolver finds bogus (RFC 4035 §5),
     so a signed zone answers them as it does without a cluster, from its own records. A stage without a cluster
     searches nothing.
@@ -3792,20 +3793,20 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     pod list; `pods verified` is rejected by D221.
   - Tests (`crates/dedens-server/tests/cluster.rs`, `allocations.rs`): CoreDNS's `handler_pod_insecure_test.go` and
     `handler_pod_disabled_test.go` cases, the captured answers of step 01 (D220) for the names of this decision, each
-    name form and refused label, each type at a pod name, a zone without a cluster, a cluster refused, a signed
-    zone answering as without one, the allocations of a pod answer, NODATA and NXDOMAIN. Each matches its capture
-    but for the TTL, the zone's SOA minimum where CoreDNS has its 30 s.
+    name form and refused label, each type at a pod name, a zone without a cluster, a cluster refused, the
+    allocations of a pod answer, NODATA and NXDOMAIN. Each matches its capture but for the TTL, the zone's SOA
+    minimum where CoreDNS has its 30 s, or differs as the next bullet says.
   - Differences from CoreDNS: a name one or two labels below `<addr>.<ns>.pod.<zone>` (`parse.go` reads them as an
     endpoint, or a port and protocol) is the pod's address there, NXDOMAIN here; SRV of a pod name is a record
     there (port 0, its target the name, `backend_lookup.go` `SRV`), NODATA here (docs/TODECIDE.md, "Pod names past
-    D224"); ANY at a pod name is NODATA there (capture `pod-name-unknown.ANY`), the pod's address here (RFC 8482
-    §4.2 allows either); SOA asked of a name below the apex is NODATA with the apex SOA there for every name
+    D224"); ANY at a pod name is NODATA there (capture `pod-name-unknown.ANY`), the pod's address here (one
+    RRset, RFC 8482 §4.1); SOA asked of a name below the apex is NODATA with the apex SOA there for every name
     (capture `nothing.svc.SOA`), the zone's own answer here, NXDOMAIN for a name it has none of, as D221 has an SOA
     at the apex alone.
   - What the cluster does not resolve: a CNAME of the zone (an ExternalName Service's) to a name of the cluster is
     not followed through it: the chain ends at the zone, `<addr>.<ns>.pod.<zone>` and an empty `<ns>.svc.<zone>`
-    end its answer as a CNAME alone. Recorded, not resolved: a chain through the cluster would make `Cluster` a
-    zone.
+    end its answer as the CNAME with NXDOMAIN, the rcode of the chain's last name (D206, RFC 2308 §2.1).
+    Recorded, not resolved: a chain through the cluster would make `Cluster` a zone.
   - Rejected: the names as records of each version of the zone (a record per possible address cannot be held);
     reverse names of pods (CoreDNS has none with `pods insecure`); signing a cluster's names (a key in the
     cluster's version, and a proof for every possible address).

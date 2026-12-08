@@ -56,7 +56,9 @@ is a 410.
 `NAME.txt` is the line `$ dedens @127.0.0.1 -p 30053 NAME TYPE` and `dedens`'s answer as printed (`NAME` is the object
 and `TYPE` the record type, `ptr-` a reverse lookup of an address). `after-` files ask again after `capture.sh` deleted a
 pod, a Service and a namespace. The names: a Service of each shape in `objects.yaml` (A, AAAA, SRV per named port, NODATA
-and NXDOMAIN), an endpoint's name, a pod's name by its address (`pods insecure` answers any address) and the forms of D224 (an IPv4-mapped label, an endpoint label below it, a label with no address, ANY and SRV, `pod`, `<ns>.pod`, SOA below the apex), the PTR of a
+and NXDOMAIN), an endpoint's name, a pod's name by its address (`pods insecure` answers any address) and the forms
+of D224 (an IPv4-mapped label, an endpoint label below it, a label with no address, ANY and SRV, `pod`, `<ns>.pod`,
+SOA below the apex), the PTR of a
 ClusterIP and of each address, `dns-version`, the apex SOA and NS, and a name in no namespace, a name outside the cluster,
 a name in capitals.
 
@@ -65,5 +67,7 @@ a name in capitals.
 What changes from one capture to the next: uids, times, resource versions, ClusterIPs and pod addresses (so the names
 of the pods, the `ptr-` and `pod-name` commands and the SOA serial), the order of the endpoints in an answer, round trip
 times and the sizes of what holds a generated name. Nothing else but the PTR of the address of the pod that is never
-ready: NXDOMAIN on docker, NODATA in one capture on podman, from the same CoreDNS. These captures are docker's but the pod-name forms of D224 (`pod-name-mapped`, `pod-name-unknown`, `pod-name-endpoint`, `pod-name-no-address`, `pod`, `pod-namespace`, `nothing.svc.SOA`), podman's. A
+ready: NXDOMAIN on docker, NODATA in one capture on podman, from the same CoreDNS. These captures are docker's but
+the pod-name forms of D224 (`pod-name-mapped`, `pod-name-unknown.{ANY,SRV}`, `pod-name-endpoint`,
+`pod-name-no-address`, `pod`, `pod-namespace`, `nothing.svc.SOA`), podman's. A
 changed shape is a change of kind, of Kubernetes or of CoreDNS, and the reason for a new decision (D220).

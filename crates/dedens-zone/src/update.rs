@@ -8,7 +8,6 @@ use dedens_proto::{
     Change, Name, Prerequisite, Rcode, Record, RecordType, Serial, Update, WireRdata,
 };
 
-use crate::denial::Denial;
 use crate::difference::{Sink, merge, pairs};
 use crate::{Changeset, ChangesetError, Limits, Loaded, Report, RrSet, Zone};
 
@@ -103,12 +102,7 @@ impl Zone {
         if *update.zone() != self.apex || update.class() != self.class {
             return Err(Rejection::OtherZone);
         }
-        if !matches!(self.denial, Denial::Unsigned)
-            || self
-                .nodes
-                .iter()
-                .any(|(_, node)| !node.signatures.is_empty())
-        {
+        if self.is_signed() {
             return Err(Rejection::Signed);
         }
         for prerequisite in update.prerequisites() {
