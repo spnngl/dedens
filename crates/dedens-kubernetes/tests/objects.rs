@@ -6,8 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
 use dedens_kubernetes::{
-    Endpoint, EndpointSlice, Endpoints, Invalid, Label, Namespace, Protocol, Refusal, Service,
-    ServiceKind,
+    Endpoint, EndpointSlice, Endpoints, Invalid, Items, Label, Namespace, Protocol, Refusal,
+    Service, ServiceKind,
 };
 use dedens_testkit::kubernetes::{MINORS, Request};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::WatchEvent;
@@ -738,6 +738,16 @@ fn explicit_nulls_are_absent_fields() {
         panic!("the slice");
     };
     assert!(endpoints.iter().all(|e| e.hostname().is_none()));
+}
+
+/// A list k8s-openapi types `Vec` or `Option<Vec>` is read the same: the `Option` shape is `endpoints` from 1.36, which
+/// the build for 1.35 does not reach through a capture.
+#[test]
+fn a_list_of_either_shape_is_read_through_items() {
+    let items = |list: &dyn Items<u8>| list.items().to_vec();
+    assert_eq!(items(&vec![1, 2]), [1, 2]);
+    assert_eq!(items(&Some(vec![1, 2])), [1, 2]);
+    assert_eq!(items(&None::<Vec<u8>>), Vec::<u8>::new());
 }
 
 /// `null` for a list of a slice is an empty list: the slice is read, nothing is dropped; an endpoint whose `addresses`
