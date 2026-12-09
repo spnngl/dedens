@@ -1,7 +1,7 @@
 # The images of `just capture-authoritative` (D203): NSD built at the version pinned here, and Knot's image with
 # libfaketime added for the one request signed by a clock set off. Both run the servers and the tools (`kdig`,
 # `knsupdate`); build with `--target nsd` and `--target knot`.
-ARG KNOT_IMAGE=docker.io/cznic/knot:v3.6.2@sha256:174b0fcb24c6c3bc5065c9d1ce46b588eec607a5f32bc40ff0cda60150f00bd9
+ARG KNOT_IMAGE=docker.io/cznic/knot:v3.6.3@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS nsd-build
 ARG NSD_VERSION=4.15.4
