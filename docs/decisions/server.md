@@ -3845,8 +3845,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (a name of 5000 addresses is 80 KB of A, past what one DNS message holds: the answer path's size rules apply, not
     the version's); a PTR set is held to the same bound (PTR below). SRV weight: 100 divided by the entries CoreDNS
     counts before it drops repeated records, one per address of a target (a dual-stack ClusterIP Service's one record
-    weighs 50, two dual-stack endpoints' 25 each; `backend_lookup.go` `SRV`, step 01's captures), at least 1. An FQDN slice publishes nothing (D221 kept): CoreDNS writes a CNAME to its
-    address beside the Service's A and AAAA (`manual.A`), data beside a CNAME (RFC 2181 §10.1).
+    weighs 50, two dual-stack endpoints' 25 each; `backend_lookup.go` `SRV`, step 01's captures), at least 1. An FQDN
+    slice publishes nothing (D221 kept): CoreDNS writes a CNAME to its address beside the Service's A and AAAA
+    (`manual.A`), data beside a CNAME (RFC 2181 §10.1).
   - TTL (amends D221): 30 s by default, kubeadm's Corefile's `ttl 30` (`cmd/kubeadm/app/phases/addons/dns/
     manifests.go`), which step 01's captures answer with (user, 2026-12-08), not CoreDNS's built-in 5; `dns-version`'s
     too, CoreDNS's 28800 being capped by the Corefile's `cache 30` (`plugin/cache`). SOA minimum the TTL, its TTL
@@ -3856,23 +3857,24 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     caller to log. Serial: `next_serial(now, last)`, the clock's Unix seconds (low 32 bits), else the last plus one
     when not ahead of it (RFC 1982 §3.2); a restart starts from the clock, so step 08 starts the serial from max(clock,
     last served + 1) when it keeps a version across restarts, else waits 1 s before the first build: a restart in the
-    second of the last build, or after the clock stepped back, would else reuse or lower a serial a secondary has.
+    second of the last build would else reuse a serial a secondary has. A clock stepped back with no kept serial is
+    unguarded: the serial starts behind one a secondary has (step 08 may read its secondaries' SOA).
   - PTR: per address inside a listed reverse zone, the most specific, as CoreDNS (`serviceRecordForIP`): a Service's
     address is exclusive, its one PTR to the Service (the first by namespace and name when two share it); an
     address that is no Service's has one PTR per distinct endpoint target (`<hostname>.<service>.<namespace>.svc.<zone>`
-    or the like), deduplicated, whichever Services' endpoints it is, at most `bounds.endpoints` of them (the first in
-    `(address, target)` order, the rest counted in `LeftOut::pointers`: Services sharing an address would else make a
-    set past `records_per_rrset`, and no version could be built while they exist); an address outside them all has
-    none.
+    or the like), deduplicated, whichever Services' endpoints it is, at most `bounds.endpoints` of them (the first by
+    the age of their Service, then by name, the newest left out and counted in `LeftOut::pointers`: Services sharing
+    an address would else make a set past `records_per_rrset`, and no version could be built while they exist; by
+    name a newcomer in an early namespace would remove another tenant's PTRs); an address outside them all has none.
   - Bounds (D115), each overridable, each hit counted and the newest key left out, the rest kept correct: Services
     100 000, EndpointSlices 200 000, Namespaces 100 000 mirrored (`Mirror::hits`; an update of a key held always
     lands; "newest" is the order keys came, a relist keeping each held key's place); a Service's ready endpoints, and so
     a name's SRV records, and an address's PTR targets, 5000; a Service's records 65 536
-    (`Bounds::records_per_service`), a Service past it left out whole and counted (`Version::left_out`, `oversized`), its building stopped as it
-    passes the bound (the bound applies to the work: a Service of 5000 endpoints with 100 ports would else build
-    500 000 records to drop them); records of a version 2^20, whole Services left out in the order of the keys
-    (`Version::left_out`), the records of a Service counted as made, PTRs that deduplicate or fall outside the reverse
-    zones included. The defaults are ten times `thresholds.md`'s tested cluster (`sig-scalability`), the endpoints five
+    (`Bounds::records_per_service`), a Service past it left out whole and counted (`Version::left_out`, `oversized`),
+    its building stopped as it passes the bound (the bound applies to the work: a Service of 5000 endpoints with 100
+    ports would else build 500 000 records to drop them); records of a version 2^20, whole Services left out in the
+    order of the keys (`Version::left_out`), the records of a Service counted as made, PTRs that deduplicate or fall
+    outside the reverse zones included. The defaults are ten times `thresholds.md`'s tested cluster (`sig-scalability`), the endpoints five
     times what a slice holds at most, a Service's records four times the 15 000 of its 5000 endpoints (two addresses
     and a PTR each), SRV records counting: 11 named ports or more on a Service of 5000 endpoints leave it out whole;
     the version's twice the 100 000 Services in the bench's shape.
@@ -3889,12 +3891,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (mirror 180 MB, a version of 2^20 records 480 MB, a build 800 MB), 1.7 GB at the 200 000 slices allowed, plus the
     30 MB of a Service's records in progress; an operator sizes the process for that, or lowers the bounds.
   - Tests (`crates/dedens-kubernetes/tests/build.rs`): every CoreDNS answer step 01 captured compared with
-    `Zone::answer` (response code, the zone's records, the denial's SOA), but pod names (step 05), a name outside the
-    zone, the apex NS, an empty non-terminal (NOERROR by RFC 8020, NXDOMAIN from CoreDNS), and CoreDNS's FQDN CNAME;
+    `Zone::answer` (response code, the zone's records, the denial's SOA), but pod names (D224), SOA below the apex
+    (D224), a name outside the zone, the apex NS, an empty non-terminal (NOERROR by RFC 8020, NXDOMAIN from CoreDNS), and CoreDNS's FQDN CNAME;
     the watch events applied one by one against their result listed at once, and the answers after them, each event's
     `apply` true exactly when the records changed; each bound; each filter; `ns_service` whatever the filter; the PTR
     of an address two Services' endpoints share, and the bound of an address's PTR targets; `wants_relist`; the
-    debounce pause; the reverse zones and the pause validated; the TTLs; the serial. Not done: 05's `Cluster` on the
-    generated zone, step 05 being unmerged (step 08).
+    debounce pause; the reverse zones and the pause validated; the TTLs; the serial. Not done: D224's `Cluster` on the
+    generated zone (step 08).
   - Rejected: incremental versions (`Zone::apply`, above); the mirror applying `labels` itself (the API selects, and
     D223's objects hold no labels); a reverse zone from `ServiceCIDR` objects (not on every cluster).

@@ -321,8 +321,8 @@ impl Debounce {
     /// last ([`next_serial`](crate::next_serial)), and a build takes half a core at most.
     pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-    /// How long to wait after a build of `last_build` before the next: the longer of [`min_interval`](Self::min_interval)
-    /// and `last_build`, so that builds take half a core at most whatever the size of the cluster, and never queue.
+    /// How long to wait after a build of `last_build` before the next: the longer of
+    /// [`min_interval`](Self::min_interval) and `last_build`, so that builds take half a core at most whatever the size of the cluster, and never queue.
     #[must_use]
     pub fn pause(&self, last_build: Duration) -> Duration {
         self.min_interval.max(last_build)
