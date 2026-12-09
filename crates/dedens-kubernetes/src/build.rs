@@ -41,7 +41,7 @@ pub struct Version {
     pub zone: Zone,
     /// The reverse zones, in [`Settings::reverse`](crate::Settings::reverse)'s order.
     pub reverse: Vec<Zone>,
-    /// The Namespaces held: whose pod names step 05 answers.
+    /// The Namespaces held: whose pod names D224 answers.
     pub namespaces: BTreeSet<Label>,
     /// The serial of every zone of the version.
     pub serial: Serial,
@@ -66,8 +66,9 @@ pub struct LeftOut {
     /// Names that would pass 255 bytes, or whose label 63 (`_` and a port name of 63): a Service's, all its records
     /// left out with it, an endpoint's, an SRV record's.
     pub names: usize,
-    /// PTR targets of an address past `bounds.endpoints`: an address keeps that many, the first by target name, so
-    /// that Services sharing an address cannot make a PTR set past the records a set may hold.
+    /// PTR targets of an address past `bounds.endpoints`: an address keeps that many, the first by the age of their
+    /// Service, then by name, so that Services sharing an address cannot make a PTR set past the records a set may
+    /// hold.
     pub pointers: usize,
 }
 
@@ -135,19 +136,20 @@ impl Mirror {
         let mut budget = (settings.bounds.records)
             .saturating_sub(records.len() + reverse.iter().map(Vec::len).sum::<usize>());
         let mut left_out = LeftOut::default();
-        // The addresses of Services, each with its Service; the (address, name) of endpoints.
+        // The addresses of Services, each with its Service; the (address, Service's rank by age, name) of endpoints.
         let mut services: BTreeMap<IpAddr, Owner<'_>> = BTreeMap::new();
-        let mut endpoints: BTreeSet<(IpAddr, Name<'static>)> = BTreeSet::new();
+        let mut endpoints: BTreeSet<(IpAddr, usize, Name<'static>)> = BTreeSet::new();
         let bound = settings.bounds.endpoints;
-        for (namespace, held, slices) in self.by_age() {
+        for (rank, (namespace, held, slices)) in self.by_age().into_iter().enumerate() {
             let service = &held.object;
             let built = Built::of(settings, service, slices);
             if built.oversized {
                 left_out.oversized += 1;
                 continue;
             }
-            // The PTR records are counted as made, so a Service over the bound by them is left out whole; those of an
-            // address another Service has, or outside every reverse zone, are counted without being written.
+            // The PTR records are counted as made, so a Service over the version's remaining records is left out
+            // whole; those of an address another Service has, or outside every reverse zone, are counted without
+            // being written.
             let cost = built.records.len() + built.pointers.len();
             if cost > budget {
                 left_out.services += 1;
@@ -159,7 +161,7 @@ impl Mirror {
             records.extend(built.records);
             for (address, target, of_endpoint) in built.pointers {
                 if of_endpoint {
-                    endpoints.insert((address, target));
+                    endpoints.insert((address, rank, target));
                     continue;
                 }
                 let owner = (namespace, service.name(), target);
@@ -176,11 +178,12 @@ impl Mirror {
             }
         }
         // `CoreDNS` `serviceRecordForIP` (`reverse.go`): the Service whose address it is, else each endpoint's name.
-        // An address keeps `bound` endpoint targets, the first in `(address, target)` order, as the set is.
+        // An address keeps `bound` endpoint targets, the first by the age of their Service, then by name, as the set
+        // orders them.
         let mut kept: (Option<IpAddr>, usize) = (None, 0);
         let endpoint_targets = (endpoints.iter())
-            .filter(|(address, _)| !services.contains_key(address))
-            .filter(|(address, _)| {
+            .filter(|(address, ..)| !services.contains_key(address))
+            .filter(|(address, ..)| {
                 kept = match kept {
                     (Some(last), n) if last == *address => (Some(last), n + 1),
                     _ => (Some(*address), 1),
@@ -189,7 +192,7 @@ impl Mirror {
                 left_out.pointers += usize::from(!keep);
                 keep
             })
-            .map(|(address, target)| (*address, target));
+            .map(|(address, _, target)| (*address, target));
         let targets = (services.iter())
             .map(|(&address, (_, _, target))| (address, target))
             .chain(endpoint_targets);

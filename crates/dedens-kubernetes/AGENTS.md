@@ -28,8 +28,8 @@ sans-IO; the kube-rs client over them is step 07's, the serving step 08's.
   `replace` returned true, restarting the watches when `wants_relist` is true, at most once a resource a minute, with
   backoff (churn at a bound would else relist up to 100 000 objects per removal), and starting its serial from
   max(clock, last served + 1) when it keeps a version across restarts, else waiting 1 s (`next_serial` knows only the
-  clock). The mirror holds a slice as `Ready`
-  alone: a slice's field a record reads, newly mapped, goes in `Ready::of` (`mirror.rs`), or it is neither kept nor
-  compared; a Service is held whole.
+  clock; that covers a restart within the second alone: a clock stepped back with no kept serial is unguarded, unless
+  08 reads its secondaries' SOA). The mirror holds a slice as `Ready` alone: a slice's field a record reads, newly
+  mapped, goes in `Ready::of` (`mirror.rs`), or it is neither kept nor compared; a Service is held whole.
 - A version's records are D221's and D225's alone; one CoreDNS answers differently is listed in `tests/build.rs`
   `NOT_COMPARED` with its reason, else the comparison with step 01's captures fails.

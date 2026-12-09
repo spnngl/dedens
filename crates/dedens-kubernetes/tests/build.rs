@@ -28,8 +28,12 @@ const BEFORE: Serial = Serial::new(1_796_548_949);
 const AFTER: Serial = Serial::new(1_796_548_974);
 
 /// The captures of `CoreDNS` not compared, each why.
-const NOT_COMPARED: [(&str, &str); 4] = [
-    ("pod-name", "pod names are step 05's"),
+const NOT_COMPARED: [(&str, &str); 5] = [
+    ("pod", "pod names are D224's, answered before the zone"),
+    (
+        "nothing.svc.SOA",
+        "CoreDNS answers SOA at any name with the apex SOA; the zone has an SOA at its apex alone (D224)",
+    ),
     ("outside", "a name out of the cluster domain, forwarded"),
     (
         "apex.NS",
@@ -971,23 +975,26 @@ fn spec_s2_4_3_an_address_of_the_endpoints_of_two_services_points_to_both() {
     }
 }
 
-/// An address that the endpoints of more Services than `bounds.endpoints` share keeps that many PTR records, the
-/// first by target, and the rest are counted: the build succeeds, as a set past `Limits::records_per_rrset` would
-/// refuse the zone.
+/// An address that the endpoints of more Services than `bounds.endpoints` share keeps that many PTR records, those
+/// of the oldest Services, and the rest are counted: the build succeeds, as a set past `Limits::records_per_rrset`
+/// would refuse the zone. The newest Service is the one left out though its name sorts first: a newcomer must not
+/// remove the PTR of an older Service.
 #[test]
 fn d225_an_address_keeps_as_many_pointers_as_the_endpoints_bound() {
     let bound = 3;
     let mut settings = settings();
     settings.bounds.endpoints = bound;
     let (mut services, mut slices) = (Vec::new(), Vec::new());
-    for n in 0..=bound {
+    let oldest: Vec<String> = (0..bound).map(|n| format!("s{n}")).collect();
+    let names = oldest.iter().cloned().chain(Some("a".to_owned()));
+    for label in names {
         let mut service: core::Service = api("services", "db");
-        service.metadata.name = Some(format!("s{n}"));
+        service.metadata.name = Some(label.clone());
         services.push(Service::try_from(&service).expect("a Service"));
         let mut slice: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
-        slice.metadata.name = Some(format!("s{n}-1"));
+        slice.metadata.name = Some(format!("{label}-1"));
         let labels = slice.metadata.labels.as_mut().expect("labels");
-        labels.insert("kubernetes.io/service-name".to_owned(), format!("s{n}"));
+        labels.insert("kubernetes.io/service-name".to_owned(), label);
         slices.push(EndpointSlice::try_from(&slice).expect("a slice"));
     }
     let mut mirror = Mirror::new(settings);
@@ -1003,8 +1010,8 @@ fn d225_an_address_keeps_as_many_pointers_as_the_endpoints_bound() {
     let zone = zone_of(&version, &ptr.name).expect("a reverse zone");
     let answer = answered(&zone.answer(&ptr));
     assert_eq!(answer.len(), bound, "{answer:?}");
-    for n in 0..bound {
-        let target = format!("db-0.s{n}.labelled.svc.cluster.local.");
+    for label in &oldest {
+        let target = format!("db-0.{label}.labelled.svc.cluster.local.");
         assert!(answer.iter().any(|r| r.ends_with(&target)), "{answer:?}");
     }
 }
