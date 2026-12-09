@@ -121,15 +121,13 @@ pub fn main() -> anyhow::Result<()> {
     // The keys are read here, once: `validate` checks they read.
     let services = Services::new(&config)?;
     if let Some(Command::Validate) = args.command {
+        // As the invoking user, which is who `validate` is run as (D226).
+        check_kubernetes(&config, &path)?;
         writeln!(io::stdout(), "{path}: valid")?;
         return Ok(());
     }
     // Resolved while still root, so a user or a group that does not exist fails the start before any socket is bound.
     let plan = privileges::resolve(config.user.as_ref()).with_context(|| format!("in {path}"))?;
-    // As root, so that a cluster that cannot be reached with what is written fails the start (D226).
-    if let Some(source) = &config.kubernetes {
-        kubernetes::check(source).with_context(|| format!("in {path}: `kubernetes`"))?;
-    }
     config.warn_access(&config.listen);
     process();
     // Every socket is bound before any thread starts, so a taken address fails the start.
@@ -144,6 +142,9 @@ pub fn main() -> anyhow::Result<()> {
         (text, config.pipeline, config.downloads, config.peers) =
             (again, read.pipeline, read.downloads, read.peers);
     }
+    // As the user, before any thread starts: what the client reads (a kubeconfig, a token, an exec plugin it runs) is
+    // read, and run, without root, and a cluster that cannot be reached with what is written fails the start (D226).
+    check_kubernetes(&config, &path)?;
     // Answering from now, not ready until every DNS listener is bound (D222).
     let readiness = Readiness::default();
     let listeners = readiness.gate(health::LISTENERS);
@@ -204,6 +205,13 @@ pub fn main() -> anyhow::Result<()> {
             std::process::exit(1)
         }
     }
+}
+
+/// Fails when the Kubernetes source of `config`, if any, cannot make a client (D226).
+fn check_kubernetes(config: &Config, path: &impl std::fmt::Display) -> anyhow::Result<()> {
+    config.kubernetes.as_ref().map_or(Ok(()), |source| {
+        kubernetes::check(source).with_context(|| format!("in {path}: `kubernetes`"))
+    })
 }
 
 /// Starts serving thread `index` on `sockets`, which sends its driver on `listening` once it listens, and its end on

@@ -1,5 +1,5 @@
 //! The thread `dedensd-kubernetes`: one tokio runtime of a thread, one kube-runtime `watcher` per resource on one
-//! client, each event mapped and sent on the channel (D226).
+//! client, each list buffered whole and each change mapped, then sent on the channel (D226).
 //!
 //! kube-rs's defaults stand: lists of 500 objects a page, bookmarks, a watch resumed from its last
 //! `resourceVersion` when its stream ends or is cut, a `410 Gone` (status or `ERROR` event) relisted whole, any
@@ -9,6 +9,9 @@
 //! change comes. The in-cluster token is read again every minute, the CA file too; a request refused (401, 403) is a
 //! failure, retried as the others. A panic of a watch is caught, logged by the panic hook (D121), counted and the
 //! watch started again, with a list, after the same backoff.
+//!
+//! Every wait ends the thread when the channel has no reader: a watch that fails, panics or cannot connect checks
+//! after each of its waits, one that works at its next message.
 
 use std::fmt::Debug;
 use std::io;
@@ -28,11 +31,13 @@ use kube::{Api, Client};
 use serde::de::DeserializeOwned;
 
 use super::{
-    CLIENT_FAILURES, DROPPED, EVENTS, Event, FAILURES, Object, REFUSALS, RELISTS, Resource,
-    Selectors,
+    CLIENT_FAILURES, Changed, EVENTS, FAILURES, Listed, REFUSALS, RELISTS, Resource, Selectors,
+    Update, Watched,
 };
 
-/// The events a channel holds before a watch waits for its reader: two pages of a list.
+/// The messages a channel holds before a watch waits for its reader: a list is one, however many objects it holds,
+/// and so is each change. A thousand changes are what a reader that debounces (step 08) falls behind by in a
+/// rollout of hundreds of `EndpointSlices`.
 pub const CHANNEL: usize = 1000;
 
 /// The longest wait of [`DefaultBackoff`], should it ever end.
@@ -48,7 +53,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub fn watch<R>(
     resolve: R,
     selectors: Selectors,
-    events: Sender<Event>,
+    events: Sender<Watched>,
 ) -> io::Result<JoinHandle<()>>
 where
     R: AsyncFn() -> anyhow::Result<kube::Config> + Send + 'static,
@@ -60,7 +65,7 @@ where
         .name("dedensd-kubernetes".to_owned())
         .spawn(move || {
             runtime.block_on(async {
-                let Some(client) = connect(resolve).await else {
+                let Some(client) = connect(resolve, &events).await else {
                     return;
                 };
                 let labels = selectors.labels.as_deref();
@@ -78,8 +83,18 @@ where
         })
 }
 
-/// A client of what `resolve` gives, each failure warned of, counted and retried after a backoff.
-async fn connect<R: AsyncFn() -> anyhow::Result<kube::Config>>(resolve: R) -> Option<Client> {
+/// Waits `wait`, then says whether `events` still has a reader.
+async fn pause(wait: Duration, events: &Sender<Watched>) -> bool {
+    tokio::time::sleep(wait).await;
+    !events.is_disconnected()
+}
+
+/// A client of what `resolve` gives, each failure warned of, counted and retried after a backoff; none when `events`
+/// has no reader any more.
+async fn connect<R: AsyncFn() -> anyhow::Result<kube::Config>>(
+    resolve: R,
+    events: &Sender<Watched>,
+) -> Option<Client> {
     let mut backoff = DefaultBackoff::default();
     loop {
         let made = match resolve().await {
@@ -96,138 +111,363 @@ async fn connect<R: AsyncFn() -> anyhow::Result<kube::Config>>(resolve: R) -> Op
                     ?wait,
                     "no Kubernetes API client"
                 );
-                tokio::time::sleep(wait).await;
+                if !pause(wait, events).await {
+                    return None;
+                }
             }
         }
     }
 }
 
 /// A k8s-openapi type watched, and its mapping by `dedens-kubernetes`.
-trait Watched:
+trait Kind:
     kube::Resource<DynamicType = ()> + Clone + DeserializeOwned + Debug + Send + 'static
 {
     const RESOURCE: Resource;
 
-    /// The object, or why it is refused.
-    fn map(&self) -> Result<Object, Refusal>;
+    /// What `dedens-kubernetes` maps it to.
+    type Mapped;
+
+    /// The object mapped, or why it is refused.
+    fn map(&self) -> Result<Self::Mapped, Refusal>;
+
+    /// A whole list of the resource.
+    fn list(objects: Vec<Self::Mapped>) -> Listed;
+
+    /// A change to an object of the resource.
+    fn change(update: Update<Self::Mapped>) -> Changed;
 }
 
-impl Watched for core::Service {
+impl Kind for core::Service {
     const RESOURCE: Resource = Resource::Services;
+    type Mapped = Service;
 
-    fn map(&self) -> Result<Object, Refusal> {
-        Service::try_from(self).map(Object::Service)
+    fn map(&self) -> Result<Service, Refusal> {
+        Service::try_from(self)
+    }
+
+    fn list(objects: Vec<Service>) -> Listed {
+        Listed::Services(objects)
+    }
+
+    fn change(update: Update<Service>) -> Changed {
+        Changed::Service(update)
     }
 }
 
-impl Watched for discovery::EndpointSlice {
+impl Kind for discovery::EndpointSlice {
     const RESOURCE: Resource = Resource::EndpointSlices;
+    type Mapped = EndpointSlice;
 
-    fn map(&self) -> Result<Object, Refusal> {
-        EndpointSlice::try_from(self).map(Object::EndpointSlice)
+    fn map(&self) -> Result<EndpointSlice, Refusal> {
+        EndpointSlice::try_from(self)
+    }
+
+    fn list(objects: Vec<EndpointSlice>) -> Listed {
+        Listed::Slices(objects)
+    }
+
+    fn change(update: Update<EndpointSlice>) -> Changed {
+        Changed::Slice(update)
     }
 }
 
-impl Watched for core::Namespace {
+impl Kind for core::Namespace {
     const RESOURCE: Resource = Resource::Namespaces;
+    type Mapped = Namespace;
 
-    fn map(&self) -> Result<Object, Refusal> {
-        Namespace::try_from(self).map(Object::Namespace)
+    fn map(&self) -> Result<Namespace, Refusal> {
+        Namespace::try_from(self)
+    }
+
+    fn list(objects: Vec<Namespace>) -> Listed {
+        Listed::Namespaces(objects)
+    }
+
+    fn change(update: Update<Namespace>) -> Changed {
+        Changed::Namespace(update)
+    }
+}
+
+/// What a watch counts, kept across its restarts: the lists it has done, and the objects of the one in progress.
+#[derive(Debug, Default)]
+struct Progress {
+    lists: u64,
+    listed: usize,
+}
+
+impl Progress {
+    /// A list starts (kube-rs hands an `Init` over before each try of a list): no object of it yet.
+    fn start(&mut self) {
+        self.listed = 0;
+    }
+
+    /// An object of the list in progress came, refused or not.
+    fn object(&mut self) {
+        self.listed += 1;
+    }
+
+    /// The list is whole: whether it is a relist, a list done before.
+    fn done(&mut self) -> bool {
+        let relist = self.lists > 0;
+        self.lists += 1;
+        relist
     }
 }
 
 /// [`follow`] of `K`, started again after a backoff each time it panics, until `events` has no reader.
-async fn supervise<K: Watched>(client: &Client, labels: Option<&str>, events: &Sender<Event>) {
+async fn supervise<K: Kind>(client: &Client, labels: Option<&str>, events: &Sender<Watched>) {
+    restarting(K::RESOURCE, events, async |progress| {
+        follow::<K>(client, labels, events, progress).await;
+    })
+    .await;
+}
+
+/// `run` with a [`Progress`] it keeps, started again after a backoff each time it panics: the panic is counted
+/// under `resource` and logged (by the panic hook too), as the watch it ended is a failure. Ends when `run` does, or
+/// when `events` has no reader after a backoff.
+async fn restarting(
+    resource: Resource,
+    events: &Sender<Watched>,
+    mut run: impl AsyncFnMut(&mut Progress),
+) {
     let mut backoff = DefaultBackoff::default();
-    while AssertUnwindSafe(follow::<K>(client, labels, events))
+    let mut progress = Progress::default();
+    while AssertUnwindSafe(run(&mut progress))
         .catch_unwind()
         .await
         .is_err()
     {
-        metrics::counter!(FAILURES, "resource" => K::RESOURCE.as_str()).increment(1);
+        metrics::counter!(FAILURES, "resource" => resource.as_str()).increment(1);
         let wait = backoff.next().unwrap_or(BACKOFF_MAX);
         tracing::error!(
-            resource = K::RESOURCE.as_str(),
+            resource = resource.as_str(),
             ?wait,
             "the Kubernetes watch panicked: listing again"
         );
-        tokio::time::sleep(wait).await;
-    }
-}
-
-/// The watch of `K` selected by `labels`: each event mapped and sent, each failure warned of and counted, until
-/// `events` has no reader.
-async fn follow<K: Watched>(client: &Client, labels: Option<&str>, events: &Sender<Event>) {
-    let resource = K::RESOURCE.as_str();
-    let mut config = watcher::Config::default();
-    if let Some(labels) = labels {
-        config = config.labels(labels);
-    }
-    let mut stream = std::pin::pin!(watch_stream(Api::<K>::all(client.clone()), config));
-    let mut backoff = DefaultBackoff::default();
-    // kube-rs hands an `Init` over before each try of a list; `lists` counts those done.
-    let (mut lists, mut listed) = (0_u64, 0_usize);
-    while let Some(item) = stream.next().await {
-        let event = match item {
-            Err(error) => {
-                metrics::counter!(FAILURES, "resource" => resource).increment(1);
-                let wait = backoff.next().unwrap_or(BACKOFF_MAX);
-                tracing::warn!(resource, %error, ?wait, "Kubernetes watch failed");
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            Ok(watcher::Event::Init) => {
-                listed = 0;
-                Event::Init(K::RESOURCE)
-            }
-            Ok(watcher::Event::InitApply(object)) => {
-                listed += 1;
-                mapped(&object, "list", Event::Apply)
-            }
-            Ok(watcher::Event::InitDone) => {
-                if lists > 0 {
-                    metrics::counter!(RELISTS, "resource" => resource).increment(1);
-                }
-                lists += 1;
-                backoff.reset();
-                tracing::info!(resource, objects = listed, "Kubernetes list done");
-                Event::InitDone(K::RESOURCE)
-            }
-            Ok(watcher::Event::Apply(object)) => {
-                backoff.reset();
-                mapped(&object, "apply", Event::Apply)
-            }
-            Ok(watcher::Event::Delete(object)) => {
-                backoff.reset();
-                mapped(&object, "delete", Event::Delete)
-            }
-        };
-        tracing::debug!(?event, "Kubernetes event");
-        if events.send_async(event).await.is_err() {
+        if !pause(wait, events).await {
             return;
         }
     }
 }
 
-/// `object` mapped into the event `wrap` makes, counted under `kind`; its refusal, or the endpoints and ports of a
-/// slice dropped, counted.
-fn mapped<K: Watched>(object: &K, kind: &'static str, wrap: fn(Object) -> Event) -> Event {
+/// Whether `error` is the API server answering a watch start with HTTP 410: kube-rs retries it from the same
+/// `resourceVersion`, for ever (`kube-runtime/src/watcher.rs`, `State::InitListed`), so the list is to start again.
+fn gone_at_start(error: &watcher::Error) -> bool {
+    matches!(
+        error,
+        watcher::Error::WatchStartFailed(kube::Error::Api(status)) if status.code == 410
+    )
+}
+
+/// The watch of `K` selected by `labels`: each list buffered and sent whole, each change mapped and sent, each
+/// failure warned of and counted, until `events` has no reader.
+async fn follow<K: Kind>(
+    client: &Client,
+    labels: Option<&str>,
+    events: &Sender<Watched>,
+    progress: &mut Progress,
+) {
+    let resource = K::RESOURCE.as_str();
+    let mut config = watcher::Config::default();
+    if let Some(labels) = labels {
+        config = config.labels(labels);
+    }
+    let watching = || watch_stream(Api::<K>::all(client.clone()), config.clone());
+    let mut stream = std::pin::pin!(watching());
+    let mut backoff = DefaultBackoff::default();
+    // The objects of the list in progress: a new `Init` drops what a list that failed left.
+    let mut list: Option<Vec<K::Mapped>> = None;
+    while let Some(item) = stream.next().await {
+        let message = match item {
+            Err(error) => {
+                metrics::counter!(FAILURES, "resource" => resource).increment(1);
+                let wait = backoff.next().unwrap_or(BACKOFF_MAX);
+                tracing::warn!(resource, %error, ?wait, "Kubernetes watch failed");
+                if !pause(wait, events).await {
+                    return;
+                }
+                if gone_at_start(&error) {
+                    stream.set(watching());
+                }
+                continue;
+            }
+            Ok(watcher::Event::Init) => {
+                progress.start();
+                list = Some(Vec::new());
+                continue;
+            }
+            Ok(watcher::Event::InitApply(object)) => {
+                progress.object();
+                match mapped(&object, "list") {
+                    Ok(object) => list.get_or_insert_with(Vec::new).push(object),
+                    // Not an event of its own: the list holds nothing for the mirror to drop.
+                    Err(refusal) => {
+                        tracing::debug!(resource, %refusal, "Kubernetes object refused in a list");
+                    }
+                }
+                continue;
+            }
+            Ok(watcher::Event::InitDone) => {
+                if progress.done() {
+                    metrics::counter!(RELISTS, "resource" => resource).increment(1);
+                }
+                backoff.reset();
+                tracing::info!(resource, objects = progress.listed, "Kubernetes list done");
+                Watched::List(K::list(list.take().unwrap_or_default()))
+            }
+            Ok(watcher::Event::Apply(object)) => {
+                backoff.reset();
+                changed(&object, "apply", Update::Applied)
+            }
+            Ok(watcher::Event::Delete(object)) => {
+                backoff.reset();
+                changed(&object, "delete", Update::Deleted)
+            }
+        };
+        tracing::debug!(?message, "Kubernetes message");
+        if events.send_async(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `object` mapped and counted under `kind`; its refusal counted.
+fn mapped<K: Kind>(object: &K, kind: &'static str) -> Result<K::Mapped, Refusal> {
     let resource = K::RESOURCE.as_str();
     metrics::counter!(EVENTS, "resource" => resource, "kind" => kind).increment(1);
-    match object.map() {
-        Ok(object) => {
-            if let Object::EndpointSlice(slice) = &object {
-                for invalid in slice.dropped() {
-                    metrics::counter!(DROPPED, "reason" => invalid.as_str()).increment(1);
-                }
-            }
-            wrap(object)
-        }
+    object.map().inspect_err(|refusal| {
+        metrics::counter!(REFUSALS, "resource" => resource, "reason" => refusal.reason().as_str())
+            .increment(1);
+    })
+}
+
+/// The change to `object` that `wrap` makes of it, or its refusal, warned of.
+fn changed<K: Kind>(
+    object: &K,
+    kind: &'static str,
+    wrap: fn(K::Mapped) -> Update<K::Mapped>,
+) -> Watched {
+    let update = match mapped(object, kind) {
+        Ok(object) => wrap(object),
         Err(refusal) => {
-            metrics::counter!(REFUSALS, "resource" => resource, "reason" => refusal.reason().as_str())
-                .increment(1);
-            tracing::warn!(resource, %refusal, "Kubernetes object refused");
-            Event::Refused(K::RESOURCE, refusal)
+            tracing::warn!(resource = K::RESOURCE.as_str(), %refusal, "Kubernetes object refused");
+            Update::Refused(refusal)
         }
+    };
+    Watched::Change(K::change(update))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use kube::core::Status;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    use super::*;
+
+    /// A current-thread runtime, as the thread's.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// The first list is not a relist, every later one is, and the objects count from each `Init`.
+    #[test]
+    fn progress_counts_lists_and_the_objects_of_each() {
+        let mut progress = Progress::default();
+        progress.start();
+        progress.object();
+        progress.object();
+        assert_eq!(progress.listed, 2);
+        assert!(!progress.done());
+        progress.start();
+        assert_eq!(progress.listed, 0);
+        progress.object();
+        assert_eq!(progress.listed, 1);
+        assert!(progress.done());
+        assert!(progress.done());
+    }
+
+    /// A pause says whether the channel has a reader at its end, not before.
+    #[test]
+    fn a_pause_says_whether_the_channel_has_a_reader() {
+        let (sender, receiver) = flume::bounded::<Watched>(1);
+        runtime().block_on(async {
+            assert!(pause(Duration::ZERO, &sender).await);
+            drop(receiver);
+            assert!(!pause(Duration::ZERO, &sender).await);
+        });
+    }
+
+    /// A watch that panics is started again with the progress it had, counted as a failure of its resource; one
+    /// that returns ends it.
+    #[test]
+    fn a_watch_that_panics_is_started_again_and_keeps_its_progress() {
+        let (sender, _receiver) = flume::bounded::<Watched>(1);
+        let runs = AtomicUsize::new(0);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            runtime().block_on(restarting(
+                Resource::Services,
+                &sender,
+                async |progress| match runs.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        assert!(!progress.done(), "the first list");
+                        panic!("a bug");
+                    }
+                    _ => assert!(progress.done(), "a relist: the progress was kept"),
+                },
+            ));
+        });
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        let failures: Vec<_> = (snapshotter.snapshot().into_vec().into_iter())
+            .filter(|(key, ..)| key.key().name() == FAILURES)
+            .map(|(key, _, _, value)| {
+                let labels: Vec<_> = key.key().labels().map(|l| l.value().to_owned()).collect();
+                (labels, value)
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [(vec!["services".to_owned()], DebugValue::Counter(1))]
+        );
+    }
+
+    /// A watch that keeps panicking ends, after its backoff, once the channel has no reader: it is not started again.
+    #[test]
+    fn a_watch_that_panics_ends_when_the_channel_has_no_reader() {
+        let (sender, receiver) = flume::bounded::<Watched>(1);
+        drop(receiver);
+        let runs = AtomicUsize::new(0);
+        let start = Instant::now();
+        runtime().block_on(restarting(Resource::Namespaces, &sender, async |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            panic!("a bug");
+        }));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(start.elapsed() < BACKOFF_MAX);
+    }
+
+    /// Only a watch start answered with 410 is relisted; a 401 or any other failure is retried as it is.
+    #[test]
+    fn only_a_watch_start_gone_is_relisted() {
+        let api = |code| {
+            kube::Error::Api(
+                Status::failure("an error", "Reason")
+                    .with_code(code)
+                    .boxed(),
+            )
+        };
+        assert!(gone_at_start(&watcher::Error::WatchStartFailed(api(410))));
+        assert!(!gone_at_start(&watcher::Error::WatchStartFailed(api(401))));
+        assert!(!gone_at_start(&watcher::Error::WatchFailed(api(410))));
+        assert!(!gone_at_start(&watcher::Error::InitialListFailed(api(410))));
+        assert!(!gone_at_start(&watcher::Error::NoResourceVersion));
     }
 }
