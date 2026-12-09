@@ -971,6 +971,44 @@ fn spec_s2_4_3_an_address_of_the_endpoints_of_two_services_points_to_both() {
     }
 }
 
+/// An address that the endpoints of more Services than `bounds.endpoints` share keeps that many PTR records, the
+/// first by target, and the rest are counted: the build succeeds, as a set past `Limits::records_per_rrset` would
+/// refuse the zone.
+#[test]
+fn d225_an_address_keeps_as_many_pointers_as_the_endpoints_bound() {
+    let bound = 3;
+    let mut settings = settings();
+    settings.bounds.endpoints = bound;
+    let (mut services, mut slices) = (Vec::new(), Vec::new());
+    for n in 0..=bound {
+        let mut service: core::Service = api("services", "db");
+        service.metadata.name = Some(format!("s{n}"));
+        services.push(Service::try_from(&service).expect("a Service"));
+        let mut slice: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
+        slice.metadata.name = Some(format!("s{n}-1"));
+        let labels = slice.metadata.labels.as_mut().expect("labels");
+        labels.insert("kubernetes.io/service-name".to_owned(), format!("s{n}"));
+        slices.push(EndpointSlice::try_from(&slice).expect("a slice"));
+    }
+    let mut mirror = Mirror::new(settings);
+    mirror.replace(List::Services(services));
+    mirror.replace(List::Slices(slices));
+    let version = build(&mirror, BEFORE);
+    // One a Service too many at each of `db`'s two addresses.
+    assert_eq!(version.left_out.pointers, 2);
+    let ptr = Question::new(
+        Name::reverse(IpAddr::from([10, 244, 0, 7])),
+        RecordType::PTR,
+    );
+    let zone = zone_of(&version, &ptr.name).expect("a reverse zone");
+    let answer = answered(&zone.answer(&ptr));
+    assert_eq!(answer.len(), bound, "{answer:?}");
+    for n in 0..bound {
+        let target = format!("db-0.s{n}.labelled.svc.cluster.local.");
+        assert!(answer.iter().any(|r| r.ends_with(&target)), "{answer:?}");
+    }
+}
+
 /// The Service of `ns_service` is held whatever the namespace filter, its addresses the NS's, and published only where
 /// the filter admits it.
 #[test]
@@ -1080,6 +1118,9 @@ fn d225_a_key_gone_where_a_bound_left_keys_out_wants_a_relist() {
     assert!(mirror.wants_relist());
     mirror.apply(Event::Service(Change::Applied(services[0].clone())));
     assert!(mirror.wants_relist());
+    // A second one held keeps it so.
+    mirror.apply(Event::Service(Change::Deleted(services[1].clone())));
+    assert!(mirror.wants_relist());
     mirror.replace(List::Services(services.clone()));
     assert!(!mirror.wants_relist());
 
@@ -1115,6 +1156,19 @@ fn d225_builds_are_a_second_or_their_own_duration_apart() {
         debounce.pause(Duration::from_secs(3)),
         Duration::from_secs(3)
     );
+}
+
+/// A pause between builds under a second is refused: the serial would not follow the clock.
+#[test]
+fn d225_a_pause_under_a_second_is_refused() {
+    let mut settings = settings();
+    settings.debounce.min_interval = Duration::from_millis(999);
+    assert_eq!(
+        settings.validate(),
+        Err(SettingsError::MinInterval(Duration::from_millis(999)))
+    );
+    settings.debounce.min_interval = Duration::from_secs(1);
+    assert_eq!(settings.validate(), Ok(()));
 }
 
 /// Reverse zones are refused that are under neither tree, listed twice, or the cluster domain's.

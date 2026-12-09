@@ -3327,8 +3327,10 @@ an Apple M5 shared with other builds:
   the end of a build to the start of the next, builds never queuing. Step 01's churn capture (a Deployment's ready
   pods 1 to 13 to 3) brought 78 slice changes in 12 s, up to 22 in a second, an IPv4 and an IPv6 slice changed
   together each time: a build every 1.3 s at most under such a stream at 50 000 Services (a 0.32 s build after a 1 s
-  pause), 25 % of a core, 6 % at 10 000; the answers lag a change by 1.4 s at most at 50 000 (the pause, then the
-  build; step 08 adds the swap). The serial, a second a version at most, stays behind the clock.
+  pause), 25 % of a core, 6 % at 10 000; the answers lag a change by 1.7 s at most at 50 000 (a change landing just after a
+  build starts waits out that build, the pause and the next build: 0.32 + 1 + 0.32 s; step 08 adds the swap). The serial, a second a version at most, stays behind the clock.
 - `Bounds::RECORDS` 2^20: twice the 100 000 Services of `Bounds::SERVICES` in this shape, about 480 MB a version.
 - Peak memory: the mirror, the version served and the build in progress. At 50 000 Services 91 + 117 + 192 = 400 MB;
-  at the bounds (100 000 Services and slices, 2^20 records) about 180 + 480 + 800 = 1.5 GB.
+  at 100 000 Services and slices and 2^20 records about 180 + 480 + 800 = 1.5 GB, and 1.7 GB at the 200 000 slices
+  `Bounds::SLICES` allows (the mirror doubling at most, to 360 MB). A Service's
+  records are built before they are counted: at most `records_per_service` of them, 65 536, 30 MB.

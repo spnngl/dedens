@@ -55,10 +55,14 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// [`SettingsError`] for a reverse zone that is under neither `in-addr.arpa` nor `ip6.arpa`, one listed twice,
-    /// or one that is, contains or lies within the cluster domain: a PTR record and a name of the cluster domain
-    /// would share a zone.
+    /// [`SettingsError`] for a [`min_interval`](Debounce::min_interval) under a second (the serial, the clock's
+    /// seconds, would not be ahead of the last, [`next_serial`](crate::next_serial)), a reverse zone that is under
+    /// neither `in-addr.arpa` nor `ip6.arpa`, one listed twice, or one that is, contains or lies within the cluster
+    /// domain: a PTR record and a name of the cluster domain would share a zone.
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.debounce.min_interval < Debounce::MIN_INTERVAL {
+            return Err(SettingsError::MinInterval(self.debounce.min_interval));
+        }
         for (n, apex) in self.reverse.iter().enumerate() {
             let labels: Vec<&[u8]> = apex.labels().collect();
             let arpa = matches!(
@@ -86,6 +90,9 @@ impl Settings {
 /// Settings [`Settings::validate`] refuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
+    /// A pause between builds under [`Debounce::MIN_INTERVAL`].
+    #[error("the pause between builds, {0:?}, is under a second")]
+    MinInterval(Duration),
     /// A reverse zone that is under neither `in-addr.arpa` nor `ip6.arpa`.
     #[error("reverse zone {0} is under neither in-addr.arpa nor ip6.arpa")]
     ReverseOutsideArpa(Name<'static>),
@@ -269,7 +276,9 @@ impl Bounds {
     /// take, a version of about 470 MB (`docs/benchmarks.md` "Kubernetes zone build (D225)").
     pub const RECORDS: usize = 1 << 20;
     /// Records of a Service: 2^16, four times the about 15,000 of a Service of [`ENDPOINTS`](Self::ENDPOINTS)
-    /// endpoints (two addresses and a PTR each), and a sixteenth of [`RECORDS`](Self::RECORDS).
+    /// endpoints (two addresses and a PTR each), and a sixteenth of [`RECORDS`](Self::RECORDS). SRV records count:
+    /// a Service of that many endpoints with 11 named ports or more (15,000 + 5000 a port past 65,536) is left out
+    /// whole.
     pub const RECORDS_PER_SERVICE: usize = 1 << 16;
 }
 
