@@ -4,10 +4,13 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::num::NonZeroU16;
 
 use crate::settings::{Namespaces, Settings};
 use crate::{
-    Endpoint, EndpointSlice, Endpoints, Invalid, Label, Namespace, Refusal, Service, ServiceKind,
+    Endpoint, EndpointSlice, Endpoints, Invalid, Label, Namespace, Protocol, Refusal, Service,
+    ServiceKind,
 };
 
 /// A watch event, of one of the three resources.
@@ -76,8 +79,76 @@ pub(crate) struct Held<T> {
     pub(crate) object: T,
 }
 
-/// The `EndpointSlices` of a Service, by name.
-pub(crate) type Slices = BTreeMap<Box<str>, Held<EndpointSlice>>;
+/// What the records of a headless Service read of a slice (D225), and all the mirror keeps of it: the ready
+/// endpoints' first address and hostname, in order, and the ports that have a name and a number. A slice of no ready
+/// endpoint, or of `FQDN`s (D221), holds none of either, so that two versions publish the same records when they are
+/// equal, as `CoreDNS`'s `endpointsEquivalent` (`controller.go`) compares them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Ready {
+    /// The ready endpoints' first address (of an endpoint the controller writes one, kubernetes/kubernetes#106267)
+    /// and hostname.
+    pub(crate) endpoints: Vec<(IpAddr, Option<Label>)>,
+    /// The named ports: name, protocol, number.
+    pub(crate) ports: Vec<(Label, Protocol, NonZeroU16)>,
+}
+
+impl Ready {
+    /// What the records read of `slice`.
+    fn of(slice: &EndpointSlice) -> Self {
+        fn ready<A: Copy>(
+            endpoints: &[Endpoint<A>],
+            address: fn(A) -> IpAddr,
+        ) -> Vec<(IpAddr, Option<Label>)> {
+            (endpoints.iter())
+                .filter(|endpoint| endpoint.ready())
+                .filter_map(|endpoint| {
+                    let first = *endpoint.addresses().first()?;
+                    Some((address(first), endpoint.hostname().cloned()))
+                })
+                .collect()
+        }
+        let endpoints = match slice.endpoints() {
+            Endpoints::Ipv4(endpoints) => ready(endpoints, IpAddr::V4),
+            Endpoints::Ipv6(endpoints) => ready(endpoints, IpAddr::V6),
+            // D221: an FQDN slice publishes nothing.
+            Endpoints::Fqdn(_) => Vec::new(),
+        };
+        if endpoints.is_empty() {
+            return Self::default();
+        }
+        let ports = (slice.ports().iter())
+            .filter_map(|port| Some((port.name()?.clone(), port.protocol(), port.number()?)))
+            .collect();
+        Self { endpoints, ports }
+    }
+
+    /// Whether it publishes a record.
+    pub(crate) fn publishes(&self) -> bool {
+        !self.endpoints.is_empty()
+    }
+}
+
+/// A slice as held: what its records read, and what it dropped.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    /// What the records read.
+    pub(crate) ready: Ready,
+    /// What it dropped, by check (D223).
+    dropped: Vec<Invalid>,
+}
+
+impl Stored {
+    /// `slice` as held.
+    fn of(slice: &EndpointSlice) -> Self {
+        Self {
+            ready: Ready::of(slice),
+            dropped: slice.dropped().to_vec(),
+        }
+    }
+}
+
+/// The slices of a Service, by name.
+pub(crate) type Slices = BTreeMap<Box<str>, Held<Stored>>;
 
 /// The objects of a namespace.
 #[derive(Debug, Clone, Default)]
@@ -95,15 +166,70 @@ impl Space {
     fn is_empty(&self) -> bool {
         self.services.is_empty() && self.owners.is_empty()
     }
+
+    /// Whether `service`, of this namespace, has a record: an `ExternalName` of an address has none (D221), a headless
+    /// Service has when a slice of it has a ready endpoint.
+    fn publishes(&self, service: &Service) -> bool {
+        match service.kind() {
+            ServiceKind::ExternalAddress(_) => false,
+            ServiceKind::Headless => (self.slices.get(service.name().as_str()))
+                .is_some_and(|slices| slices.values().any(|held| held.object.ready.publishes())),
+            ServiceKind::Cluster(_) | ServiceKind::External(_) => true,
+        }
+    }
+}
+
+/// What a resource's bound did, and whether a list of it was replaced: what [`Mirror::wants_relist`] and
+/// [`Mirror::synced`] say.
+#[derive(Debug, Clone, Copy, Default)]
+struct Room {
+    /// Whether a list of the resource was ever replaced.
+    listed: bool,
+    /// Whether the bound left a key out since the list was last replaced.
+    full: bool,
+    /// Whether a key went while `full`: the room it freed may fit a key left out, which only a list brings back.
+    freed: bool,
+}
+
+impl Room {
+    /// A list of the resource replaces what is held: the bound starts afresh.
+    fn listing(&mut self) {
+        *self = Self {
+            listed: true,
+            ..Self::default()
+        };
+    }
+
+    /// A key was left out by the bound.
+    fn left_out(&mut self) {
+        self.full = true;
+    }
+
+    /// A key held went.
+    fn removed(&mut self) {
+        self.freed |= self.full;
+    }
+}
+
+/// The [`Room`] of each resource.
+#[derive(Debug, Clone, Copy, Default)]
+struct Rooms {
+    /// The Services'.
+    services: Room,
+    /// The slices'.
+    slices: Room,
+    /// The Namespaces'.
+    namespaces: Room,
 }
 
 /// The Services, `EndpointSlices` and Namespaces of the cluster, as the watches last said, filtered by
 /// [`Settings::namespaces`]. Each change says whether the records changed ([`apply`](Self::apply),
 /// [`replace`](Self::replace)): the caller builds a version ([`build`](Self::build)) only then.
 ///
-/// An `EndpointSlice` without `kubernetes.io/service-name` publishes nothing and is not held. The bounds of
-/// [`Settings::bounds`] leave the newest key out, counted in [`hits`](Self::hits); an update of a held key always
-/// lands.
+/// An `EndpointSlice` without `kubernetes.io/service-name` publishes nothing and is not held, and of one held only what
+/// the records read is (`Ready`). The Service of [`Settings::ns_service`] is held whatever the namespace filter (its
+/// addresses are the NS's), published only where the filter admits it. The bounds of [`Settings::bounds`] leave the
+/// newest key out, counted in [`hits`](Self::hits); an update of a held key always lands.
 #[derive(Debug, Clone)]
 pub struct Mirror {
     /// What it was built with.
@@ -118,6 +244,8 @@ pub struct Mirror {
     seq: u64,
     /// The bounds hit.
     hits: Hits,
+    /// What the bounds did to each resource.
+    rooms: Rooms,
     /// What the slices held dropped, by check (D223): a gauge.
     dropped: HashMap<Invalid, usize>,
 }
@@ -133,6 +261,7 @@ impl Mirror {
             counts: Counts::default(),
             seq: 0,
             hits: Hits::default(),
+            rooms: Rooms::default(),
             dropped: HashMap::new(),
         }
     }
@@ -153,6 +282,24 @@ impl Mirror {
     #[must_use]
     pub const fn hits(&self) -> Hits {
         self.hits
+    }
+
+    /// Whether each of the three lists was replaced ([`replace`](Self::replace)) at least once: the mirror is built
+    /// from the whole cluster, what step 08's readiness waits for.
+    #[must_use]
+    pub const fn synced(&self) -> bool {
+        let rooms = &self.rooms;
+        rooms.services.listed && rooms.slices.listed && rooms.namespaces.listed
+    }
+
+    /// Whether a relist (a list [`replace`](Self::replace)d) would bring back keys a bound left out: a key went while
+    /// one was left out, so that the room it freed may fit it. Sticky: [`replace`](Self::replace) of the resource
+    /// clears it. Otherwise a key left out stays out until it is modified or the watch relists, which kube-rs does
+    /// only on an error: step 08 restarts the watches on it. A relist admits the keys in the API's order, not by age.
+    #[must_use]
+    pub const fn wants_relist(&self) -> bool {
+        let rooms = &self.rooms;
+        rooms.services.freed || rooms.slices.freed || rooms.namespaces.freed
     }
 
     /// The endpoints and ports the slices held dropped (D223, [`EndpointSlice::dropped`]), by check: a gauge, 0
@@ -177,7 +324,7 @@ impl Mirror {
                 (Some(namespace), Some(name)) => self.remove_service(namespace, name),
                 _ => false,
             },
-            Event::Slice(Change::Applied(slice)) => self.add_slice(slice),
+            Event::Slice(Change::Applied(slice)) => self.add_slice(&slice),
             Event::Slice(Change::Deleted(slice)) => {
                 self.remove_slice(slice.namespace().as_str(), slice.name())
             }
@@ -201,6 +348,7 @@ impl Mirror {
         let mut changed = false;
         match list {
             List::Services(services) => {
+                self.rooms.services.listing();
                 let listed: BTreeSet<(&str, &str)> = services
                     .iter()
                     .map(|s| (s.namespace().as_str(), s.name().as_str()))
@@ -220,6 +368,7 @@ impl Mirror {
                 }
             }
             List::Slices(slices) => {
+                self.rooms.slices.listing();
                 let listed: BTreeSet<(&str, &str)> = slices
                     .iter()
                     .map(|s| (s.namespace().as_str(), s.name()))
@@ -235,10 +384,11 @@ impl Mirror {
                     changed |= self.remove_slice(ns.as_str(), &name);
                 }
                 for slice in slices {
-                    changed |= self.add_slice(slice);
+                    changed |= self.add_slice(&slice);
                 }
             }
             List::Namespaces(namespaces) => {
+                self.rooms.namespaces.listing();
                 let listed: BTreeSet<&str> = namespaces.iter().map(|n| n.name().as_str()).collect();
                 let gone: Vec<Label> = self
                     .namespaces
@@ -274,6 +424,13 @@ impl Mirror {
         }
     }
 
+    /// Whether the Service `namespace`/`name` is [`Settings::ns_service`]: held whatever the namespace filter, its
+    /// addresses being `ns.dns.<zone>`'s as `CoreDNS` finds its own Service whatever `namespaces` says.
+    fn is_ns_service(&self, namespace: &str, name: &str) -> bool {
+        (self.settings.ns_service.as_ref())
+            .is_some_and(|key| key.namespace.as_str() == namespace && key.name.as_str() == name)
+    }
+
     /// The next key's place in the order.
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
@@ -283,7 +440,8 @@ impl Mirror {
     /// `service` held: true when its records changed.
     fn add_service(&mut self, service: Service) -> bool {
         let namespace = service.namespace().as_str();
-        if !self.admits(namespace) {
+        let glue = self.is_ns_service(namespace, service.name().as_str());
+        if !(self.admits(namespace) || glue) {
             return false;
         }
         let visible = self.visible(namespace);
@@ -294,23 +452,26 @@ impl Mirror {
         if let Some(held) = held {
             let changed = held.object != service;
             held.object = service;
-            return changed && visible;
+            return changed && (visible || glue);
         }
         if self.counts.services >= self.settings.bounds.services {
             self.hits.services += 1;
+            self.rooms.services.left_out();
             return false;
         }
         let seq = self.next_seq();
         let space = self.spaces.entry(service.namespace().clone()).or_default();
+        let name = service.name().clone();
+        let publishes = space.publishes(&service);
         space.services.insert(
-            service.name().clone(),
+            name,
             Held {
                 seq,
                 object: service,
             },
         );
         self.counts.services += 1;
-        visible
+        glue || (visible && publishes)
     }
 
     /// The Service `namespace`/`name` gone: true when it was held, in a version.
@@ -318,18 +479,21 @@ impl Mirror {
         let Some(space) = self.spaces.get_mut(namespace) else {
             return false;
         };
-        let removed = space.services.remove(name).is_some();
+        let removed = space.services.remove(name);
+        let publishes = (removed.as_ref()).is_some_and(|held| space.publishes(&held.object));
         if space.is_empty() {
             self.spaces.remove(namespace);
         }
-        if removed {
+        if removed.is_some() {
             self.counts.services -= 1;
+            self.rooms.services.removed();
         }
-        removed && self.visible(namespace)
+        removed.is_some() && self.is_ns_service(namespace, name)
+            || publishes && self.visible(namespace)
     }
 
     /// `slice` held, in place of its previous version: true when the records changed.
-    fn add_slice(&mut self, slice: EndpointSlice) -> bool {
+    fn add_slice(&mut self, slice: &EndpointSlice) -> bool {
         let namespace = slice.namespace().as_str();
         if !self.admits(namespace) {
             return false;
@@ -357,28 +521,34 @@ impl Mirror {
                 .and_then(|slices| slices.get_mut(slice.name()))
                 .map(|held| (held, reads))
         });
+        let stored = Stored::of(slice);
         if let Some((held, reads)) = held {
-            let old = std::mem::replace(&mut held.object, slice);
-            changed |= reads && visible && !same_records(&old, &held.object);
-            count(&mut self.dropped, held.object.dropped(), true);
-            count(&mut self.dropped, old.dropped(), false);
+            let old = std::mem::replace(&mut held.object, stored);
+            changed |= reads && visible && old.ready != held.object.ready;
+            count(&mut self.dropped, &held.object.dropped, true);
+            count(&mut self.dropped, &old.dropped, false);
             return changed;
         }
         if self.counts.slices >= self.settings.bounds.slices {
             self.hits.slices += 1;
+            self.rooms.slices.left_out();
             return changed;
         }
         let seq = self.next_seq();
-        count(&mut self.dropped, slice.dropped(), true);
+        count(&mut self.dropped, &stored.dropped, true);
         let space = self.spaces.entry(slice.namespace().clone()).or_default();
         let reads = reads_slices(&space.services, service.as_str());
-        let publishes = publishes(&slice);
+        let publishes = stored.ready.publishes();
         space.owners.insert(slice.name().into(), service.clone());
+        let held = Held {
+            seq,
+            object: stored,
+        };
         space
             .slices
             .entry(service)
             .or_default()
-            .insert(slice.name().into(), Held { seq, object: slice });
+            .insert(slice.name().into(), held);
         self.counts.slices += 1;
         changed || (reads && visible && publishes)
     }
@@ -397,9 +567,10 @@ impl Mirror {
             if let Some(held) = slices.get_mut().remove(name) {
                 changed = visible
                     && reads_slices(&space.services, slices.key().as_str())
-                    && publishes(&held.object);
-                count(&mut self.dropped, held.object.dropped(), false);
+                    && held.object.ready.publishes();
+                count(&mut self.dropped, &held.object.dropped, false);
                 self.counts.slices -= 1;
+                self.rooms.slices.removed();
             }
             if slices.get().is_empty() {
                 slices.remove();
@@ -419,6 +590,7 @@ impl Mirror {
         }
         if self.counts.namespaces >= self.settings.bounds.namespaces {
             self.hits.namespaces += 1;
+            self.rooms.namespaces.left_out();
             return false;
         }
         self.namespaces.insert(name.clone());
@@ -431,6 +603,7 @@ impl Mirror {
         let removed = self.namespaces.remove(name);
         if removed {
             self.counts.namespaces -= 1;
+            self.rooms.namespaces.removed();
         }
         removed
     }
@@ -452,32 +625,29 @@ fn count(gauge: &mut HashMap<Invalid, usize>, dropped: &[Invalid], add: bool) {
     }
 }
 
-/// Whether a slice publishes a record: it has a ready endpoint of an address (an FQDN slice publishes nothing,
-/// D221).
-fn publishes(slice: &EndpointSlice) -> bool {
-    match slice.endpoints() {
-        Endpoints::Ipv4(endpoints) => endpoints.iter().any(Endpoint::ready),
-        Endpoints::Ipv6(endpoints) => endpoints.iter().any(Endpoint::ready),
-        Endpoints::Fqdn(_) => false,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use dedens_testkit::kubernetes::Request;
+    use k8s_openapi::api::core::v1 as core;
 
-/// Whether two versions of a slice publish the same records: the same ready endpoints, by first address and
-/// hostname, in order, and the same ports when they have any (`CoreDNS` `endpointsEquivalent`, `controller.go`,
-/// compares the ready addresses and the ports).
-fn same_records(old: &EndpointSlice, new: &EndpointSlice) -> bool {
-    let endpoints = match (old.endpoints(), new.endpoints()) {
-        (Endpoints::Ipv4(old), Endpoints::Ipv4(new)) => same_ready(old, new),
-        (Endpoints::Ipv6(old), Endpoints::Ipv6(new)) => same_ready(old, new),
-        _ => !publishes(old) && !publishes(new),
-    };
-    endpoints && (old.ports() == new.ports() || !publishes(new))
-}
+    use super::{Change, Event, List, Mirror, Service};
+    use crate::Settings;
 
-/// Whether two lists of endpoints have the same ready ones, by first address and hostname.
-fn same_ready<A: PartialEq>(old: &[Endpoint<A>], new: &[Endpoint<A>]) -> bool {
-    fn key<A>(e: &Endpoint<A>) -> Option<(Option<&A>, Option<&Label>)> {
-        e.ready().then(|| (e.addresses().first(), e.hostname()))
+    /// A namespace's space, emptied by its last Service going, is not kept: the mirror's memory follows what the
+    /// cluster holds, which no version shows.
+    #[test]
+    fn a_space_emptied_is_dropped() {
+        let body = Request::read("1.35", "services").body;
+        let list: k8s_openapi::List<core::Service> = serde_json::from_slice(&body).expect("a list");
+        let services: Vec<Service> = (list.items.iter())
+            .map(|s| Service::try_from(s).expect("a Service"))
+            .collect();
+        let mut mirror = Mirror::new(Settings::new("cluster.local.".parse().expect("a name")));
+        mirror.replace(List::Services(services.clone()));
+        assert!(!mirror.spaces.is_empty());
+        for service in services {
+            mirror.apply(Event::Service(Change::Deleted(service)));
+        }
+        assert!(mirror.spaces.is_empty());
     }
-    old.iter().filter_map(key).eq(new.iter().filter_map(key))
 }

@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use dedens_kubernetes::{
-    Bounds, Change, EndpointSlice, Event, Invalid, List, Mirror, Namespace, Namespaces, Selector,
-    Service, ServiceKey, Settings, Version, next_serial,
+    Bounds, Change, Debounce, EndpointSlice, Event, Invalid, List, Mirror, Namespace, Namespaces,
+    Selector, Service, ServiceKey, Settings, SettingsError, Version, next_serial,
 };
 use dedens_proto::{Name, Question, Rcode, Record, RecordType, Serial};
 use dedens_testkit::kubernetes::coredns;
@@ -75,6 +76,19 @@ where
     (list.items.into_iter())
         .find(|item| item.metadata().name.as_deref() == Some(name))
         .expect("the item")
+}
+
+/// The slice `name` of the list capture, its `endpoints` edited as JSON by `edit`: the field is a list on one minor
+/// and an option of one on another (PR #243), so that the tests do not name it.
+#[track_caller]
+fn slice_with(
+    name: &str,
+    edit: impl FnOnce(&mut Vec<serde_json::Value>),
+) -> discovery::EndpointSlice {
+    let slice: discovery::EndpointSlice = api("endpointslices", name);
+    let mut json = serde_json::to_value(slice).expect("JSON");
+    edit(json["endpoints"].as_array_mut().expect("endpoints"));
+    serde_json::from_value(json).expect("a slice")
 }
 
 /// A mirror of `settings` holding the three lists.
@@ -304,7 +318,16 @@ fn the_watch_events_applied_in_order_build_what_their_result_listed_builds() {
         });
     let mut namespaces: BTreeMap<(String, String), Namespace> =
         keyed(items("namespaces"), |n| key(n.name(), n.name()));
-    let mut changed = 0;
+    // What a version holds, to see each event change it or not.
+    let held = |mirror: &Mirror| {
+        let version = build(mirror, BEFORE);
+        (
+            all_records(&version),
+            version.namespaces,
+            version.ns_addressed,
+        )
+    };
+    let (mut changed, mut before) = (0, held(&watched));
     for event in events() {
         match &event {
             Event::Service(change) => fold(&mut services, change, |s| key(s.namespace(), s.name())),
@@ -313,7 +336,11 @@ fn the_watch_events_applied_in_order_build_what_their_result_listed_builds() {
             }),
             Event::Namespace(change) => fold(&mut namespaces, change, |n| key(n.name(), n.name())),
         }
-        changed += usize::from(watched.apply(event));
+        let said = watched.apply(event.clone());
+        let after = held(&watched);
+        assert_eq!(said, before != after, "{event:?}");
+        changed += usize::from(said);
+        before = after;
     }
     assert!(changed > 5, "{changed} events changed the records");
     let mut at_once = Mirror::new(settings());
@@ -434,8 +461,9 @@ fn each_change_of_a_slice_says_whether_the_records_changed() {
         slice.metadata = like.metadata.clone();
         slice
     };
-    let mut moved_address = db.clone();
-    moved_address.endpoints[0].addresses = vec!["10.244.0.70".to_owned()];
+    let moved_address = slice_with("db-gkh2p", |endpoints| {
+        endpoints[0]["addresses"] = serde_json::json!(["10.244.0.70"]);
+    });
     let mut renumbered = db.clone();
     renumbered.ports.as_mut().expect("ports")[0].port = Some(5433);
     let mut moved = db.clone();
@@ -474,8 +502,7 @@ fn a_refused_object_goes_as_a_deleted_one() {
         name("dual-stack.labelled.svc.cluster.local."),
         RecordType::A,
     );
-    let mut mirror = Mirror::new(settings());
-    mirror.replace(List::Services(items("services")));
+    let mut mirror = listed(settings());
     let mut db: core::Service = api("services", "db");
     db.spec.as_mut().expect("a spec").cluster_ip = Some("10.96.0.256".to_owned());
     db.spec.as_mut().expect("a spec").cluster_ips = None;
@@ -508,8 +535,9 @@ fn a_refused_object_goes_as_a_deleted_one() {
 fn the_endpoints_dropped_are_counted_while_their_slice_is_held() {
     let mut mirror = listed(settings());
     assert_eq!(mirror.dropped().count(), 0);
-    let mut web: discovery::EndpointSlice = api("endpointslices", "web-ftvd7");
-    web.endpoints[0].addresses = vec!["10.244.0.256".to_owned()];
+    let web = slice_with("web-ftvd7", |endpoints| {
+        endpoints[0]["addresses"] = serde_json::json!(["10.244.0.256"]);
+    });
     let web = EndpointSlice::try_from(&web).expect("a slice");
     mirror.apply(Event::Slice(Change::Applied(web.clone())));
     assert_eq!(
@@ -629,16 +657,20 @@ fn d115_the_endpoints_bound_keeps_the_oldest_slices() {
 fn d115_a_headless_name_holds_as_many_addresses_as_the_bound() {
     let mut settings = settings();
     settings.bounds.endpoints = 150;
-    let mut slice: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
-    let first = slice.endpoints[0].clone();
-    slice.endpoints = (0..150_u8)
-        .map(|n| {
-            let mut endpoint = first.clone();
-            endpoint.addresses = vec![format!("10.244.1.{n}")];
-            endpoint.hostname = None;
-            endpoint
-        })
-        .collect();
+    let slice = slice_with("db-gkh2p", |endpoints| {
+        let first = endpoints[0].clone();
+        *endpoints = (0..150_u8)
+            .map(|n| {
+                let mut endpoint = first.clone();
+                endpoint["addresses"] = serde_json::json!([format!("10.244.1.{n}")]);
+                endpoint
+                    .as_object_mut()
+                    .expect("an endpoint")
+                    .remove("hostname");
+                endpoint
+            })
+            .collect();
+    });
     let mut mirror = Mirror::new(settings);
     mirror.replace(List::Services(items("services")));
     mirror.replace(List::Slices(vec![
@@ -777,6 +809,7 @@ fn d225_the_default_bounds() {
             namespaces: 100_000,
             endpoints: 5000,
             records: 1 << 20,
+            records_per_service: 1 << 16,
         }
     );
 }
@@ -878,4 +911,213 @@ fn rfc1982_s3_2_each_serial_is_ahead_of_the_last() {
     );
     // The clock's low 32 bits.
     assert_eq!(next_serial((1 << 32) + 7, None), Serial::new(7));
+}
+
+/// A Service whose records pass `bounds.records_per_service` is left out whole and counted, the others kept; one that
+/// fills it exactly is kept.
+#[test]
+fn d115_the_records_of_a_service_bound_leaves_it_out_whole() {
+    let mut settings = settings();
+    settings.namespaces = Namespaces::Listed(["default".parse().expect("a label")].into());
+    let oversized = |settings: &Settings, bound: usize| {
+        let mut settings = settings.clone();
+        settings.bounds.records_per_service = bound;
+        build(&listed(settings), BEFORE).left_out.oversized
+    };
+    // `kubernetes` is the only Service of `default`: its records fill the least bound that keeps it.
+    let fits = (1..16).find(|&bound| oversized(&settings, bound) == 0);
+    let fits = fits.expect("a bound that keeps it");
+    assert!(fits > 1);
+    assert_eq!(oversized(&settings, fits - 1), 1);
+
+    let mut settings = self::settings();
+    settings.bounds.records_per_service = fits;
+    let version = build(&listed(settings), BEFORE);
+    assert!(version.left_out.oversized > 0, "{:?}", version.left_out);
+    assert_eq!(version.left_out.services, 0);
+    let kubernetes = Question::new(name("kubernetes.default.svc.cluster.local."), RecordType::A);
+    assert_eq!(answered(&version.zone.answer(&kubernetes)).len(), 1);
+    let db = Question::new(name("db.labelled.svc.cluster.local."), RecordType::A);
+    assert_eq!(version.zone.answer(&db).rcode(), Rcode::NXDOMAIN);
+}
+
+/// An address that is the endpoint of two Services points to the name of each (`CoreDNS` `serviceRecordForIP`), once.
+#[test]
+fn spec_s2_4_3_an_address_of_the_endpoints_of_two_services_points_to_both() {
+    let mut service: core::Service = api("services", "db");
+    service.metadata.name = Some("other".to_owned());
+    let mut slice: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
+    slice.metadata.name = Some("other-1".to_owned());
+    let labels = slice.metadata.labels.as_mut().expect("labels");
+    labels.insert("kubernetes.io/service-name".to_owned(), "other".to_owned());
+    let mut mirror = listed(settings());
+    // A headless Service has no record until a slice of it has a ready endpoint.
+    let service = Service::try_from(&service).expect("a Service");
+    assert!(!mirror.apply(Event::Service(Change::Applied(service))));
+    let slice = EndpointSlice::try_from(&slice).expect("a slice");
+    assert!(mirror.apply(Event::Slice(Change::Applied(slice))));
+    let version = build(&mirror, BEFORE);
+    let ptr = Question::new(
+        Name::reverse(IpAddr::from([10, 244, 0, 7])),
+        RecordType::PTR,
+    );
+    let zone = zone_of(&version, &ptr.name).expect("a reverse zone");
+    let answer = answered(&zone.answer(&ptr));
+    assert_eq!(answer.len(), 2, "{answer:?}");
+    for target in ["db-0.db.labelled", "db-0.other.labelled"] {
+        let target = format!("{target}.svc.cluster.local.");
+        assert!(answer.iter().any(|r| r.ends_with(&target)), "{answer:?}");
+    }
+}
+
+/// The Service of `ns_service` is held whatever the namespace filter, its addresses the NS's, and published only where
+/// the filter admits it.
+#[test]
+fn the_ns_service_is_held_whatever_the_namespace_filter() {
+    let mut settings = settings();
+    settings.namespaces = Namespaces::Listed(["plain".parse().expect("a label")].into());
+    let mut mirror = listed(settings);
+    let version = build(&mirror, BEFORE);
+    assert!(version.ns_addressed);
+    let ns = Question::new(name("ns.dns.cluster.local."), RecordType::A);
+    assert_eq!(answered(&version.zone.answer(&ns)).len(), 1);
+    let kube_dns = Question::new(
+        name("kube-dns.kube-system.svc.cluster.local."),
+        RecordType::A,
+    );
+    assert_eq!(version.zone.answer(&kube_dns).rcode(), Rcode::NXDOMAIN);
+
+    let services: Vec<Service> = items("services");
+    let held = |name: &str| {
+        let service = services.iter().find(|s| s.name().as_str() == name);
+        service.expect("a Service").clone()
+    };
+    // Another Service of a namespace left out changes nothing; the NS Service going changes the NS.
+    assert!(!mirror.apply(Event::Service(Change::Deleted(held("db")))));
+    assert!(!mirror.apply(Event::Service(Change::Applied(held("db")))));
+    assert!(mirror.apply(Event::Service(Change::Deleted(held("kube-dns")))));
+    assert!(!build(&mirror, BEFORE).ns_addressed);
+    assert!(mirror.apply(Event::Service(Change::Applied(held("kube-dns")))));
+    assert!(build(&mirror, BEFORE).ns_addressed);
+}
+
+/// A key goes while a bound left keys out: the room it frees may fit one, which only a relist brings back, so the
+/// mirror says so until the list of the resource is replaced.
+#[test]
+fn d225_a_key_gone_where_a_bound_left_keys_out_wants_a_relist() {
+    let mut settings = settings();
+    settings.bounds = Bounds {
+        services: 3,
+        slices: 4,
+        namespaces: 2,
+        ..Bounds::default()
+    };
+    let mut mirror = Mirror::new(settings);
+    assert!(!mirror.synced());
+    mirror.replace(List::Services(items("services")));
+    mirror.replace(List::Slices(items("endpointslices")));
+    assert!(!mirror.synced());
+    mirror.replace(List::Namespaces(items("namespaces")));
+    assert!(mirror.synced());
+    assert!(!mirror.wants_relist());
+
+    let services: Vec<Service> = items("services");
+    let slices: Vec<EndpointSlice> = items("endpointslices");
+    let namespaces: Vec<Namespace> = items("namespaces");
+    // A key left out going frees no room.
+    let last = services.last().expect("Services").clone();
+    mirror.apply(Event::Service(Change::Deleted(last)));
+    assert!(!mirror.wants_relist());
+    // One held does, sticky, until the resource's list is replaced.
+    mirror.apply(Event::Service(Change::Deleted(services[0].clone())));
+    assert!(mirror.wants_relist());
+    mirror.apply(Event::Service(Change::Applied(services[0].clone())));
+    assert!(mirror.wants_relist());
+    mirror.replace(List::Services(services.clone()));
+    assert!(!mirror.wants_relist());
+
+    mirror.apply(Event::Slice(Change::Deleted(slices[0].clone())));
+    assert!(mirror.wants_relist());
+    mirror.replace(List::Slices(slices));
+    assert!(!mirror.wants_relist());
+
+    mirror.apply(Event::Namespace(Change::Deleted(namespaces[0].clone())));
+    assert!(mirror.wants_relist());
+    mirror.replace(List::Namespaces(namespaces));
+    assert!(!mirror.wants_relist());
+
+    // No bound hit, no room to want.
+    let mut mirror = listed(self::settings());
+    mirror.apply(Event::Service(Change::Deleted(services[0].clone())));
+    assert!(!mirror.wants_relist());
+}
+
+/// Builds wait a second, or as long as the last took, after each other: they never queue.
+#[test]
+fn d225_builds_are_a_second_or_their_own_duration_apart() {
+    let debounce = Debounce::default();
+    assert_eq!(
+        debounce.pause(Duration::from_millis(30)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        debounce.pause(Duration::from_secs(1)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        debounce.pause(Duration::from_secs(3)),
+        Duration::from_secs(3)
+    );
+}
+
+/// Reverse zones are refused that are under neither tree, listed twice, or the cluster domain's.
+#[test]
+fn the_reverse_zones_are_validated() {
+    let mut settings = settings();
+    assert_eq!(settings.validate(), Ok(()));
+    settings.reverse = vec![name("10.in-addr.arpa."), name("1.10.IN-ADDR.arpa.")];
+    assert_eq!(settings.validate(), Ok(()));
+    let refused = [
+        (
+            vec![name("example.")],
+            SettingsError::ReverseOutsideArpa(name("example.")),
+        ),
+        (
+            vec![name("arpa.")],
+            SettingsError::ReverseOutsideArpa(name("arpa.")),
+        ),
+        (
+            vec![name("in-addr.arpa."), name("IN-ADDR.arpa.")],
+            SettingsError::ReverseTwice(name("IN-ADDR.arpa.")),
+        ),
+    ];
+    for (reverse, error) in refused {
+        let mut settings = Settings::new(name("cluster.local."));
+        settings.reverse = reverse;
+        assert_eq!(settings.validate(), Err(error));
+    }
+    // A reverse zone that holds or lies within the cluster domain.
+    for (zone, reverse) in [
+        ("1.in-addr.arpa.", "in-addr.arpa."),
+        ("1.in-addr.arpa.", "2.1.in-addr.arpa."),
+    ] {
+        let mut settings = Settings::new(name(zone));
+        settings.reverse = vec![name(reverse)];
+        let error = SettingsError::ReverseOverlapsZone(name(reverse));
+        assert_eq!(settings.validate(), Err(error));
+    }
+}
+
+/// What `NOT_COMPARED` leaves out is still captured: an exclusion that matches no capture is stale.
+#[test]
+fn every_capture_not_compared_exists() {
+    let stems: Vec<String> = (coredns(crate::util::MINOR).into_iter())
+        .map(|(stem, _)| stem)
+        .collect();
+    for (prefix, why) in NOT_COMPARED {
+        assert!(
+            stems.iter().any(|stem| stem.starts_with(prefix)),
+            "{prefix}: {why}"
+        );
+    }
 }

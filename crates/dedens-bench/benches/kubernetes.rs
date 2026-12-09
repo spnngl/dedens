@@ -1,7 +1,8 @@
 //! The cluster domain of `dedens-kubernetes` (D225): mirrors of 10 000 and 50 000 Services made of step 01's captured
 //! objects renamed, each a `ClusterIP` Service with two named ports (`labelled/named-ports`), one in ten headless
 //! (`labelled/db`), each with a slice of 3 ready endpoints, 100 Services a namespace, the PTR records in
-//! `10.in-addr.arpa.`. `build`: a version from the mirror, its `alloc` less its `dealloc` the memory of a version;
+//! `10.in-addr.arpa.`. `mirror`: the objects cloned into a mirror, its `alloc` less its `dealloc` the memory of a
+//! mirror; `build`: a version from the mirror, its `alloc` less its `dealloc` the memory of a version;
 //! `apply`: `Zone::apply` of the changes one `EndpointSlice` change makes (an endpoint of a headless Service
 //! replaced), the incremental build, given the changes; `diff`: `Zone::diff` of the two versions (step 08, for a zone
 //! with a `transfer` list).
@@ -32,8 +33,8 @@ fn main() {
 /// The Services of the benches.
 const SERVICES: [usize; 2] = [10_000, 50_000];
 
-/// The minor whose captures are renamed.
-const MINOR: &str = "1.37";
+/// The minor whose captures are renamed: the oldest, whose types the bench is built with.
+const MINOR: &str = "1.35";
 
 /// The item `name` of the list capture `capture`.
 fn captured<T>(capture: &str, name: &str) -> T
@@ -46,6 +47,24 @@ where
     items
         .find(|item| item.metadata().name.as_deref() == Some(name))
         .expect("the item")
+}
+
+/// The IPv4 slice of the Service `service`: a slice's name is generated, the captures' differ by minor.
+fn ipv4_slice(service: &str) -> discovery::EndpointSlice {
+    let body = Request::read(MINOR, "endpointslices").body;
+    let list: k8s_openapi::List<discovery::EndpointSlice> =
+        k8s_openapi::serde_json::from_slice(&body).expect("a list");
+    let mut items = list.items.into_iter();
+    items
+        .find(|slice| {
+            let labels = slice.metadata.labels.as_ref();
+            labels
+                .and_then(|l| l.get("kubernetes.io/service-name"))
+                .map(String::as_str)
+                == Some(service)
+                && slice.address_type == "IPv4"
+        })
+        .expect("the slice")
 }
 
 /// The `n`th address of the `/16` whose second byte is `second`, counting into the next ones.
@@ -73,9 +92,8 @@ impl Objects {
     fn new(count: usize) -> Self {
         let cluster: core::Service = captured("services", "named-ports");
         let headless: core::Service = captured("services", "db");
-        let cluster_slice: discovery::EndpointSlice =
-            captured("endpointslices", "named-ports-8qv29");
-        let headless_slice: discovery::EndpointSlice = captured("endpointslices", "db-gkh2p");
+        let cluster_slice: discovery::EndpointSlice = ipv4_slice("named-ports");
+        let headless_slice: discovery::EndpointSlice = ipv4_slice("db");
         let namespace: core::Namespace = captured("namespaces", "plain");
         let mut objects = Self {
             services: Vec::with_capacity(count),
@@ -173,7 +191,7 @@ fn versions(count: usize) -> (Version, Version) {
     let objects = Objects::new(count);
     let mut mirror = objects.mirror();
     let before = mirror.build(Serial::new(1)).expect("a version");
-    let template: discovery::EndpointSlice = captured("endpointslices", "db-gkh2p");
+    let template: discovery::EndpointSlice = ipv4_slice("db");
     // Past every address of the mirror's.
     let moved = slice_shifted(&template, "ns0", "s0", 0, 3 * count);
     assert!(mirror.apply(Event::Slice(Change::Applied(moved))));
@@ -192,6 +210,12 @@ fn limits() -> Limits {
         records_per_rrset: Limits::default().records_per_rrset.max(Bounds::ENDPOINTS),
         ..Limits::default()
     }
+}
+
+#[divan::bench(args = SERVICES, sample_count = 10, sample_size = 1)]
+fn mirror(bencher: Bencher<'_, '_>, count: usize) {
+    let objects = Objects::new(count);
+    bencher.bench_local(|| black_box(&objects).mirror());
 }
 
 #[divan::bench(args = SERVICES, sample_count = 10, sample_size = 1)]

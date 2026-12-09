@@ -50,6 +50,51 @@ impl Settings {
             debounce: Debounce::default(),
         }
     }
+
+    /// Checks the settings no type holds: step 08's configuration parser calls it.
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError`] for a reverse zone that is under neither `in-addr.arpa` nor `ip6.arpa`, one listed twice,
+    /// or one that is, contains or lies within the cluster domain: a PTR record and a name of the cluster domain
+    /// would share a zone.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        for (n, apex) in self.reverse.iter().enumerate() {
+            let labels: Vec<&[u8]> = apex.labels().collect();
+            let arpa = matches!(
+                labels.as_slice(),
+                [.., tree, root]
+                    if root.eq_ignore_ascii_case(b"arpa")
+                        && (tree.eq_ignore_ascii_case(b"in-addr") || tree.eq_ignore_ascii_case(b"ip6"))
+            );
+            if !arpa {
+                return Err(SettingsError::ReverseOutsideArpa(apex.clone()));
+            }
+            let twice = (self.reverse[..n].iter())
+                .any(|other| apex.is_within(other) && other.is_within(apex));
+            if twice {
+                return Err(SettingsError::ReverseTwice(apex.clone()));
+            }
+            if apex.is_within(&self.zone) || self.zone.is_within(apex) {
+                return Err(SettingsError::ReverseOverlapsZone(apex.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Settings [`Settings::validate`] refuses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    /// A reverse zone that is under neither `in-addr.arpa` nor `ip6.arpa`.
+    #[error("reverse zone {0} is under neither in-addr.arpa nor ip6.arpa")]
+    ReverseOutsideArpa(Name<'static>),
+    /// A reverse zone listed twice.
+    #[error("reverse zone {0} is listed twice")]
+    ReverseTwice(Name<'static>),
+    /// A reverse zone that is, contains or lies within the cluster domain.
+    #[error("reverse zone {0} overlaps the cluster domain")]
+    ReverseOverlapsZone(Name<'static>),
 }
 
 /// A Service by namespace and name.
@@ -186,9 +231,10 @@ fn is_subdomain(text: &str) -> bool {
     text.len() <= 253 && text.split('.').all(|label| label.parse::<Label>().is_ok())
 }
 
-/// The bounds of a mirror and of a version (D115): past one, the newest object is left out, the rest kept correct,
-/// and the hit counted ([`Hits`](crate::Hits), [`LeftOut`](crate::LeftOut)). `CoreDNS` bounds none: its informers
-/// hold whatever the API lists.
+/// The bounds of a mirror and of a version (D115): past one, the newest object is left out (of a version, the first
+/// Service by age that no longer fits, a newer and smaller one may still), the rest kept correct, and the hit counted
+/// ([`Hits`](crate::Hits), [`LeftOut`](crate::LeftOut)). `CoreDNS` bounds none: its informers hold whatever the API
+/// lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     /// Services mirrored.
@@ -201,6 +247,9 @@ pub struct Bounds {
     pub endpoints: usize,
     /// Records of a version, the reverse zones' included.
     pub records: usize,
+    /// Records of a Service, its PTR records included: past it the Service is left out whole, so that one Service
+    /// cannot take the budget of a version.
+    pub records_per_service: usize,
 }
 
 impl Bounds {
@@ -219,6 +268,9 @@ impl Bounds {
     /// Records of a version: 2^20, about twice the 510,000 that [`SERVICES`](Self::SERVICES) of the bench's shape
     /// take, a version of about 470 MB (`docs/benchmarks.md` "Kubernetes zone build (D225)").
     pub const RECORDS: usize = 1 << 20;
+    /// Records of a Service: 2^16, four times the about 15,000 of a Service of [`ENDPOINTS`](Self::ENDPOINTS)
+    /// endpoints (two addresses and a PTR each), and a sixteenth of [`RECORDS`](Self::RECORDS).
+    pub const RECORDS_PER_SERVICE: usize = 1 << 16;
 }
 
 impl Default for Bounds {
@@ -229,19 +281,24 @@ impl Default for Bounds {
             namespaces: Self::NAMESPACES,
             endpoints: Self::ENDPOINTS,
             records: Self::RECORDS,
+            records_per_service: Self::RECORDS_PER_SERVICE,
         }
     }
 }
 
 /// How long step 08 waits after a change before it builds a version: until no change came for `quiet`, and at most
-/// `max` after the first, the staleness a burst of changes can cause (`docs/benchmarks.md`
-/// "Kubernetes zone build (D225)").
+/// `max` after the first; and how long it waits between two builds, [`pause`](Self::pause). Builds never queue behind
+/// one another: the changes that come during a build or its pause make one build, after the pause, so that the
+/// staleness of a version is at most the build and the pause before it, `max` and the build after the first change
+/// (`docs/benchmarks.md` "Kubernetes zone build (D225)").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Debounce {
     /// The quiet period.
     pub quiet: Duration,
     /// The longest wait.
     pub max: Duration,
+    /// The shortest pause between the end of a build and the start of the next.
+    pub min_interval: Duration,
 }
 
 impl Debounce {
@@ -249,8 +306,18 @@ impl Debounce {
     /// rollout's changes come in bursts (step 01's churn capture: up to 22 a second).
     pub const QUIET: Duration = Duration::from_millis(100);
     /// The longest wait: under a rollout's stream of changes (6.5 a second over 12 s in the churn capture) a build
-    /// a second at most, 0.4 s of a core at 50,000 Services.
+    /// waits one second at most.
     pub const MAX: Duration = Duration::from_secs(1);
+    /// The shortest pause between builds: a second, so that a version's serial, the clock's seconds, is ahead of the
+    /// last ([`next_serial`](crate::next_serial)), and a build takes half a core at most.
+    pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+    /// How long to wait after a build of `last_build` before the next: the longer of [`min_interval`](Self::min_interval)
+    /// and `last_build`, so that builds take half a core at most whatever the size of the cluster, and never queue.
+    #[must_use]
+    pub fn pause(&self, last_build: Duration) -> Duration {
+        self.min_interval.max(last_build)
+    }
 }
 
 impl Default for Debounce {
@@ -258,6 +325,7 @@ impl Default for Debounce {
         Self {
             quiet: Self::QUIET,
             max: Self::MAX,
+            min_interval: Self::MIN_INTERVAL,
         }
     }
 }
