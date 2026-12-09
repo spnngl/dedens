@@ -568,10 +568,12 @@ fn rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound() {
             .copied()
             .expect("a failed try");
         let full = counters.get("dedensd_authoritative_refreshes_total{result=full}");
-        // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier.
+        // From the stall: the secondary's clock runs from its request, a round trip to the primary earlier. Time moves
+        // in steps of 100 ms, longer than that round trip: on some seeds request and stall share a step, and the close
+        // comes at the bound itself (seed 11075076889796802113).
         let held = stall.closed.saturating_sub(stall.began);
         assert!(
-            (119 * SECOND..idle).contains(&held),
+            (119 * SECOND..=idle).contains(&held),
             "closed after {held:?}"
         );
         // The first try or two failed on the seeds where the primary's first answers came late: the stall is the last
