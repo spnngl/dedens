@@ -927,7 +927,8 @@ fn d115_the_records_of_a_service_bound_leaves_it_out_whole() {
     // `kubernetes` is the only Service of `default`: its records fill the least bound that keeps it.
     let fits = (1..16).find(|&bound| oversized(&settings, bound) == 0);
     let fits = fits.expect("a bound that keeps it");
-    assert!(fits > 1);
+    // The A, the SRV of its port and the PTR of its address.
+    assert_eq!(fits, 3);
     assert_eq!(oversized(&settings, fits - 1), 1);
 
     let mut settings = self::settings();
@@ -999,6 +1000,52 @@ fn the_ns_service_is_held_whatever_the_namespace_filter() {
     assert!(!build(&mirror, BEFORE).ns_addressed);
     assert!(mirror.apply(Event::Service(Change::Applied(held("kube-dns")))));
     assert!(build(&mirror, BEFORE).ns_addressed);
+}
+
+/// Only the Service named `ns_service` is held past the namespace filter, by namespace and name both; its removal is
+/// a change only when it was held.
+#[test]
+fn the_ns_service_is_told_by_its_namespace_and_its_name() {
+    let renamed = |namespace: &str, name: &str| {
+        let mut service: core::Service = api("services", "kube-dns");
+        service.metadata.namespace = Some(namespace.to_owned());
+        service.metadata.name = Some(name.to_owned());
+        Service::try_from(&service).expect("a Service")
+    };
+    let mut settings = settings();
+    settings.namespaces = Namespaces::Listed(["plain".parse().expect("a label")].into());
+    let mut mirror = Mirror::new(settings);
+    for (namespace, name) in [("kube-system", "other"), ("labelled", "kube-dns")] {
+        let event = Event::Service(Change::Applied(renamed(namespace, name)));
+        assert!(!mirror.apply(event), "{namespace}/{name}");
+    }
+
+    let mut mirror = listed(self::settings());
+    let other = Event::Service(Change::Applied(renamed("kube-system", "other")));
+    assert!(mirror.apply(other));
+    let kube_dns = || Event::Service(Change::Deleted(renamed("kube-system", "kube-dns")));
+    assert!(mirror.apply(kube_dns()));
+    assert!(!mirror.apply(kube_dns()));
+}
+
+/// Two Services of one address: its PTR is the first by namespace and name, whichever came first.
+#[test]
+fn spec_s2_4_3_a_service_address_two_services_share_points_to_the_first_by_name() {
+    let mut service: core::Service = api("services", "web");
+    service.metadata.name = Some("aaa".to_owned());
+    let mut mirror = listed(settings());
+    let newer = Service::try_from(&service).expect("a Service");
+    assert!(mirror.apply(Event::Service(Change::Applied(newer))));
+    let version = build(&mirror, BEFORE);
+    let address = IpAddr::from([10, 96, 70, 103]);
+    let ptr = Question::new(Name::reverse(address), RecordType::PTR);
+    let zone = zone_of(&version, &ptr.name).expect("a reverse zone");
+    let answer = answered(&zone.answer(&ptr));
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(
+        answer[0].ends_with("aaa.plain.svc.cluster.local."),
+        "{answer:?}"
+    );
 }
 
 /// A key goes while a bound left keys out: the room it frees may fit one, which only a relist brings back, so the
