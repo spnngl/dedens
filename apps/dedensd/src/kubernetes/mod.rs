@@ -122,7 +122,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The start's check, as `user` after the drop (D122; as the invoking user by `validate`): the connection resolved
 /// and a client made, which reads the CA, the token and the client key, and runs an exec plugin. No request is
-/// sent; the watch thread does it all again.
+/// sent; the watch thread does it all again. The plugin has no time limit and this process's standard input
+/// (unless its `interactiveMode` is `Never`), and on the thread it blocks the runtime, stalling the three watches
+/// at each token refresh (D226).
 ///
 /// # Errors
 ///

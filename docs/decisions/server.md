@@ -3923,9 +3923,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     a backoff: a watch is a task, not the runtime (D121); the panic is counted in `failures`, not under D121's
     `dedensd_task_panics_total{listener}` (a listener's: a watch has none). A restarted watch builds a new `watcher`,
     so it lists first; what it counted (`Progress`: lists done, objects of the list in progress) is kept across
-    restarts, so a list after a panic is a relist. Each runs until the channel has no reader: every wait (the
-    backoff of a client not made, of a failure, of a panic) ends by looking whether it has one, and every send fails
-    with none; a quiet healthy watch notices at its next message, a stopped reader being the process's end.
+    restarts, so a list after a panic is a relist. Each runs until the channel has no reader: every wait ends by
+    looking whether it has one: the backoff of a client not made, of a failure, of a panic; a watch waiting on the API
+    server, every `READER_CHECK` (1 s; kube-rs's `watcher` is an `unfold`, so dropping the wait loses nothing), which
+    a quiet resource (Namespaces, a narrow `labelSelector`) needs, as nothing else wakes it; and each item of a list.
+    Every send fails with none.
   - The channel: flume, bounded at `CHANNEL` 1000 messages, a list being one however many objects it holds and each
     change one; a full channel holds the watch, whose connection then waits in TCP's buffers or is closed by the API
     server, and is resumed or relisted. `Watched` is `List(Listed)` or `Change(Changed)`. `Listed` is one resource's
@@ -3937,8 +3939,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     change after the list, `Update`: `Applied(T)` (added or modified), `Deleted(T)`, `Refused(Refusal)` (the object
     of the change refused: what was held of its name goes). The types map one to one onto the mirror's (step 06,
     `Event`, `List`, `Change`), and step 08 does the mapping and takes its validated `Selector` for `Selectors`
-    (strings here). The resources are not ordered among themselves. The memory of a list is a `Vec` of the mapped
-    objects, beside kube-rs's page being decoded.
+    (strings here). The resources are not ordered among themselves.
   - Configuration, top-level `kubernetes:` (`Source`), absent = off, fixed at start (step 08 warns of a change on
     reload, as `health`): `kubeconfig` and `context`, both optional. Neither: kube-rs's `Config::infer()`
     (`KUBECONFIG` or `~/.kube/config`, else in-cluster: `KUBERNETES_SERVICE_HOST`, `_PORT`, the ServiceAccount's
@@ -3967,16 +3968,27 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the operator's file executed with every privilege, before the thing it is checked for is even used; the cost is
     that a file only root can read fails the start, where a root check would have read it (the drop is
     irrevocable, D122: nothing reads it later either). The kubeconfig is the operator's, trusted as `dedensd.yaml`
-    is.
+    is. The drop does not change `HOME`: with `user`, write `kubeconfig:`, as `~/.kube/config` is still root's and
+    fails the start. The exec plugin has no time limit, at the check or on the thread, and kube-rs gives it this
+    process's standard input unless the kubeconfig says `interactiveMode: Never`, so a plugin that logs in can
+    prompt or hang the start; on the thread it runs blocking, on the current-thread runtime, so each token refresh
+    stalls all three watches until it returns. `dedensd validate` runs it as the invoking user: `sudo dedensd
+    validate`, or a root `ExecStartPre=`, runs it as root (the `Validate` help says so).
   - Watching: kube-rs's defaults, pages of 500, bookmarks, a watch resumed from its last `resourceVersion` when its
     stream ends or is cut (an API server restart, a dropped connection), a `410 Gone` (an `ERROR` event, or a list
     page's `continue` expired) relisted whole. 06's selectors go to `watcher::Config::labels` (`Selectors`: `labels`
-    for Services and EndpointSlices, `namespace_labels` for Namespaces). A watch start answered with an HTTP 410
-    status, which kube-rs 5.3 retries from the same version without end (`kube-runtime/src/watcher.rs:692`), is
-    relisted: the thread builds the `watcher` again (`gone_at_start`); the API server reports a version gone as an
-    `ERROR` event of a 200 (captured), so this is a guard, tested with the captured 410 `Status`.
+    for Services and EndpointSlices, `namespace_labels` for Namespaces). Every list, so every relist after a 410,
+    leaves `resourceVersion` unset: kube-rs's `ListSemantic` default, `MostRecent`, read from etcd as client-go does
+    after an expiry, not `Any` (`0`), which a stale watch cache behind a load balancer may answer with the version
+    that just expired; tested for both kinds of 410. kube-rs relists on its own after a 410 `ERROR` event (what the
+    API server reports, captured); a 410 as the status of a watch start it retries from the same version without end
+    (`kube-runtime/src/watcher.rs:692`), so the thread builds the `watcher` again (`gone_at_start`), tested with the
+    captured 410 `Status`.
   - Backoff: after any failure, kube-rs's `DefaultBackoff` (800 ms doubled to 30 s, jittered, as client-go's
-    reflector), reset when a list is whole or a change comes. Not `default_backoff()` (the step's choice): its
+    reflector), reset when a change comes (`Apply`, `Delete`), not when a list is whole: a watch gone again as soon as its list is
+    done (a stale cache) would otherwise relist every 800 ms, each a whole list of the API server, the channel and the mirror's rebuild;
+    `DefaultBackoff` resets itself after 120 s without a failure, so one failure recovers. Not `default_backoff()`
+    (the step's choice): its
     `StreamBackoff` resets on any event, and with `Init` handed over before each try a list refused again and again
     (401, 403) was retried every 800 ms (43 requests in 50 s, measured); client-go resets after 2 minutes without a
     failure.
@@ -3989,7 +4001,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     each of its events. Logs: `info` per list done (objects counted), `warn` per failure and refusal of a change,
     `debug` per refusal in a list and per message.
   - Memory: what D223 accepts, kube-rs's unbounded watch lines and list bodies, and the objects k8s-openapi holds
-    while they are mapped; the channel bounds what waits for the reader.
+    while they are mapped. The channel bounds messages, not bytes: a message can be a whole list, and each relist
+    made while a slow reader still has room queues another. The thread's buffer of the list in progress (a `Vec` of
+    the mapped objects) is unbounded, like kube-rs's decoded page; the mirror's bounds (step 06) cap what is held, after the
+    list is sent. Peak per resource: the mirror's copy, the buffer being filled, the lists queued in the channel, and
+    kube-rs's decoded page (at most 500 objects of full k8s-openapi size, whole only if the API server ignores the
+    limit): in a large cluster the buffer, a whole list of mapped objects, is the larger, though each mapped object
+    is smaller than its k8s-openapi one. Step 08 drains lists promptly and may cap the buffer at the mirror's bounds.
   - Tests (`apps/dedensd/tests/kubernetes_client.rs`, a loopback API server over TLS replaying D220's captures of
     each minor): in-cluster (environment, token and CA in a temporary directory) and kind's kubeconfig (a client
     certificate and a token, a context not the current one); pages joined; a watch cut mid-line resumed from its
@@ -3998,7 +4016,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     every 800 ms; a server of another CA refused, no request made; the selectors in every request; a channel of one
     message and a slow reader losing nothing; a refused object absent from a list and a `Refused` change after it
     (a name changed in a capture); the thread ended within its first backoff once its reader is gone, while the API
-    answers 401 and while no client can be made; the read timeout; `validate` failing on a missing kubeconfig. Not
+    answers 401 and while no client can be made, and within seconds while the lists are done and the watches quiet;
+    a relist after a 410 asking the most recent version (`resourceVersion` unset), after an `ERROR` event and after a
+    watch start's status; the read timeout set; `validate` failing on a missing kubeconfig. Not
     tested: the check's place after the drop (it needs root). Against kind (ignored, recipe in the module docs): every resource listed, a
     Service created and deleted seen, 1000 Services added, resident set printed.
   - Rejected: kube-rs's `tower-test` mock (no TLS, no token file, no configuration inferred: what is tested here);

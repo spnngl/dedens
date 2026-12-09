@@ -3359,7 +3359,7 @@ process (the macOS system allocator, not the image's mimalloc):
 | A second watch thread listing the 2010 objects beside the first | 18 784 |
 
 These are single runs of a resident set on a shared machine, noisy: the rows do not order (loaded below idle), and
-the system allocator returns memory when it likes; the process's peak footprint, 12.5 MB, is the better bound. What
+the system allocator returns memory when it likes. What
 they show is the order of magnitude: a few MiB for the watches of a small cluster, and nothing that grows with the
 watches followed. kube-rs holds no object once handed over (no reflector store). They do not show what a list
 costs in a large cluster: kube-rs asks for pages of 500, but a list the API server serves from its cache may be
