@@ -2,5 +2,6 @@
 //! its docs and in the names of its tests. The data is the API server's captured responses (D220); a hostile input is
 //! a capture changed, the change written beside.
 
+mod build;
 mod objects;
 mod util;

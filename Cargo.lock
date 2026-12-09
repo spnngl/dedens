@@ -947,6 +947,7 @@ dependencies = [
  "dedens-cache",
  "dedens-dnscrypt",
  "dedens-dnssec",
+ "dedens-kubernetes",
  "dedens-net",
  "dedens-odoh",
  "dedens-plugins",
@@ -961,6 +962,7 @@ dependencies = [
  "domain",
  "hickory-proto",
  "http",
+ "k8s-openapi",
  "metrics-util",
  "rand_core 0.10.1",
 ]
@@ -1020,6 +1022,7 @@ version = "0.1.0"
 dependencies = [
  "dedens-proto",
  "dedens-testkit",
+ "dedens-zone",
  "k8s-openapi",
  "serde",
  "serde_json",

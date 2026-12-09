@@ -1,7 +1,7 @@
 # dedens-kubernetes
 
-The Kubernetes API's objects mapped from k8s-openapi's types, sans-IO (D223); the kube-rs client over them is step
-07's.
+The Kubernetes API's objects mapped from k8s-openapi's types (D223), and the cluster domain built from them (D225),
+sans-IO; the kube-rs client over them is step 07's, the serving step 08's.
 
 - k8s-openapi builds only for exactly one Kubernetes minor. This crate enables no `v1_*` feature: the minor is
   `K8S_OPENAPI_ENABLED_VERSION` in `.cargo/config.toml` (`1.35`), which every build of the workspace and of `fuzz/`
@@ -23,3 +23,9 @@ The Kubernetes API's objects mapped from k8s-openapi's types, sans-IO (D223); th
   port `0`): a check reads that default as the field absent.
 - The fuzz target is `fuzz/src/kubernetes.rs` (the `fuzz` crate, not this one): a new object mapped here goes there,
   with its captures as seeds in `justfile` and `fuzz/src/smoke.rs`.
+- `Mirror` (D225) is what steps 07 and 08 drive: 07 turns kube-rs `watcher::Event`s into `Event` and `List`, 08
+  debounces (`Settings::debounce`) and calls `Mirror::build` only after `apply` or `replace` returned true. A slice's
+  field a record reads, newly mapped, also goes in `mirror.rs`'s `same_records`, or its change builds no version (a
+  Service is compared whole).
+- A version's records are D221's and D225's alone; one CoreDNS answers differently is listed in `tests/build.rs`
+  `NOT_COMPARED` with its reason, else the comparison with step 01's captures fails.

@@ -45,6 +45,7 @@ data-encoding = "2.11.1"
 dedens-cache = { path = "crates/dedens-cache" }
 dedens-dnscrypt = { path = "crates/dedens-dnscrypt" }
 dedens-dnssec = { path = "crates/dedens-dnssec" }
+dedens-kubernetes = { path = "crates/dedens-kubernetes" }
 dedens-net = { path = "crates/dedens-net" }
 dedens-odoh = { path = "crates/dedens-odoh" }
 dedens-plugins = { path = "crates/dedens-plugins" }

@@ -308,6 +308,11 @@ exclude_re = [
   # guard decides a log line, and a test would need a file it cannot remove, which running as root (CI containers)
   # removes all the same.
   'updates\.rs:\d+:\d+: replace (match guard error\.kind\(\) != std::io::ErrorKind::NotFound with (true|false)|!= with ==) in (discard|save)$',
+  # Two equal ranks of a PTR (D225) are the same target: `<=` keeps the same record `<` does.
+  'build\.rs:\d+:\d+: replace < with <= in Mirror::build$',
+  # A namespace's space emptied is pruned to bound the mirror's memory (D225); one kept empty builds nothing and is
+  # refilled the same, which no version shows.
+  'mirror\.rs:\d+:\d+: replace Space::is_empty -> bool with false$',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never

@@ -444,9 +444,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   (`parse.go` reads an endpoint, or a port and protocol) and SRV, port 0, at a pod name (`backend_lookup.go`
   `SRV`); a workload moved from CoreDNS may ask for them. Default: NXDOMAIN and NODATA, until a captured client
   needs one.
-- FQDN EndpointSlices (D221, D220): CoreDNS v1.14.6 publishes a CNAME to the FQDN of an endpoint of an
-  `addressType: FQDN` slice beside the A and AAAA of the others (`testdata/kubernetes/<minor>/coredns/manual.A.txt`);
-  D221 says such a slice publishes nothing. Default: D221's, until step 06 reads the capture and decides.
 - ExternalName that is an address (D221, D223): `ServiceKind::ExternalAddress` publishes nothing, as CoreDNS does for
   a `Service` whose `externalName` parses as an address; the API accepts it. Default: nothing, until step 10's
   captures say a client reads it.

@@ -3301,3 +3301,26 @@ referrals. Profiles at 30 000 q/s: 12.06 → 12.36 µs a query without DNSSEC (c
 25.41 → 25.45 G), 13.46 → 13.54 with (31.0 → 32.5 G, 26.60 → 26.34 G); the allocator, growth and drop 1.77 →
 1.12 % and 2.45 → 1.63 % of the samples, 0.08 and 0.11 µs a query, `reply::records` with its copies 1.87 → 1.28 %
 and 3.15 → 2.01 %: below what the runs resolve.
+
+## Kubernetes zone build (D225)
+
+`crates/dedens-bench/benches/kubernetes.rs`: mirrors of 10 000 and 50 000 Services made of step 01's captured
+objects renamed (a ClusterIP Service with two named ports, one in ten headless, each with a slice of 3 ready
+endpoints, the PTR records in `10.in-addr.arpa.`): 51 005 and 255 005 records, 5.1 a Service. Medians of 10 runs on
+an Apple M5 shared with other builds:
+
+| | 10 000 Services | 50 000 Services |
+|---|---|---|
+| `build`: `Mirror::build`, the version whole | 67.5 ms | 394 ms |
+| `apply`: `Zone::apply` of one `EndpointSlice`'s changes, given | 58.5 ms | 381 ms |
+| `diff`: `Zone::diff` of the two versions | 7.1 ms | 41.8 ms |
+| memory of a version (`alloc` - `dealloc` + `grow` - `shrink` of `build`) | 23.0 MB | 116.5 MB |
+| peak of `build` (`max alloc`) | 36.8 MB | 184.1 MB |
+
+- Strategy: a full build per version. `Zone::apply` copies and walks the zone (D207), 87-97 % of a build, and it
+  needs the records the old objects made, which the mirror would have to keep; a version costs 460 bytes a record.
+- Debounce: quiet 100 ms, at most 1 s. Step 01's churn capture (a Deployment's ready pods 1 to 13 to 3) brought 78
+  slice changes in 12 s, up to 22 in a second, an IPv4 and an IPv6 slice changed together each time: a build a
+  second at most under such a stream, 40 % of a core at 50 000 Services, 7 % at 10 000; the answers lag a change
+  by 1.4 s at most at 50 000 (step 08 adds the swap).
+- `Bounds::RECORDS` 2^20: twice the 100 000 Services of `Bounds::SERVICES` in this shape, about 470 MB a version.

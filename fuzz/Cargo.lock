@@ -809,6 +809,7 @@ name = "dedens-kubernetes"
 version = "0.1.0"
 dependencies = [
  "dedens-proto",
+ "dedens-zone",
  "k8s-openapi",
  "thiserror",
 ]
