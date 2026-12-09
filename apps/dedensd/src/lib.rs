@@ -76,6 +76,9 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Reads the configuration and builds the pipeline, without binding any socket.
+    ///
+    /// With a `kubernetes` section it makes the client too, which runs the exec plugin of the kubeconfig, if it has
+    /// one, as the invoking user (as root under `sudo`), with this process's standard input and no time limit.
     Validate,
     /// Makes the provider key of a `DNSCrypt` resolver (D99): prints the `secret_key` line for the `dnscrypt` section of
     /// the configuration, and the stamp clients use. Needs the dnscrypt feature.
@@ -139,8 +142,11 @@ pub fn main() -> anyhow::Result<()> {
     // has started a thread yet, so none keeps root; a reload reads as the user (D122). What was read as root is
     // replaced, not kept beside what serves.
     if let Some((again, read)) = drop_root(plan, &config, &file, &mut store)? {
-        (text, config.pipeline, config.downloads, config.peers) =
-            (again, read.pipeline, read.downloads, read.peers);
+        text = again;
+        config.pipeline = read.pipeline;
+        config.downloads = read.downloads;
+        config.peers = read.peers;
+        config.kubernetes = read.kubernetes;
     }
     // As the user, before any thread starts: what the client reads (a kubeconfig, a token, an exec plugin it runs) is
     // read, and run, without root, and a cluster that cannot be reached with what is written fails the start (D226).

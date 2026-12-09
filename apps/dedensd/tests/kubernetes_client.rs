@@ -654,11 +654,8 @@ fn a_kubeconfig_alone_is_read_at_its_current_context() {
 
 /// A version the server no longer has (D226): `EndpointSlices` relisted after the `ERROR` event of a `410 Gone` in
 /// the watch, Services after the second page of their list answered `410 Gone`, its `continue` token expired; each
-/// list handed over whole, the failed one not at all.
-///
-/// And Services whose watch is answered `410 Gone` when it starts, kube-rs retrying it from the same version for
-/// ever: listed again, whole.
-
+/// list handed over whole, the failed one not at all. Every list of `EndpointSlices`, the relist after the `ERROR`
+/// event too, asks for the most recent version (no `resourceVersion`: kube-rs's default, not the cache's `0`).
 #[test]
 fn gone_relists() {
     let ca = certificates();
@@ -687,13 +684,24 @@ fn gone_relists() {
     for _ in 0..2 {
         assert_eq!(events.list(Resource::EndpointSlices), sliced);
     }
+    assert_eq!(versions(&api, Resource::EndpointSlices), [None, None]);
     let joined = items(&listed(MINOR, Resource::Services).body);
     assert_eq!(events.list(Resource::Services), joined);
     assert!(events.nothing(Resource::Services, Duration::from_secs(1)));
     assert_eq!(capture("endpointslices-continue-expired").status, 410);
 }
 
-/// A watch answered `410 Gone` when it starts is relisted, not retried from the version the list gave.
+/// The `resourceVersion` each list of `resource` asked for, in order.
+fn versions(api: &Api, resource: Resource) -> Vec<Option<String>> {
+    (api.seen().into_iter())
+        .filter(|seen| !seen.watch() && seen.resource() == resource)
+        .map(|seen| seen.query.get("resourceVersion").cloned())
+        .collect()
+}
+
+/// A watch answered `410 Gone` when it starts is relisted, not retried from the version the list gave, kube-rs
+/// retrying it for ever; both lists ask for the most recent
+/// version (no `resourceVersion`: kube-rs's default, not the cache's `0`).
 #[test]
 fn a_watch_gone_at_its_start_relists() {
     let ca = certificates();
@@ -716,10 +724,7 @@ fn a_watch_gone_at_its_start_relists() {
     for _ in 0..2 {
         assert_eq!(events.list(Resource::Services), services);
     }
-    let listings = (api.seen().into_iter())
-        .filter(|seen| !seen.watch() && seen.resource() == Resource::Services)
-        .count();
-    assert_eq!(listings, 2);
+    assert_eq!(versions(&api, Resource::Services), [None, None]);
 }
 
 /// The `ServiceAccount`'s token file replaced: a later request carries the new token, as kubelet rotates it
@@ -961,7 +966,8 @@ fn a_refused_object_is_absent_from_a_list_and_a_refused_change_after() {
     );
 }
 
-/// Waits for the thread of a `watch` to end, its channel without a reader, within its first backoff.
+/// Waits for the thread of a `watch` to end, its channel without a reader, within 10 s: a backoff, not the 290 s of
+/// a watch.
 fn ends(thread: thread::JoinHandle<()>) {
     let start = Instant::now();
     while !thread.is_finished() {
@@ -1012,6 +1018,33 @@ fn a_thread_with_no_client_ends_when_its_reader_is_gone() {
     )
     .expect("the watch thread");
     drop(receiver);
+
+    ends(thread);
+}
+
+/// Every list done and every watch quiet, the API server holding them open for 290 s: the thread ends once its
+/// reader is gone, within a few seconds, not at the end of the watches.
+#[test]
+fn a_quiet_watch_ends_when_its_reader_is_gone() {
+    let ca = certificates();
+    let (dir, api) = (token_dir(), quiet(&ca));
+    let config = in_cluster(api.addr, dir.path(), &ca);
+    let (sender, receiver) = flume::bounded(CHANNEL);
+    let thread = watch(
+        async move || Ok(config.clone()),
+        Selectors::default(),
+        sender,
+    )
+    .expect("the watch thread");
+    let mut events = Events {
+        receiver,
+        kept: HashMap::new(),
+    };
+    for resource in RESOURCES {
+        events.list(resource);
+        api.watched(resource, 0);
+    }
+    drop(events);
 
     ends(thread);
 }

@@ -2,16 +2,19 @@
 //! client, each list buffered whole and each change mapped, then sent on the channel (D226).
 //!
 //! kube-rs's defaults stand: lists of 500 objects a page, bookmarks, a watch resumed from its last
-//! `resourceVersion` when its stream ends or is cut, a `410 Gone` (status or `ERROR` event) relisted whole, any
-//! failure retried after kube-rs's `DefaultBackoff` (800 ms doubled to 30 s, jittered: client-go's reflector).
-//! Not `default_backoff()`: it resets on any event, and kube-rs hands an `Init` over before each try of a list, so a
-//! list refused again and again would be tried every 800 ms; the backoff here resets when a list is whole or a
-//! change comes. The in-cluster token is read again every minute, the CA file too; a request refused (401, 403) is a
-//! failure, retried as the others. A panic of a watch is caught, logged by the panic hook (D121), counted and the
-//! watch started again, with a list, after the same backoff.
+//! `resourceVersion` when its stream ends or is cut, any failure retried after kube-rs's `DefaultBackoff` (800 ms
+//! doubled to 30 s, jittered: client-go's reflector). Not `default_backoff()`: it resets on any event, and kube-rs
+//! hands an `Init` over before each try of a list, so a list refused again and again would be tried every 800 ms; the
+//! backoff here resets when a change comes, not when a list is whole, so a watch that is gone again as soon as its
+//! list is done is not relisted every 800 ms. A `410 Gone` (`ERROR` event, or status of a watch start) is relisted
+//! whole, from the most recent version: `resourceVersion` unset, read from etcd, as client-go does after an
+//! expiry. That is kube-rs's `ListSemantic` default, not set here (a stale watch cache's `0` could answer with the
+//! version that just expired); `a_watch_gone_at_its_start_relists` pins it. The in-cluster token is read again every minute, the CA file too; a request refused (401, 403) is a failure, retried
+//! as the others. A panic of a watch is caught, logged by the panic hook (D121), counted and the watch started
+//! again, with a list, after the same backoff.
 //!
-//! Every wait ends the thread when the channel has no reader: a watch that fails, panics or cannot connect checks
-//! after each of its waits, one that works at its next message.
+//! Every wait ends the thread when the channel has no reader: a failed watch or client after each backoff, a watch
+//! waiting on the API server within [`READER_CHECK`], and a list between two of its objects.
 
 use std::fmt::Debug;
 use std::io;
@@ -39,6 +42,10 @@ use super::{
 /// and so is each change. A thousand changes are what a reader that debounces (step 08) falls behind by in a
 /// rollout of hundreds of `EndpointSlices`.
 pub const CHANNEL: usize = 1000;
+
+/// How often a watch waiting on the API server looks whether the channel still has a reader: a resource that does
+/// not change (Namespaces, a narrow `labelSelector`) sends nothing for as long as the API server keeps the watch.
+const READER_CHECK: Duration = Duration::from_secs(1);
 
 /// The longest wait of [`DefaultBackoff`], should it ever end.
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -253,6 +260,7 @@ async fn restarting(
 
 /// Whether `error` is the API server answering a watch start with HTTP 410: kube-rs retries it from the same
 /// `resourceVersion`, for ever (`kube-runtime/src/watcher.rs`, `State::InitListed`), so the list is to start again.
+/// An `ERROR` event of a watch it relists on its own.
 fn gone_at_start(error: &watcher::Error) -> bool {
     matches!(
         error,
@@ -261,7 +269,8 @@ fn gone_at_start(error: &watcher::Error) -> bool {
 }
 
 /// The watch of `K` selected by `labels`: each list buffered and sent whole, each change mapped and sent, each
-/// failure warned of and counted, until `events` has no reader.
+/// failure warned of and counted, until `events` has no reader (looked at every [`READER_CHECK`] of a wait, and
+/// before each item, so a long list too).
 async fn follow<K: Kind>(
     client: &Client,
     labels: Option<&str>,
@@ -278,7 +287,16 @@ async fn follow<K: Kind>(
     let mut backoff = DefaultBackoff::default();
     // The objects of the list in progress: a new `Init` drops what a list that failed left.
     let mut list: Option<Vec<K::Mapped>> = None;
-    while let Some(item) = stream.next().await {
+    loop {
+        if events.is_disconnected() {
+            return;
+        }
+        // Dropping the wait is safe: kube-rs's watcher is an `unfold`, which keeps its state across polls.
+        let item = match tokio::time::timeout(READER_CHECK, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => return,
+            Err(_) => continue,
+        };
         let message = match item {
             Err(error) => {
                 metrics::counter!(FAILURES, "resource" => resource).increment(1);
@@ -309,12 +327,17 @@ async fn follow<K: Kind>(
                 continue;
             }
             Ok(watcher::Event::InitDone) => {
+                // kube-rs hands an `Init` over before every list: a list done without one is not ours to send, as
+                // an empty one would make the mirror drop the resource.
+                let Some(objects) = list.take() else {
+                    tracing::warn!(resource, "Kubernetes list done without its start: dropped");
+                    continue;
+                };
                 if progress.done() {
                     metrics::counter!(RELISTS, "resource" => resource).increment(1);
                 }
-                backoff.reset();
                 tracing::info!(resource, objects = progress.listed, "Kubernetes list done");
-                Watched::List(K::list(list.take().unwrap_or_default()))
+                Watched::List(K::list(objects))
             }
             Ok(watcher::Event::Apply(object)) => {
                 backoff.reset();
