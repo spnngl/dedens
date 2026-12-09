@@ -52,6 +52,7 @@
 //! Of the labels of an object only `kubernetes.io/service-name` is read: step 06 selects by label on the server
 //! (`labelSelector`), where `CoreDNS` selects too (D223).
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
@@ -236,6 +237,13 @@ impl fmt::Display for Label {
     }
 }
 
+/// A map keyed by labels is looked up by the text of an object not mapped, a [`Refusal`]'s.
+impl Borrow<str> for Label {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The protocol of a port (`core/v1` `Protocol`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
@@ -298,7 +306,7 @@ impl Service {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceKind {
     /// A Service of any type but `ExternalName` (`ClusterIP`, `NodePort`, `LoadBalancer`, as `CoreDNS` reads an
-    /// unknown one too): its `clusterIPs`, both families of a dual-stack one.
+    /// unknown one too): its `clusterIPs`, never none, both families of a dual-stack one.
     Cluster(Vec<IpAddr>),
     /// A headless Service, `clusterIP: None`: its name stands for its endpoints.
     Headless,

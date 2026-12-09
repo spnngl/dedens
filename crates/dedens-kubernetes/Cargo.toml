@@ -11,6 +11,7 @@ autotests = false
 
 [dependencies]
 dedens-proto.workspace = true
+dedens-zone.workspace = true
 k8s-openapi.workspace = true
 thiserror.workspace = true
 
