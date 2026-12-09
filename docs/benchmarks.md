@@ -3359,11 +3359,10 @@ process (the macOS system allocator, not the image's mimalloc):
 | A second watch thread listing the 2010 objects beside the first | 18 784 |
 
 These are single runs of a resident set on a shared machine, noisy: the rows do not order (loaded below idle), and
-the system allocator returns memory when it likes. What
-they show is the order of magnitude: a few MiB for the watches of a small cluster, and nothing that grows with the
-watches followed. kube-rs holds no object once handed over (no reflector store). They do not show what a list
-costs in a large cluster: kube-rs asks for pages of 500, but a list the API server serves from its cache may be
-sent whole whatever the limit, and each list is held as a `Vec` of the mapped objects until it is sent (D226), so
-a list's memory grows with the cluster. Measured before that buffering, on 2010 objects; not measured since, nor
+the system allocator returns memory when it likes. What they show is the order of magnitude: a few MiB for the
+watches of a small cluster, and nothing that grows with the watches followed. kube-rs holds no object once handed
+over (no reflector store). They do not show what a list costs in a large cluster: kube-rs asks for pages of 500
+(whole only if the API server ignores the limit), and each list is held as a `Vec` of the mapped objects until it
+is sent (D226), so a list's memory grows with the cluster. Measured before that buffering, on 2010 objects; not measured since, nor
 on a cluster of tens of thousands. 1000 Services were seen in 3.9 s (as fast as `kubectl apply` wrote them) and
 2010 objects listed in 61 ms.

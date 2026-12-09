@@ -56,11 +56,11 @@ belongs in `crates/dedens-server` and its sans-IO tests.
   `thread.current.notifies()`, which never waits; the secondaries' thread reads them beside its commands. The NOTIFY
   sent are the `dedensd-notify` thread's (`notify.rs`), fed by the thread reloading's `Notifier` from each
   configuration built: a new way for a zone's version to change goes through a rebuild, or its NOTIFY is not sent.
-- tokio is the `dedensd-kubernetes` thread's alone (`src/kubernetes/`, D226), a current-thread runtime under kube-rs; the
-  rest of the server stays on compio, and nothing else spawns on it. The watches back off by their own `DefaultBackoff`,
-  reset by a change (not by a list done: a 410 loop would relist every 800 ms): kube-rs's `default_backoff()` resets on any event and its watcher hands an `Init` over before
-  each try of a list, so a refused list would be retried every 800 ms (`rotated_tokens_are_read_and_refusals_back_off`).
-  A list is buffered on that thread and sent whole (`Watched::List`), never from its `Init`; every wait of the thread
-  must end when the channel has no reader (`pause`, and `READER_CHECK` for a watch waiting on a quiet API), or a thread
-  outlives its reader. `kubernetes::check` runs after
-  `drop_root`, never before: kube-rs runs an exec plugin there.
+- tokio is the `dedensd-kubernetes` thread's alone (`src/kubernetes/`, D226), a current-thread runtime under kube-rs;
+  the rest of the server stays on compio, and nothing else spawns on it. The watches back off by their own
+  `DefaultBackoff`, reset by a change (not by a list done: a 410 loop would relist every 800 ms): kube-rs's
+  `default_backoff()` resets on any event and its watcher hands an `Init` over before each try of a list, so a
+  refused list would be retried every 800 ms (`rotated_tokens_are_read_and_refusals_back_off`). A list is buffered on
+  that thread and sent whole (`Watched::List`), never from its `Init`; every wait of the thread must end when the
+  channel has no reader (`pause`, and `READER_CHECK` for a watch waiting on a quiet API), or a thread outlives its
+  reader. `kubernetes::check` runs after `drop_root`, never before: kube-rs runs an exec plugin there.

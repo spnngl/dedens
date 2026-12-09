@@ -7,11 +7,11 @@
 //! hands an `Init` over before each try of a list, so a list refused again and again would be tried every 800 ms; the
 //! backoff here resets when a change comes, not when a list is whole, so a watch that is gone again as soon as its
 //! list is done is not relisted every 800 ms. A `410 Gone` (`ERROR` event, or status of a watch start) is relisted
-//! whole, from the most recent version: `resourceVersion` unset, read from etcd, as client-go does after an
+//! whole, from the most recent version: `resourceVersion` unset, a consistent read, as client-go does after an
 //! expiry. That is kube-rs's `ListSemantic` default, not set here (a stale watch cache's `0` could answer with the
-//! version that just expired); `a_watch_gone_at_its_start_relists` pins it. The in-cluster token is read again every minute, the CA file too; a request refused (401, 403) is a failure, retried
-//! as the others. A panic of a watch is caught, logged by the panic hook (D121), counted and the watch started
-//! again, with a list, after the same backoff.
+//! version that just expired); the 410 tests pin it. The in-cluster token is read again every minute, the CA file
+//! too; a request refused (401, 403) is a failure, retried as the others. A panic of a watch is caught, logged by the
+//! panic hook (D121), counted and the watch started again, with a list, after the same backoff.
 //!
 //! Every wait ends the thread when the channel has no reader: a failed watch or client after each backoff, a watch
 //! waiting on the API server within [`READER_CHECK`], and a list between two of its objects.
