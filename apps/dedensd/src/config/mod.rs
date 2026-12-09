@@ -47,7 +47,9 @@
 //!   dir: /var/cache/dedensd
 //!   refresh_minutes: 1440
 //! kubernetes:                       # the Kubernetes API server the watches follow, fixed at start (D226); default: none
-//!   kubeconfig: /etc/dedensd/kubeconfig   # default: kube-rs's `Config::infer()`, KUBECONFIG or ~/.kube/config, else in-cluster; write it with `user`: HOME stays root's
+//!   kubeconfig: /etc/dedensd/kubeconfig   # default: kube-rs's `Config::infer()`, KUBECONFIG or ~/.kube/config,
+//!                                         # else in-cluster; outside a cluster, with `user`, write it: HOME stays
+//!                                         # root's (in-cluster needs none)
 //!   context: kind-dedens             # default: the kubeconfig's current-context; never in-cluster when either is written
 //! state_dir: /var/lib/dedensd      # what dedensd keeps across restarts: the root anchors verified last (D128),
 //!                                   # the root keys a recurse stage follows (D200)

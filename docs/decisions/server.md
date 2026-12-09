@@ -3968,30 +3968,29 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the operator's file executed with every privilege, before the thing it is checked for is even used; the cost is
     that a file only root can read fails the start, where a root check would have read it (the drop is
     irrevocable, D122: nothing reads it later either). The kubeconfig is the operator's, trusted as `dedensd.yaml`
-    is. The drop does not change `HOME`: with `user`, write `kubeconfig:`, as `~/.kube/config` is still root's and
-    fails the start. The exec plugin has no time limit, at the check or on the thread, and kube-rs gives it this
-    process's standard input unless the kubeconfig says `interactiveMode: Never`, so a plugin that logs in can
-    prompt or hang the start; on the thread it runs blocking, on the current-thread runtime, so each token refresh
-    stalls all three watches until it returns. `dedensd validate` runs it as the invoking user: `sudo dedensd
+    is. The drop does not change `HOME`: outside a cluster, with `user`, write `kubeconfig:` (in-cluster needs
+    none), as `~/.kube/config` is still root's and fails the start. The exec plugin has no time limit, at the check
+    or on the thread, and kube-rs gives it this process's standard input unless the kubeconfig says
+    `interactiveMode: Never`, so a plugin that logs in can prompt or hang the start; on the thread it runs blocking,
+    on the current-thread runtime, so each token refresh stalls all three watches until it returns. `dedensd validate` runs it as the invoking user: `sudo dedensd
     validate`, or a root `ExecStartPre=`, runs it as root (the `Validate` help says so).
   - Watching: kube-rs's defaults, pages of 500, bookmarks, a watch resumed from its last `resourceVersion` when its
     stream ends or is cut (an API server restart, a dropped connection), a `410 Gone` (an `ERROR` event, or a list
     page's `continue` expired) relisted whole. 06's selectors go to `watcher::Config::labels` (`Selectors`: `labels`
     for Services and EndpointSlices, `namespace_labels` for Namespaces). Every list, so every relist after a 410,
-    leaves `resourceVersion` unset: kube-rs's `ListSemantic` default, `MostRecent`, read from etcd as client-go does
-    after an expiry, not `Any` (`0`), which a stale watch cache behind a load balancer may answer with the version
-    that just expired; tested for both kinds of 410. kube-rs relists on its own after a 410 `ERROR` event (what the
+    leaves `resourceVersion` unset: kube-rs's `ListSemantic` default, `MostRecent`, a consistent read as client-go
+    does after an expiry, not `Any` (`0`), which a stale watch cache behind a load balancer may answer with the
+    version that just expired; tested for both kinds of 410. kube-rs relists on its own after a 410 `ERROR` event (what the
     API server reports, captured); a 410 as the status of a watch start it retries from the same version without end
     (`kube-runtime/src/watcher.rs:692`), so the thread builds the `watcher` again (`gone_at_start`), tested with the
     captured 410 `Status`.
   - Backoff: after any failure, kube-rs's `DefaultBackoff` (800 ms doubled to 30 s, jittered, as client-go's
-    reflector), reset when a change comes (`Apply`, `Delete`), not when a list is whole: a watch gone again as soon as its list is
-    done (a stale cache) would otherwise relist every 800 ms, each a whole list of the API server, the channel and the mirror's rebuild;
-    `DefaultBackoff` resets itself after 120 s without a failure, so one failure recovers. Not `default_backoff()`
-    (the step's choice): its
-    `StreamBackoff` resets on any event, and with `Init` handed over before each try a list refused again and again
-    (401, 403) was retried every 800 ms (43 requests in 50 s, measured); client-go resets after 2 minutes without a
-    failure.
+    reflector), reset when a change comes (`Apply`, `Delete`), not when a list is
+    whole: a watch gone again as soon as its list is done (a stale cache) would otherwise relist every 800 ms, each a
+    whole list of the API server, the channel and the mirror's rebuild; `DefaultBackoff` resets itself after 120 s
+    without a failure, so one failure recovers. Not `default_backoff()` (the step's choice): its `StreamBackoff`
+    resets on any event, and with `Init` handed over before each try a list refused again and again (401, 403) was
+    retried every 800 ms (43 requests in 50 s, measured); client-go resets after 2 minutes without a failure.
   - Metrics: `dedensd_kubernetes_events_total{resource,kind}` (`list`, `apply`, `delete`: objects received),
     `dedensd_kubernetes_relists_total{resource}` (lists whole after the first), `dedensd_kubernetes_failures_total
     {resource}` (failures and panics), `dedensd_kubernetes_refusals_total{resource,reason}` (D223's
@@ -4003,8 +4002,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Memory: what D223 accepts, kube-rs's unbounded watch lines and list bodies, and the objects k8s-openapi holds
     while they are mapped. The channel bounds messages, not bytes: a message can be a whole list, and each relist
     made while a slow reader still has room queues another. The thread's buffer of the list in progress (a `Vec` of
-    the mapped objects) is unbounded, like kube-rs's decoded page; the mirror's bounds (step 06) cap what is held, after the
-    list is sent. Peak per resource: the mirror's copy, the buffer being filled, the lists queued in the channel, and
+    the mapped objects) is unbounded, unlike kube-rs's page (500 objects); the mirror's bounds (step 06) cap what is
+    held, after the list is sent. Peak per resource: the mirror's copy, the buffer being filled, the lists queued in the channel, and
     kube-rs's decoded page (at most 500 objects of full k8s-openapi size, whole only if the API server ignores the
     limit): in a large cluster the buffer, a whole list of mapped objects, is the larger, though each mapped object
     is smaller than its k8s-openapi one. Step 08 drains lists promptly and may cap the buffer at the mirror's bounds.
