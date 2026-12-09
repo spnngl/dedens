@@ -61,7 +61,7 @@
   the head, `/readyz` 200 once every gate of its `Readiness` is open, the DNS listeners' when "serving" is logged.
 - Server, the Kubernetes API (D226): the `dedensd-kubernetes` thread (`apps/dedensd/src/kubernetes/`), kube-runtime's
   `watcher` on a tokio runtime of its own, maps each Service, EndpointSlice and Namespace by `dedens-kubernetes` and
-  sends it as an `Event` over a channel.
+  sends each list whole, then each change, as a `Watched` over a channel.
 - Server, a response from upstream: `Message::decode` (D28) → `forward::usable` → with `dnssec: validate`,
   `validate.rs` (D77; its cost: `budget.rs`, D117; questions in flight shared: `apps/dedensd/src/flights.rs`, D86)
   → `Cache::insert` or `Cache::insert_checked`, encoded once there and served as a hit from then on (D43).

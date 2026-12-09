@@ -23,9 +23,11 @@ use compio::rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned}
 use data_encoding::BASE64;
 use dedens_testkit::certificates::{Certificates, certificates};
 use dedens_testkit::kubernetes::{MINORS, Request};
-use dedensd::kubernetes::{CHANNEL, Event, Object, Resource, Selectors, Source, watch};
+use dedensd::kubernetes::{
+    CHANNEL, Changed, Listed, Resource, Selectors, Source, Update, Watched, watch,
+};
 use flume::Receiver;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The minor whose captures the tests replay when one is enough: the oldest.
 const MINOR: &str = MINORS[0];
@@ -285,29 +287,72 @@ fn listed(minor: &str, resource: Resource) -> Request {
     Request::read(minor, resource.as_str())
 }
 
-/// The resource an event is of.
-fn resource(event: &Event) -> Resource {
-    match event {
-        Event::Init(resource) | Event::InitDone(resource) | Event::Refused(resource, _) => {
-            *resource
+/// The resource a message is of.
+fn resource(watched: &Watched) -> Resource {
+    match watched {
+        Watched::List(Listed::Services(_)) | Watched::Change(Changed::Service(_)) => {
+            Resource::Services
         }
-        Event::Apply(object) | Event::Delete(object) => match object {
-            Object::Service(_) => Resource::Services,
-            Object::EndpointSlice(_) => Resource::EndpointSlices,
-            Object::Namespace(_) => Resource::Namespaces,
-        },
+        Watched::List(Listed::Slices(_)) | Watched::Change(Changed::Slice(_)) => {
+            Resource::EndpointSlices
+        }
+        Watched::List(Listed::Namespaces(_)) | Watched::Change(Changed::Namespace(_)) => {
+            Resource::Namespaces
+        }
     }
 }
 
-/// The events the watches hand over, kept by resource: the three watches interleave theirs.
+/// The objects of a list; none for a change.
+fn objects(watched: &Watched) -> Option<usize> {
+    match watched {
+        Watched::List(Listed::Services(objects)) => Some(objects.len()),
+        Watched::List(Listed::Slices(objects)) => Some(objects.len()),
+        Watched::List(Listed::Namespaces(objects)) => Some(objects.len()),
+        Watched::Change(_) => None,
+    }
+}
+
+/// What a message says of its object: `applied`, `deleted` or `refused`; none for a list.
+fn update(watched: &Watched) -> Option<&'static str> {
+    fn kind<T>(update: &Update<T>) -> &'static str {
+        match update {
+            Update::Applied(_) => "applied",
+            Update::Deleted(_) => "deleted",
+            Update::Refused(_) => "refused",
+        }
+    }
+    match watched {
+        Watched::List(_) => None,
+        Watched::Change(Changed::Service(update)) => Some(kind(update)),
+        Watched::Change(Changed::Slice(update)) => Some(kind(update)),
+        Watched::Change(Changed::Namespace(update)) => Some(kind(update)),
+    }
+}
+
+/// The messages the watches hand over, kept by resource: the three watches interleave theirs.
 struct Events {
-    receiver: Receiver<Event>,
-    kept: HashMap<Resource, VecDeque<Event>>,
+    receiver: Receiver<Watched>,
+    kept: HashMap<Resource, VecDeque<Watched>>,
 }
 
 impl Events {
-    /// The next `count` events of `of`.
-    fn next(&mut self, of: Resource, count: usize) -> Vec<Event> {
+    /// The next list of `of`, its objects: a list is one message, whole.
+    fn list(&mut self, of: Resource) -> usize {
+        let [watched] = &self.next(of, 1)[..] else {
+            unreachable!("one message of one")
+        };
+        objects(watched).expect("a list, not a change")
+    }
+
+    /// What the next `count` messages of `of` say, which are changes.
+    fn updates(&mut self, of: Resource, count: usize) -> Vec<&'static str> {
+        (self.next(of, count).iter())
+            .map(|watched| update(watched).expect("a change, not a list"))
+            .collect()
+    }
+
+    /// The next `count` messages of `of`.
+    fn next(&mut self, of: Resource, count: usize) -> Vec<Watched> {
         let mut got = Vec::new();
         while got.len() < count {
             if let Some(event) = self.kept.get_mut(&of).and_then(VecDeque::pop_front) {
@@ -331,29 +376,17 @@ impl Events {
         got
     }
 
-    /// Whether no event of `of` but `Init`s comes in `wait`: kube-rs hands an `Init` over before each try of a list.
+    /// Whether no message of `of` comes in `wait`.
     fn nothing(&mut self, of: Resource, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
-        while let Ok(event) = self.receiver.recv_deadline(deadline) {
+        while let Ok(watched) = self.receiver.recv_deadline(deadline) {
             self.kept
-                .entry(resource(&event))
+                .entry(resource(&watched))
                 .or_default()
-                .push_back(event);
+                .push_back(watched);
         }
-        (self.kept.get(&of).into_iter().flatten()).all(|event| *event == Event::Init(of))
+        self.kept.get(&of).is_none_or(VecDeque::is_empty)
     }
-}
-
-/// The events a list of `items` objects hands over, each object mapped.
-fn assert_list(events: &[Event], of: Resource, items: usize) {
-    assert_eq!(events.len(), items + 2, "{of:?}");
-    assert_eq!(events.first(), Some(&Event::Init(of)));
-    assert_eq!(events.last(), Some(&Event::InitDone(of)));
-    let applied = events[1..=items]
-        .iter()
-        .filter(|event| matches!(event, Event::Apply(_)))
-        .count();
-    assert_eq!(applied, items, "{of:?}: every object mapped");
 }
 
 /// The number of objects of a list body.
@@ -364,13 +397,13 @@ fn items(body: &[u8]) -> usize {
 
 /// `watch` started on `config`, with a channel of its own.
 fn started(config: kube::Config) -> Events {
-    let (sender, receiver) = flume::bounded(CHANNEL);
-    watch(
-        async move || Ok(config.clone()),
-        Selectors::default(),
-        sender,
-    )
-    .expect("the watch thread");
+    started_with(config, Selectors::default(), CHANNEL)
+}
+
+/// `watch` started on `config` with `selectors`, its channel of `capacity` messages.
+fn started_with(config: kube::Config, selectors: Selectors, capacity: usize) -> Events {
+    let (sender, receiver) = flume::bounded(capacity);
+    watch(async move || Ok(config.clone()), selectors, sender).expect("the watch thread");
     Events {
         receiver,
         kept: HashMap::new(),
@@ -475,17 +508,16 @@ fn in_cluster_lists_pages_and_resumes_cut_watches() {
             items(&listed(minor, Resource::Services).body),
             "{minor}: pages"
         );
-        assert_list(
-            &events.next(Resource::Services, joined + 2),
-            Resource::Services,
-            joined,
-        );
+        assert_eq!(events.list(Resource::Services), joined, "{minor}");
         let (applied, deleted) = changes(&services, usize::MAX);
-        let followed = events.next(Resource::Services, applied + deleted);
-        let removals = (followed.iter())
-            .filter(|event| matches!(event, Event::Delete(_)))
-            .count();
+        let followed = events.updates(Resource::Services, applied + deleted);
+        let removals = followed.iter().filter(|kind| **kind == "deleted").count();
         assert_eq!(removals, deleted, "{minor}");
+        assert_eq!(
+            followed.len() - removals,
+            applied,
+            "{minor}: every change mapped"
+        );
         let last = services
             .split(|&b| b == b'\n')
             .filter(|line| !line.is_empty())
@@ -500,13 +532,13 @@ fn in_cluster_lists_pages_and_resumes_cut_watches() {
         );
 
         let slices_listed = items(&listed(minor, Resource::EndpointSlices).body);
-        assert_list(
-            &events.next(Resource::EndpointSlices, slices_listed + 2),
-            Resource::EndpointSlices,
+        assert_eq!(
+            events.list(Resource::EndpointSlices),
             slices_listed,
+            "{minor}"
         );
         let (applied, deleted) = changes(&slices, 3);
-        events.next(Resource::EndpointSlices, applied + deleted);
+        events.updates(Resource::EndpointSlices, applied + deleted);
         assert_eq!(
             api.watched(Resource::EndpointSlices, 1)
                 .query
@@ -515,11 +547,7 @@ fn in_cluster_lists_pages_and_resumes_cut_watches() {
             "{minor}: resumed from the last whole line"
         );
         let namespaces = items(&listed(minor, Resource::Namespaces).body);
-        assert_list(
-            &events.next(Resource::Namespaces, namespaces + 2),
-            Resource::Namespaces,
-            namespaces,
-        );
+        assert_eq!(events.list(Resource::Namespaces), namespaces, "{minor}");
         let tokens: Vec<_> = api.seen().into_iter().map(|seen| seen.token).collect();
         assert!(
             (tokens.iter()).all(|token| token.as_deref() == Some("token-of-the-service-account")),
@@ -588,8 +616,11 @@ fn a_kubeconfig_presents_its_client_certificate_and_token() {
         Resource::EndpointSlices,
         Resource::Namespaces,
     ] {
-        let items = items(&listed(MINOR, resource).body);
-        assert_list(&events.next(resource, items + 2), resource, items);
+        assert_eq!(
+            events.list(resource),
+            items(&listed(MINOR, resource).body),
+            "{resource:?}"
+        );
     }
     let tokens: Vec<_> = api.seen().into_iter().map(|seen| seen.token).collect();
     assert!(
@@ -617,11 +648,17 @@ fn a_kubeconfig_alone_is_read_at_its_current_context() {
         .block_on(source.resolve())
         .expect("the kubeconfig read");
     assert_eq!(config.cluster_url.to_string(), "https://127.0.0.1:1/");
+    // Above the 290 s a watch asks the server for, so a quiet watch is not cut by the client first (D226).
+    assert_eq!(config.read_timeout, Some(Duration::from_secs(300)));
 }
 
 /// A version the server no longer has (D226): `EndpointSlices` relisted after the `ERROR` event of a `410 Gone` in
 /// the watch, Services after the second page of their list answered `410 Gone`, its `continue` token expired; each
-/// list a whole `Init` … `InitDone`, the objects of the failed one before the second `Init`.
+/// list handed over whole, the failed one not at all.
+///
+/// And Services whose watch is answered `410 Gone` when it starts, kube-rs retrying it from the same version for
+/// ever: listed again, whole.
+
 #[test]
 fn gone_relists() {
     let ca = certificates();
@@ -648,22 +685,41 @@ fn gone_relists() {
 
     let sliced = items(&listed(MINOR, Resource::EndpointSlices).body);
     for _ in 0..2 {
-        assert_list(
-            &events.next(Resource::EndpointSlices, sliced + 2),
-            Resource::EndpointSlices,
-            sliced,
-        );
+        assert_eq!(events.list(Resource::EndpointSlices), sliced);
     }
-    let first_page = items(&self::pages(MINOR)[""].body);
-    let failed = events.next(Resource::Services, first_page + 1);
-    assert_eq!(failed.first(), Some(&Event::Init(Resource::Services)));
     let joined = items(&listed(MINOR, Resource::Services).body);
-    assert_list(
-        &events.next(Resource::Services, joined + 2),
-        Resource::Services,
-        joined,
-    );
+    assert_eq!(events.list(Resource::Services), joined);
+    assert!(events.nothing(Resource::Services, Duration::from_secs(1)));
     assert_eq!(capture("endpointslices-continue-expired").status, 410);
+}
+
+/// A watch answered `410 Gone` when it starts is relisted, not retried from the version the list gave.
+#[test]
+fn a_watch_gone_at_its_start_relists() {
+    let ca = certificates();
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(dir.path().join("token"), "token").expect("the token written");
+    let watches = Watches::default();
+    let api = Api::start(tls(&ca, None), move |seen| {
+        let resource = seen.resource();
+        match (seen.watch(), resource) {
+            (false, _) => Reply::Whole(listed(MINOR, resource)),
+            (true, Resource::Services) if watches.next(resource) == 0 => {
+                Reply::Whole(capture("endpointslices-continue-expired"))
+            }
+            (true, _) => Reply::Held,
+        }
+    });
+    let mut events = started(in_cluster(api.addr, dir.path(), &ca));
+
+    let services = items(&listed(MINOR, Resource::Services).body);
+    for _ in 0..2 {
+        assert_eq!(events.list(Resource::Services), services);
+    }
+    let listings = (api.seen().into_iter())
+        .filter(|seen| !seen.watch() && seen.resource() == Resource::Services)
+        .count();
+    assert_eq!(listings, 2);
 }
 
 /// The `ServiceAccount`'s token file replaced: a later request carries the new token, as kubelet rotates it
@@ -688,11 +744,9 @@ fn rotated_tokens_are_read_and_refusals_back_off() {
         }
     });
     let mut events = started(in_cluster(api.addr, dir.path(), &ca));
-    let items = items(&listed(MINOR, Resource::EndpointSlices).body);
-    assert_list(
-        &events.next(Resource::EndpointSlices, items + 2),
-        Resource::EndpointSlices,
-        items,
+    assert_eq!(
+        events.list(Resource::EndpointSlices),
+        items(&listed(MINOR, Resource::EndpointSlices).body)
     );
     std::fs::write(&token, "new").expect("the token replaced");
 
@@ -756,6 +810,238 @@ fn another_ca_is_refused() {
     assert!(api.seen().is_empty());
 }
 
+/// The three resources.
+const RESOURCES: [Resource; 3] = [
+    Resource::Services,
+    Resource::EndpointSlices,
+    Resource::Namespaces,
+];
+
+/// An API server that answers every list with its capture and holds every watch.
+fn quiet(ca: &Certificates) -> Api {
+    Api::start(tls(ca, None), |seen| {
+        if seen.watch() {
+            Reply::Held
+        } else {
+            Reply::Whole(listed(MINOR, seen.resource()))
+        }
+    })
+}
+
+/// A directory with the token of a `ServiceAccount`.
+fn token_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(dir.path().join("token"), "token").expect("the token written");
+    dir
+}
+
+/// The selectors reach the API as `labelSelector`, in the lists and in the watches: 06's filter on Services and
+/// `EndpointSlices`, the namespaces' own on Namespaces.
+#[test]
+fn selectors_reach_every_request() {
+    let ca = certificates();
+    let (dir, api) = (token_dir(), quiet(&ca));
+    let selectors = Selectors {
+        labels: Some("app=web".to_owned()),
+        namespace_labels: Some("team=a".to_owned()),
+    };
+    let mut events = started_with(in_cluster(api.addr, dir.path(), &ca), selectors, CHANNEL);
+
+    for resource in RESOURCES {
+        events.list(resource);
+        api.watched(resource, 0);
+    }
+    let requests = api.seen();
+    assert!(requests.len() >= 6, "{requests:?}");
+    for seen in requests {
+        let want = match seen.resource() {
+            Resource::Namespaces => "team=a",
+            _ => "app=web",
+        };
+        assert_eq!(
+            seen.query.get("labelSelector").map(String::as_str),
+            Some(want),
+            "{seen:?}"
+        );
+    }
+}
+
+/// A channel of one message and a reader slower than the watches lose nothing: each watch waits for room, the list
+/// first, then every change, in order.
+#[test]
+fn a_full_channel_loses_nothing() {
+    let ca = certificates();
+    let dir = token_dir();
+    let services = capture("services-watch").body;
+    let (watched, first) = (services.clone(), Watches::default());
+    let api = Api::start(tls(&ca, None), move |seen| {
+        let resource = seen.resource();
+        match (seen.watch(), resource) {
+            (false, _) => Reply::Whole(listed(MINOR, resource)),
+            (true, Resource::Services) if first.next(resource) == 0 => {
+                Reply::Closed(watched.clone())
+            }
+            (true, _) => Reply::Held,
+        }
+    });
+    let mut events = started_with(
+        in_cluster(api.addr, dir.path(), &ca),
+        Selectors::default(),
+        1,
+    );
+    // The watches fill the channel and wait for the reader.
+    thread::sleep(Duration::from_millis(500));
+
+    let (applied, deleted) = changes(&services, usize::MAX);
+    assert_eq!(
+        events.list(Resource::Services),
+        items(&listed(MINOR, Resource::Services).body)
+    );
+    let mut followed = Vec::new();
+    for _ in 0..applied + deleted {
+        thread::sleep(Duration::from_millis(20));
+        followed.extend(events.updates(Resource::Services, 1));
+    }
+    let removals = followed.iter().filter(|kind| **kind == "deleted").count();
+    assert_eq!((followed.len() - removals, removals), (applied, deleted));
+    for resource in [Resource::EndpointSlices, Resource::Namespaces] {
+        assert_eq!(
+            events.list(resource),
+            items(&listed(MINOR, resource).body),
+            "{resource:?}"
+        );
+    }
+    assert!(events.nothing(Resource::Services, Duration::from_secs(1)));
+    assert!(events.nothing(Resource::EndpointSlices, Duration::ZERO));
+    assert!(events.nothing(Resource::Namespaces, Duration::ZERO));
+}
+
+/// An object the mapping refuses (a name that is not a label): absent from the list it is in, a `Refused` change
+/// after it, and the watch goes on to the next.
+#[test]
+fn a_refused_object_is_absent_from_a_list_and_a_refused_change_after() {
+    let ca = certificates();
+    let dir = token_dir();
+    let mut list: Value =
+        serde_json::from_slice(&listed(MINOR, Resource::Namespaces).body).expect("a list");
+    let objects = list["items"].as_array().expect("items").len();
+    let event = |kind: &str, name: &str| {
+        let mut object = list["items"][1].clone();
+        object["metadata"]["name"] = json!(name);
+        json!({"type": kind, "object": object}).to_string()
+    };
+    let body = format!(
+        "{}\n{}\n",
+        event("ADDED", "Bad_Name"),
+        event("ADDED", "fine")
+    );
+    list["items"][0]["metadata"]["name"] = json!("Bad_Name");
+    let refused = Request {
+        body: serde_json::to_vec(&list).expect("a body"),
+        ..listed(MINOR, Resource::Namespaces)
+    };
+    let watches = Watches::default();
+    let api = Api::start(tls(&ca, None), move |seen| {
+        let resource = seen.resource();
+        match (seen.watch(), resource) {
+            (false, Resource::Namespaces) => Reply::Whole(refused.clone()),
+            (false, _) => Reply::Whole(listed(MINOR, resource)),
+            (true, Resource::Namespaces) if watches.next(resource) == 0 => {
+                Reply::Closed(body.clone().into_bytes())
+            }
+            (true, _) => Reply::Held,
+        }
+    });
+    let mut events = started(in_cluster(api.addr, dir.path(), &ca));
+
+    assert_eq!(events.list(Resource::Namespaces), objects - 1);
+    assert_eq!(
+        events.updates(Resource::Namespaces, 2),
+        ["refused", "applied"]
+    );
+}
+
+/// Waits for the thread of a `watch` to end, its channel without a reader, within its first backoff.
+fn ends(thread: thread::JoinHandle<()>) {
+    let start = Instant::now();
+    while !thread.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the thread is still there"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread.join().expect("no panic");
+}
+
+/// The API answers 401 to everything, every list failing and backing off: the thread ends when its reader is gone
+/// at the end of the first wait, not never.
+#[test]
+fn a_thread_failing_to_list_ends_when_its_reader_is_gone() {
+    let ca = certificates();
+    let dir = token_dir();
+    let api = Api::start(tls(&ca, None), |_| {
+        Reply::Whole(capture("services-unauthorized"))
+    });
+    let config = in_cluster(api.addr, dir.path(), &ca);
+    let (sender, receiver) = flume::bounded(CHANNEL);
+    let thread = watch(
+        async move || Ok(config.clone()),
+        Selectors::default(),
+        sender,
+    )
+    .expect("the watch thread");
+    let start = Instant::now();
+    while api.seen().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "no request");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(receiver);
+
+    ends(thread);
+}
+
+/// No client can be made: the thread ends when its reader is gone, at the end of the first wait.
+#[test]
+fn a_thread_with_no_client_ends_when_its_reader_is_gone() {
+    let (sender, receiver) = flume::bounded(CHANNEL);
+    let thread = watch(
+        async || Err(anyhow::anyhow!("no cluster")),
+        Selectors::default(),
+        sender,
+    )
+    .expect("the watch thread");
+    drop(receiver);
+
+    ends(thread);
+}
+
+/// A configuration of `dedensd` that watches the cluster of the kubeconfig `kubeconfig`.
+fn configured(kubeconfig: &Path) -> String {
+    format!(
+        "listen: ['127.0.0.1:0']\nroots: off\npipeline: [up]\nstages:\n  up:\n    type: forward\n    servers: ['127.0.0.1:9']\n    timeout_ms: 5000\n    tries: 1\n    dnssec: validate\nkubernetes:\n  kubeconfig: '{}'\n",
+        kubeconfig.display()
+    )
+}
+
+/// `dedensd validate` makes the client the start makes: a kubeconfig that is not there fails it, one that reads
+/// passes.
+#[test]
+fn validate_checks_the_kubernetes_source() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let missing = dir.path().join("missing");
+    let (code, stderr) = crate::util::validate(&configured(&missing));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("kubernetes"), "{stderr}");
+
+    let (ca, client) = (certificates(), certificates());
+    let path = dir.path().join("kubeconfig");
+    let addr = SocketAddr::from(([127, 0, 0, 1], 2));
+    std::fs::write(&path, kubeconfig(addr, &ca, &client)).expect("the kubeconfig written");
+    let (code, stderr) = crate::util::validate(&configured(&path));
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 /// The resident set of this process, in KiB.
 fn rss() -> u64 {
     let out = Command::new("ps")
@@ -813,16 +1099,13 @@ fn kind() {
         Resource::EndpointSlices,
         Resource::Namespaces,
     ] {
-        let mut objects = 0;
-        while events.next(resource, 1) != [Event::InitDone(resource)] {
-            objects += 1;
-        }
-        println!("{resource:?}: {} objects listed", objects - 1);
+        println!("{resource:?}: {} objects listed", events.list(resource));
     }
     let idle = rss();
 
-    let named = |event: &Event, name: &str| {
-        matches!(event, Event::Apply(Object::Service(service)) | Event::Delete(Object::Service(service))
+    let named = |watched: &Watched, name: &str| {
+        matches!(watched, Watched::Change(Changed::Service(
+            Update::Applied(service) | Update::Deleted(service)))
             if service.name().as_str() == name)
     };
     kubectl(
@@ -837,7 +1120,9 @@ fn kind() {
     kubectl(&["delete", "service", "watched"], "");
     loop {
         let event = events.next(Resource::Services, 1).remove(0);
-        if named(&event, "watched") && matches!(event, Event::Delete(_)) {
+        if named(&event, "watched")
+            && matches!(event, Watched::Change(Changed::Service(Update::Deleted(_))))
+        {
             break;
         }
     }
@@ -874,7 +1159,7 @@ fn load(events: &mut Events) {
     let mut services = 0;
     while services < LOAD {
         let event = events.next(Resource::Services, 1).remove(0);
-        if let Event::Apply(Object::Service(service)) = event
+        if let Watched::Change(Changed::Service(Update::Applied(service))) = event
             && service.namespace().as_str() == "dedens-load"
         {
             services += 1;
@@ -884,7 +1169,7 @@ fn load(events: &mut Events) {
     let mut slices = 0;
     while slices < LOAD {
         let event = events.next(Resource::EndpointSlices, 1).remove(0);
-        if let Event::Apply(Object::EndpointSlice(slice)) = event
+        if let Watched::Change(Changed::Slice(Update::Applied(slice))) = event
             && slice.namespace().as_str() == "dedens-load"
         {
             slices += 1;
@@ -903,13 +1188,7 @@ fn list_all() -> usize {
         sender,
     )
     .expect("the watch thread");
-    let (mut done, mut objects) = (0, 0);
-    while done < 3 {
-        match receiver.recv_timeout(PATIENCE).expect("an event") {
-            Event::InitDone(_) => done += 1,
-            Event::Apply(_) => objects += 1,
-            _ => {}
-        }
-    }
-    objects
+    (0..3)
+        .filter_map(|_| objects(&receiver.recv_timeout(PATIENCE).expect("a message")))
+        .sum()
 }

@@ -3909,7 +3909,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     They bring hyper, tower, tokio-rustls and `jsonpath-rust` (kube-client's `client` feature, for kubeconfig auth
     providers), whose `pest` brings `psm` and `stacker`: `psm`'s build script depends on `ar_archive_writer`
     (Apache-2.0 WITH LLVM-exception, `deny.toml`'s exception, not shipped). The cost, `docs/benchmarks.md`: 209 to
-    300 crates in `dedensd`'s tree, the binary 9.0 to 12.1 MiB, build time and resident set there.
+    300 crates in `dedensd`'s tree, the binary 9.0 to 12.1 MiB, build time and resident set there; three crates in
+    two versions (`hashbrown` 0.16 and 0.17, `lock_api` 0.5 and 0.4, `ordered-float` 2 and 5): kube-runtime's
+    `hashbrown` and `parking_lot`, kube-core's `serde-value`, beside the older ones of `metrics-util` and `flume`
+    (`deny.toml` warns of duplicates, it does not refuse them).
   - The minor: no `v1_*` feature of k8s-openapi, `dedensd` included (the step said `v1_35`): a feature fixes the
     minor for every build of the workspace, and a build for another one (`K8S_OPENAPI_ENABLED_VERSION`, as `just
     check`'s `kubernetes-minors` sets it) stops on two minors. `.cargo/config.toml`'s 1.35 (D223) is the one source;
@@ -3917,56 +3920,86 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Runtime: the thread `dedensd-kubernetes` runs a current-thread tokio runtime, compio untouched; on it one client
     and one kube-runtime `watcher` per resource, joined (`join3`). A watch's panic is caught (`catch_unwind` of its
     future), logged by the panic hook (D121), counted as a failure, and the watch started again, with a list, after
-    a backoff: a watch is a task, not the runtime (D121). Each runs until the channel has no reader.
-  - The channel: flume, bounded at `CHANNEL` 1000 events (two pages of a list); a full channel holds the watch,
-    whose connection then waits in TCP's buffers or is closed by the API server, and is resumed or relisted.
-    `Event`: `Init(Resource)`, `Apply(Object)` (listed, added or changed), `Delete(Object)`, `InitDone(Resource)`,
-    `Refused(Resource, Refusal)` (listed, changed or deleted, refused by D223: what was held of the name goes). From
-    `Init` to `InitDone` is a whole list replacing what was held (06's `replace`); kube-rs hands an `Init` over
-    before each try of a list, so a failed list is an `Init` with no `InitDone`, and the objects after the last
-    `Init` alone make the list. The resources are not ordered among themselves.
+    a backoff: a watch is a task, not the runtime (D121); the panic is counted in `failures`, not under D121's
+    `dedensd_task_panics_total{listener}` (a listener's: a watch has none). A restarted watch builds a new `watcher`,
+    so it lists first; what it counted (`Progress`: lists done, objects of the list in progress) is kept across
+    restarts, so a list after a panic is a relist. Each runs until the channel has no reader: every wait (the
+    backoff of a client not made, of a failure, of a panic) ends by looking whether it has one, and every send fails
+    with none; a quiet healthy watch notices at its next message, a stopped reader being the process's end.
+  - The channel: flume, bounded at `CHANNEL` 1000 messages, a list being one however many objects it holds and each
+    change one; a full channel holds the watch, whose connection then waits in TCP's buffers or is closed by the API
+    server, and is resumed or relisted. `Watched` is `List(Listed)` or `Change(Changed)`. `Listed` is one resource's
+    whole list (`Services`, `Slices`, `Namespaces`, each a `Vec` of D223's objects): the thread buffers what kube-rs
+    hands over from its `Init` to its `InitDone` and sends it whole, so a failed list (kube-rs hands an `Init` over
+    before each try) is never sent, a new `Init` drops the partial buffer, and a list is the whole replacement of
+    what was held (06's `replace`). An object a list holds that D223 refuses is absent from it, counted
+    (`refusals_total`) and logged at `debug`: the mirror has nothing of it to drop. `Changed` is one resource's
+    change after the list, `Update`: `Applied(T)` (added or modified), `Deleted(T)`, `Refused(Refusal)` (the object
+    of the change refused: what was held of its name goes). The types map one to one onto the mirror's (step 06,
+    `Event`, `List`, `Change`), and step 08 does the mapping and takes its validated `Selector` for `Selectors`
+    (strings here). The resources are not ordered among themselves. The memory of a list is a `Vec` of the mapped
+    objects, beside kube-rs's page being decoded.
   - Configuration, top-level `kubernetes:` (`Source`), absent = off, fixed at start (step 08 warns of a change on
     reload, as `health`): `kubeconfig` and `context`, both optional. Neither: kube-rs's `Config::infer()`
     (`KUBECONFIG` or `~/.kube/config`, else in-cluster: `KUBERNETES_SERVICE_HOST`, `_PORT`, the ServiceAccount's
-    token and `ca.crt`); either: that kubeconfig and context, never in-cluster. Refused: a cluster's
-    `insecure-skip-tls-verify` and a proxy (`proxy-url`, `HTTPS_PROXY`; kube-rs is built without one).
+    token and `ca.crt`; a kubeconfig, found or not, comes first: kube-rs's order, kept, so a pod with a mounted
+    kubeconfig and a ServiceAccount uses the kubeconfig); either: that kubeconfig and context, never in-cluster.
+    Refused: a cluster's `insecure-skip-tls-verify` and a proxy (`proxy-url`; kube-rs is built without one, and
+    `HTTPS_PROXY` set refuses a kubeconfig start even where `NO_PROXY` covers the server: it is read in the
+    environment, which `dedensd` does not interpret). kube-rs also reads `KUBE_RS_DEBUG_IMPERSONATE` (a user to act
+    as) and `KUBE_RS_DEBUG_OVERRIDE_URL` (another server URL) from the environment, for its own debugging: the
+    operator's environment is trusted as the kubeconfig is, and neither is documented for users.
+    A connection silent for 300 s fails (`read_timeout`, with `reset_reader_on_write`, as kube-rs advises): above the
+    290 s after which the API server closes a watch, so a quiet watch ends there first, and it bounds a list, which
+    kube-rs bounds not at all and a half-open connection would hold for ever with no log and no metric.
   - TLS: a configured CA (in-cluster `ca.crt`, a kubeconfig's `certificate-authority(-data)`) is alone in the root
     store (`kube-client/src/client/tls.rs:66,106`); without one kube-rs uses the system's roots (rustls's platform
     verifier), which the `scratch` image has none of. The in-cluster token and CA are read again every minute by
     kube-rs (`TokenFile`, `ReloadingVerifier`), as the kubelet rotates them; a client certificate and key are read
     once.
-  - Files and the drop (D122): the start, as root, resolves the source and builds a client (`kubernetes::check`), so
-    an unreadable file, an unknown context or a failing exec plugin fails the start; no request is sent. The thread
-    resolves it again after the drop, its files read as `user` (who must be able to read them, a client key
-    included), each failure warned of, counted (`dedensd_kubernetes_client_failures_total`) and retried after the
-    backoff. kube-rs's kubeconfig support is taken as it is: an `exec` plugin runs the command the file names, at
-    the start as root and on the thread as `user`, at each token expiry. The kubeconfig is the operator's, trusted as
-    `dedensd.yaml` is: whoever can write it runs a command as root at the next start.
+  - Files and the drop (D122): the start, as `user`, right after the drop and before any thread starts, resolves
+    the source and builds a client (`kubernetes::check`), so an unreadable file, an unknown context or a failing
+    exec plugin fails the start; no request is sent. `dedensd validate` runs it too, as the invoking user: what it
+    says of the files is true of that user, not of `user`. The thread resolves it again, each failure warned of,
+    counted (`dedensd_kubernetes_client_failures_total`) and retried after the backoff. Everything kube-rs reads or
+    runs is read or run without root: the kubeconfig and the client key (who must be readable by `user`), and the
+    `exec` plugin a kubeconfig names, at the check and at each token expiry. Run as root it would be a command of
+    the operator's file executed with every privilege, before the thing it is checked for is even used; the cost is
+    that a file only root can read fails the start, where a root check would have read it (the drop is
+    irrevocable, D122: nothing reads it later either). The kubeconfig is the operator's, trusted as `dedensd.yaml`
+    is.
   - Watching: kube-rs's defaults, pages of 500, bookmarks, a watch resumed from its last `resourceVersion` when its
     stream ends or is cut (an API server restart, a dropped connection), a `410 Gone` (an `ERROR` event, or a list
     page's `continue` expired) relisted whole. 06's selectors go to `watcher::Config::labels` (`Selectors`: `labels`
-    for Services and EndpointSlices, `namespace_labels` for Namespaces). Not relisted: a watch start answered with an
-    HTTP 410 status, which kube-rs 5.3 retries from the same version without end (`kube-runtime/src/watcher.rs:692`);
-    the API server reports a version gone as an `ERROR` event of a 200 (captured), so it is not reached.
+    for Services and EndpointSlices, `namespace_labels` for Namespaces). A watch start answered with an HTTP 410
+    status, which kube-rs 5.3 retries from the same version without end (`kube-runtime/src/watcher.rs:692`), is
+    relisted: the thread builds the `watcher` again (`gone_at_start`); the API server reports a version gone as an
+    `ERROR` event of a 200 (captured), so this is a guard, tested with the captured 410 `Status`.
   - Backoff: after any failure, kube-rs's `DefaultBackoff` (800 ms doubled to 30 s, jittered, as client-go's
     reflector), reset when a list is whole or a change comes. Not `default_backoff()` (the step's choice): its
     `StreamBackoff` resets on any event, and with `Init` handed over before each try a list refused again and again
     (401, 403) was retried every 800 ms (43 requests in 50 s, measured); client-go resets after 2 minutes without a
     failure.
-  - Metrics: `dedensd_kubernetes_events_total{resource,kind}` (`list`, `apply`, `delete`),
+  - Metrics: `dedensd_kubernetes_events_total{resource,kind}` (`list`, `apply`, `delete`: objects received),
     `dedensd_kubernetes_relists_total{resource}` (lists whole after the first), `dedensd_kubernetes_failures_total
-    {resource}` (failures and panics), `dedensd_kubernetes_refusals_total{resource,reason}` and
-    `dedensd_kubernetes_dropped_total{reason}` (D223's `Invalid::as_str`; dropped counted at each event of a slice),
-    `dedensd_kubernetes_client_failures_total`. Logs: `info` per list done (objects counted) and per list started
-    again, `warn` per failure and refusal, `debug` per event.
+    {resource}` (failures and panics), `dedensd_kubernetes_refusals_total{resource,reason}` (D223's
+    `Invalid::as_str`; in a list and in a change),
+    `dedensd_kubernetes_client_failures_total`. What a slice drops of its endpoints is the mirror's `dropped()`, which
+    step 08 exports as a gauge of what the mirror holds: not counted here, where the same slice would be counted at
+    each of its events. Logs: `info` per list done (objects counted), `warn` per failure and refusal of a change,
+    `debug` per refusal in a list and per message.
   - Memory: what D223 accepts, kube-rs's unbounded watch lines and list bodies, and the objects k8s-openapi holds
     while they are mapped; the channel bounds what waits for the reader.
   - Tests (`apps/dedensd/tests/kubernetes_client.rs`, a loopback API server over TLS replaying D220's captures of
     each minor): in-cluster (environment, token and CA in a temporary directory) and kind's kubeconfig (a client
     certificate and a token, a context not the current one); pages joined; a watch cut mid-line resumed from its
-    last `resourceVersion`; `410 Gone` as an `ERROR` event and as an expired `continue`, relisted; a token file
-    replaced and the next requests carrying it; 401 and 403 retried after a backoff, not every 800 ms; a server of
-    another CA refused, no request made. Against kind (ignored, recipe in the module docs): every resource listed, a
+    last `resourceVersion`; `410 Gone` as an `ERROR` event, as an expired `continue` and as a watch start's status,
+    relisted; a token file replaced and the next requests carrying it; 401 and 403 retried after a backoff, not
+    every 800 ms; a server of another CA refused, no request made; the selectors in every request; a channel of one
+    message and a slow reader losing nothing; a refused object absent from a list and a `Refused` change after it
+    (a name changed in a capture); the thread ended within its first backoff once its reader is gone, while the API
+    answers 401 and while no client can be made; the read timeout; `validate` failing on a missing kubeconfig. Not
+    tested: the check's place after the drop (it needs root). Against kind (ignored, recipe in the module docs): every resource listed, a
     Service created and deleted seen, 1000 Services added, resident set printed.
   - Rejected: kube-rs's `tower-test` mock (no TLS, no token file, no configuration inferred: what is tested here);
     the watches on compio (kube-rs is tokio's, and an adapter of our own is what D62 refuses); a multi-thread tokio
