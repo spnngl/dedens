@@ -79,9 +79,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   and no `AmbientCapabilities`; default: with the unit.
 - The Prometheus exporter (D30): the counters go nowhere. TelltaleDNS serves `/metrics` beside its probes on one HTTP
   listener (`crates/telltale/src/http.rs`, axum). Options: `metrics-exporter-prometheus`'s own listener (hyper on
-  tokio), or its recorder rendered as `/metrics` by D222's `health` listener. Default: the second; the entries waiting
-  on the exporter follow it. Decided by `cargo tree` and a bench of the recording on the hot path. The health
-  endpoints are D222's.
+  tokio; tokio and hyper are in `dedensd` since D226, on the Kubernetes thread, so it adds a listener and a runtime,
+  not the stack), or its recorder rendered as `/metrics` by D222's `health` listener. Default: the second; the
+  entries waiting on the exporter follow it. Decided by `cargo tree` and a bench of the recording on the hot path.
+  The health endpoints are D222's.
 - SIGTERM and readiness (D222): on SIGTERM `dedensd` stops at once (`stop_on_signal`), closing its listeners, while
   kube-proxy and the EndpointSlice controller keep routing to the pod for a few seconds more, so those queries fail;
   CoreDNS answers with `lameduck` (5 s by default), readiness 503 then. A gate never closes (D222), and the image has

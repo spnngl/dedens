@@ -20,8 +20,16 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
-# LLVM's libFuzzer, vendored by the fuzz harness only, never shipped.
-exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
+# LLVM's libFuzzer, vendored by the fuzz harness only, never shipped. `ar_archive_writer`: a build script's (`psm`'s,
+# under kube-client's `jsonpath-rust`, D226), never shipped.
+exceptions = [
+  { crate = "libfuzzer-sys", allow = [
+    "NCSA",
+  ] },
+  { crate = "ar_archive_writer", allow = [
+    "Apache-2.0 WITH LLVM-exception",
+  ] },
+]
 
 [bans]
 multiple-versions = "warn"

@@ -18,6 +18,8 @@ dedens-cache = { workspace = true, features = ["serde"] }
 dedens-dnscrypt = { workspace = true, optional = true }
 # IANA's signed root anchors, verified before use (D127, D128).
 dedens-dnssec = { workspace = true, features = ["fetch-anchors"] }
+# The Kubernetes API's objects the watches hand over (D223, D226).
+dedens-kubernetes.workspace = true
 dedens-net = { workspace = true, features = ["tracing"] }
 dedens-odoh = { workspace = true, optional = true }
 dedens-plugins = { workspace = true, features = ["metrics", "serde"] }
@@ -35,6 +37,15 @@ flume.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 http.workspace = true
+# D226: the watches of the Kubernetes API, kube-runtime's `watcher` on the thread `dedensd-kubernetes`, its own
+# current-thread tokio runtime; no `v1_*` feature of k8s-openapi: the minor is `.cargo/config.toml`'s (D223).
+k8s-openapi.workspace = true
+kube = { workspace = true, features = [
+  "client",
+  "runtime",
+  "rustls-tls",
+  "ring",
+] }
 metrics.workspace = true
 pin-project-lite.workspace = true
 # The digest that keeps a zone's directory name within a file name's length (D215).
@@ -43,6 +54,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
 ureq.workspace = true
@@ -66,7 +78,12 @@ dnscrypt = ["dedens-net/dnscrypt", "dep:dedens-dnscrypt"]
 [dev-dependencies]
 clap_mangen.workspace = true
 dedens-scenario.workspace = true
-dedens-testkit = { workspace = true, features = ["authoritative", "responder"] }
+data-encoding.workspace = true
+dedens-testkit = { workspace = true, features = [
+  "authoritative",
+  "kubernetes",
+  "responder",
+] }
 divan.workspace = true
 flate2.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }

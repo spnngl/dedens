@@ -23,7 +23,7 @@
 | `crates/dedens-sim` | Simulation tests (D133, D134, D182, D189, D219): the sans-IO server core, `dedensd`'s serving loop and `dedens-net`'s client, pools included, as hosts of a seeded turmoil network, beside the captured Internet's authoritative servers and `dedensd` serving zones (D208) or keeping secondary ones (D215) | simulated |
 | `crates/dedens-repo` | The repository checks of the gate (D140, D163), its tests alone: decisions, RFC coverage, `CLAUDE.md` links, crates' `clippy.toml`, pinned Rust | files (`git ls-files`) |
 | `apps/dedens` | The dig-like CLI; a library its binary and `fuzz/` call (D181) | via `dedens-net`, files |
-| `apps/dedensd` | The server: threads and sockets around `dedens-server`, upstream via `dedens-net`; drops root once bound (D122); a library its binary and `fuzz/` call (D181) | sockets, files, HTTP (lists) |
+| `apps/dedensd` | The server: threads and sockets around `dedens-server`, upstream via `dedens-net`; drops root once bound (D122); the Kubernetes API's watches, kube-rs on a tokio thread of their own (D226); a library its binary and `fuzz/` call (D181) | sockets, files, HTTP (lists, the Kubernetes API) |
 | `deploy/` | What a release ships beside the binaries (D153, D156, D158): the image's `dedensd.yaml`, the deb and rpm packages' files (systemd unit, sysusers, maintainer scripts, man pages that `just man` writes and each binary's tests compare with its command line), the licence report's `about.toml` | none |
 | `fuzz/` | libFuzzer targets of the parsers of outside data, the binaries' included (D181), own workspace | none |
 | `testdata/` | Real data the tests, benches, fuzz targets and simulations share: captures, RFC example zones, lists (D161) | read as files |
@@ -59,6 +59,9 @@
   thread, whose `dedensd-notify` thread sends each new one to the zone's `notify_to` by `dedens-net`'s `notify.rs`.
 - Server, a health probe (D222): the `health` listener's `dedensd-health` thread (`apps/dedensd/src/health.rs`) reads
   the head, `/readyz` 200 once every gate of its `Readiness` is open, the DNS listeners' when "serving" is logged.
+- Server, the Kubernetes API (D226): the `dedensd-kubernetes` thread (`apps/dedensd/src/kubernetes/`), kube-runtime's
+  `watcher` on a tokio runtime of its own, maps each Service, EndpointSlice and Namespace by `dedens-kubernetes` and
+  sends it as an `Event` over a channel.
 - Server, a response from upstream: `Message::decode` (D28) → `forward::usable` → with `dnssec: validate`,
   `validate.rs` (D77; its cost: `budget.rs`, D117; questions in flight shared: `apps/dedensd/src/flights.rs`, D86)
   → `Cache::insert` or `Cache::insert_checked`, encoded once there and served as a hit from then on (D43).

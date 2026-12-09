@@ -14,6 +14,7 @@ mod flights;
 mod health;
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 mod huge_pages;
+mod kubernetes_client;
 mod listeners;
 mod lists;
 #[cfg(unix)]

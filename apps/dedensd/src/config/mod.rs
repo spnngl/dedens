@@ -46,6 +46,9 @@
 //! downloads:
 //!   dir: /var/cache/dedensd
 //!   refresh_minutes: 1440
+//! kubernetes:                       # the Kubernetes API server the watches follow, fixed at start (D226); default: none
+//!   kubeconfig: /etc/dedensd/kubeconfig   # default: kube-rs's `Config::infer()`, KUBECONFIG or ~/.kube/config, else in-cluster
+//!   context: kind-dedens             # default: the kubeconfig's current-context; never in-cluster when either is written
 //! state_dir: /var/lib/dedensd      # what dedensd keeps across restarts: the root anchors verified last (D128),
 //!                                   # the root keys a recurse stage follows (D200)
 //! roots:                            # IANA's files, fetched every `refresh_minutes` (D128); `off`: the bundled ones, the
@@ -257,6 +260,8 @@ struct File {
     /// The TSIG keys signed requests are verified with, read at start only (D211).
     #[serde(default)]
     keys: Vec<KeyFile>,
+    /// The Kubernetes API server the watches follow (D226). Default: none.
+    kubernetes: Option<crate::kubernetes::Source>,
     /// The names of the stages, in the order a query goes through them.
     pipeline: Vec<String>,
     /// The stages, by name.
@@ -307,6 +312,8 @@ pub(crate) struct Config {
     pub(crate) updating: bool,
     /// What upstream servers over TLS and QUIC are checked against.
     pub(crate) trust: Trust,
+    /// The Kubernetes API server, fixed at start (D226).
+    pub(crate) kubernetes: Option<crate::kubernetes::Source>,
 }
 
 /// Reads `text`, a configuration file, taking `${VAR}` from `env`. The cache stage of `previous`, the pipeline a
@@ -488,6 +495,7 @@ fn build(
         peers,
         updating,
         trust: trusted(file.upstream_ca.as_deref())?,
+        kubernetes: file.kubernetes,
     })
 }
 
