@@ -2400,7 +2400,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     | NOTIFY (D217): waiting, targets, at once (so sockets: 8 × 16 = 128), retries | 10 000, 16, 8 (128), 5 × 3 s | past 10 000 waiting: dropped; a list of 17 targets: the configuration refused; a flood during a refresh: one more refresh, 10 s after the first SOA query (`notifies_total{outcome=accepted}` 100); a target never answering: the sends end after five | `apps/dedensd/src/secondary/mod.rs` `the_notify_requests_waiting_are_bounded`, `apps/dedensd/src/config/authoritative.rs` `notify_targets_are_read`, `apps/dedensd/src/notify.rs` `at_most_in_flight_zones_are_notified_at_once`; sim `notify.rs` `rfc1996_s3_6_a_notify_never_answered_ends_after_its_sends`, `secondary.rs` `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; `crates/dedens-net/tests/notify.rs` `rfc1996_s3_6_the_sends_run_out`; fuzz `notify_answer` |
     | Rate limit before the HMAC, RRL in front of the zones (D113, D208, D211) | `rrl` rate and burst per network (D113) | a flood of signed requests with the server's key name and another secret from one network over UDP: the first answered BADSIG, the others slipped, TC set and unsigned, never checked; unsigned queries of a zone over the rate: TC, no answer | `crates/dedens-server/tests/tsig.rs` `d211_a_flood_of_signed_requests_is_limited_before_its_tsig_is_checked`; `crates/dedens-server/tests/access.rs` `rrl::an_authoritative_answer_is_limited_over_the_rate` |
     | Glue (D206): the response's size | the response's size | a referral of a hundred hosts: the addresses collected up to it | `crates/dedens-zone/tests/answer.rs` `s2_the_addresses_of_the_hosts_are_collected_only_up_to_the_size_of_the_response` |
-    | Kubernetes mirror and versions (D225): Services, EndpointSlices, Namespaces mirrored; a Service's ready endpoints and a name's SRV; a Service's records; records of a version | 100 000, 200 000, 100 000; 5000; 65 536; 2^20 | a cluster one past each: the newest left out (a Service past its records whole), counted (`Mirror::hits`, `Version::left_out`), the rest built | `crates/dedens-kubernetes/tests/build.rs` `d115_each_bound_of_the_mirror_leaves_the_newest_out_and_counts_it`, `d115_each_bound_of_a_version_leaves_the_newest_out_and_counts_it`, `d115_the_records_of_a_service_bound_leaves_it_out_whole` |
+    | Kubernetes mirror and versions (D225): Services, EndpointSlices, Namespaces mirrored; a Service's ready endpoints and a name's SRV; an address's PTR targets; a Service's records; records of a version | 100 000, 200 000, 100 000; 5000; 5000; 65 536; 2^20 | a cluster one past each: the newest left out (a Service past its records whole), counted (`Mirror::hits`, `Version::left_out`), the rest built | `crates/dedens-kubernetes/tests/build.rs` `d115_each_bound_of_the_mirror_leaves_the_newest_out_and_counts_it`, `d115_each_bound_of_a_version_leaves_the_newest_out_and_counts_it`, `d115_the_records_of_a_service_bound_leaves_it_out_whole`, `d225_an_address_keeps_as_many_pointers_as_the_endpoints_bound` |
     | Random-subdomain flood, NSEC3 lookup (D113, D117, D209) | | no test: `docs/TODECIDE.md` | |
 
     The corpus runs of step 18, 10 minutes each on the pinned nightly, two at once: `load_zone`, `zone_answer`,
@@ -3828,7 +3828,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     came (step 08's Readiness). A bound that left keys out keeps them out until a relist: `Mirror::wants_relist` is
     true, sticky, once a key is removed while a mirror bound left keys out since the resource's last `replace`, which
     clears it; step 08 restarts the watch on it, the relist bringing back what the freed room fits (in API order, not
-    by age).
+    by age), and rate-limits those restarts: at most one a resource a minute, with backoff, so that churn at a bound
+    does not become a LIST of up to 100 000 objects per removal.
     `Mirror::dropped` sums the slices' `EndpointSlice::dropped` held, by `Invalid`: a gauge, as D223 asks.
   - `Settings`, a plain struct step 08 fills from a zone entry: the zone apex, the reverse apexes, `ttl`
     (`ZoneTtl`, 0 to 3600), `namespaces`, `labels`, `ns_service`, `bounds`, `debounce`. `Settings::validate` refuses a
@@ -3841,10 +3842,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `Selector` takes the `matchLabels` form alone, keys and values checked as Kubernetes does.
   - Records: D221's, each once per name and data (the API keeps neither ports nor addresses unique, D223); a name
     that passes 255 bytes is left out with its records and counted. `records_per_rrset` is raised to `bounds.endpoints`
-    (a name of 5000 addresses is 80 KB of A, past what one DNS message holds: the answer path's size rules apply, not the version's). SRV
-    weight: 100 divided by the entries CoreDNS counts before it drops repeated records, one per address of a target
-    (a dual-stack ClusterIP Service's one record weighs 50, two dual-stack endpoints' 25 each; `backend_lookup.go`
-    `SRV`, step 01's captures), at least 1. An FQDN slice publishes nothing (D221 kept): CoreDNS writes a CNAME to its
+    (a name of 5000 addresses is 80 KB of A, past what one DNS message holds: the answer path's size rules apply, not
+    the version's); a PTR set is held to the same bound (PTR below). SRV weight: 100 divided by the entries CoreDNS
+    counts before it drops repeated records, one per address of a target (a dual-stack ClusterIP Service's one record
+    weighs 50, two dual-stack endpoints' 25 each; `backend_lookup.go` `SRV`, step 01's captures), at least 1. An FQDN slice publishes nothing (D221 kept): CoreDNS writes a CNAME to its
     address beside the Service's A and AAAA (`manual.A`), data beside a CNAME (RFC 2181 §10.1).
   - TTL (amends D221): 30 s by default, kubeadm's Corefile's `ttl 30` (`cmd/kubeadm/app/phases/addons/dns/
     manifests.go`), which step 01's captures answer with (user, 2026-12-08), not CoreDNS's built-in 5; `dns-version`'s
@@ -3853,20 +3854,28 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Apex: SOA and NS per D221, the same `ns.dns.<zone>` and `hostmaster.<zone>` in each reverse zone; the NS's A and
     AAAA the `clusterIPs` of `ns_service`; none named or found: no address, `Version::ns_addressed` false for the
     caller to log. Serial: `next_serial(now, last)`, the clock's Unix seconds (low 32 bits), else the last plus one
-    when not ahead of it (RFC 1982 §3.2); a restart starts from the clock.
+    when not ahead of it (RFC 1982 §3.2); a restart starts from the clock, so step 08 starts the serial from max(clock,
+    last served + 1) when it keeps a version across restarts, else waits 1 s before the first build: a restart in the
+    second of the last build, or after the clock stepped back, would else reuse or lower a serial a secondary has.
   - PTR: per address inside a listed reverse zone, the most specific, as CoreDNS (`serviceRecordForIP`): a Service's
     address is exclusive, its one PTR to the Service (the first by namespace and name when two share it); an
     address that is no Service's has one PTR per distinct endpoint target (`<hostname>.<service>.<namespace>.svc.<zone>`
-    or the like), deduplicated, whichever Services' endpoints it is; an address outside them all has none.
+    or the like), deduplicated, whichever Services' endpoints it is, at most `bounds.endpoints` of them (the first in
+    `(address, target)` order, the rest counted in `LeftOut::pointers`: Services sharing an address would else make a
+    set past `records_per_rrset`, and no version could be built while they exist); an address outside them all has
+    none.
   - Bounds (D115), each overridable, each hit counted and the newest key left out, the rest kept correct: Services
     100 000, EndpointSlices 200 000, Namespaces 100 000 mirrored (`Mirror::hits`; an update of a key held always
     lands; "newest" is the order keys came, a relist keeping each held key's place); a Service's ready endpoints, and so
-    a name's SRV records, 5000; a Service's records 65 536 (`Bounds::records_per_service`), a Service past it left
-    out whole and counted (`Version::left_out`, `oversized`); records of a version 2^20, whole Services left out in
-    the order of the keys (`Version::left_out`), the records of a Service counted as made, PTRs that deduplicate or
-    fall outside the reverse zones included. The defaults are ten times `thresholds.md`'s tested cluster
-    (`sig-scalability`), the endpoints five times what a slice holds at most, a Service's records four times the
-    15 000 of its 5000 endpoints, the version's twice the 100 000 Services in the bench's shape.
+    a name's SRV records, and an address's PTR targets, 5000; a Service's records 65 536
+    (`Bounds::records_per_service`), a Service past it left out whole and counted (`Version::left_out`, `oversized`), its building stopped as it
+    passes the bound (the bound applies to the work: a Service of 5000 endpoints with 100 ports would else build
+    500 000 records to drop them); records of a version 2^20, whole Services left out in the order of the keys
+    (`Version::left_out`), the records of a Service counted as made, PTRs that deduplicate or fall outside the reverse
+    zones included. The defaults are ten times `thresholds.md`'s tested cluster (`sig-scalability`), the endpoints five
+    times what a slice holds at most, a Service's records four times the 15 000 of its 5000 endpoints (two addresses
+    and a PTR each), SRV records counting: 11 named ports or more on a Service of 5000 endpoints leave it out whole;
+    the version's twice the 100 000 Services in the bench's shape.
   - Strategy, by the bench (`docs/benchmarks.md` "Kubernetes zone build (D225)"): a full build per version, 58 ms
     at 10 000 Services, 318 ms at 50 000; `Zone::apply` of one slice's changes costs 86-96 % of that and needs the
     records the old objects made. `Zone::diff` only for a zone with a `transfer` list (step 08). Debounce defaults:
@@ -3874,17 +3883,18 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     build)` = max(1 s, the last build's duration), from the end of a build to the start of the next: a build never
     queues behind another (changes that come during a build or the pause make one build after it) and the serial, a
     second a version at most, never drifts ahead of the clock (step 01's churn capture: 78 slice changes in 12 s, up
-    to 22 a second).
+    to 22 a second); `Settings::validate` refuses a `min_interval` under a second.
   - Memory: a version in service stays until the next is swapped in, so the peak is the mirror, the version served and
-    the build in progress, 91 + 117 + 192 = 400 MB at 50 000 Services, about 1.5 GB at the bounds (mirror 180 MB, a
-    version of 2^20 records 480 MB, a build 800 MB); an operator sizes the process for that, or lowers the bounds.
+    the build in progress, 91 + 117 + 192 = 400 MB at 50 000 Services, about 1.5 GB at 100 000 Services and slices
+    (mirror 180 MB, a version of 2^20 records 480 MB, a build 800 MB), 1.7 GB at the 200 000 slices allowed, plus the
+    30 MB of a Service's records in progress; an operator sizes the process for that, or lowers the bounds.
   - Tests (`crates/dedens-kubernetes/tests/build.rs`): every CoreDNS answer step 01 captured compared with
     `Zone::answer` (response code, the zone's records, the denial's SOA), but pod names (step 05), a name outside the
     zone, the apex NS, an empty non-terminal (NOERROR by RFC 8020, NXDOMAIN from CoreDNS), and CoreDNS's FQDN CNAME;
     the watch events applied one by one against their result listed at once, and the answers after them, each event's
     `apply` true exactly when the records changed; each bound; each filter; `ns_service` whatever the filter; the PTR
-    of an address two Services' endpoints share; `wants_relist`; the debounce pause; the reverse zones validated; the
-    TTLs; the serial. Not done: 05's `Cluster` on the generated zone, step 05 being
-    unmerged (step 08).
+    of an address two Services' endpoints share, and the bound of an address's PTR targets; `wants_relist`; the
+    debounce pause; the reverse zones and the pause validated; the TTLs; the serial. Not done: 05's `Cluster` on the
+    generated zone, step 05 being unmerged (step 08).
   - Rejected: incremental versions (`Zone::apply`, above); the mirror applying `labels` itself (the API selects, and
     D223's objects hold no labels); a reverse zone from `ServiceCIDR` objects (not on every cluster).

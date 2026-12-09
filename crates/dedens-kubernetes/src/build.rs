@@ -17,7 +17,7 @@ use dedens_proto::{Class, Name, Record, Serial, Ttl};
 use dedens_zone::{Limits, Report, Zone};
 
 use crate::mirror::{Held, Mirror, Slices, Stored};
-use crate::{Label, Protocol, Service, ServiceKind};
+use crate::{Label, Protocol, Service, ServiceKind, Settings};
 
 /// The SOA's refresh, retry and expire, `CoreDNS`'s (`plugin/backend_lookup.go`, `SOA`).
 const REFRESH: u32 = 7200;
@@ -66,6 +66,9 @@ pub struct LeftOut {
     /// Names that would pass 255 bytes, or whose label 63 (`_` and a port name of 63): a Service's, all its records
     /// left out with it, an endpoint's, an SRV record's.
     pub names: usize,
+    /// PTR targets of an address past `bounds.endpoints`: an address keeps that many, the first by target name, so
+    /// that Services sharing an address cannot make a PTR set past the records a set may hold.
+    pub pointers: usize,
 }
 
 /// A version that could not be built.
@@ -138,15 +141,14 @@ impl Mirror {
         let bound = settings.bounds.endpoints;
         for (namespace, held, slices) in self.by_age() {
             let service = &held.object;
-            let has_reverse = !settings.reverse.is_empty();
-            let built = Built::of(&settings.zone, ttl, bound, service, slices, has_reverse);
-            // The PTR records are counted as made, so a version over the bound by them is left out whole; those of an
-            // address another Service has, or outside every reverse zone, are counted without being written.
-            let cost = built.records.len() + built.pointers.len();
-            if cost > settings.bounds.records_per_service {
+            let built = Built::of(settings, service, slices);
+            if built.oversized {
                 left_out.oversized += 1;
                 continue;
             }
+            // The PTR records are counted as made, so a Service over the bound by them is left out whole; those of an
+            // address another Service has, or outside every reverse zone, are counted without being written.
+            let cost = built.records.len() + built.pointers.len();
             if cost > budget {
                 left_out.services += 1;
                 continue;
@@ -174,13 +176,23 @@ impl Mirror {
             }
         }
         // `CoreDNS` `serviceRecordForIP` (`reverse.go`): the Service whose address it is, else each endpoint's name.
+        // An address keeps `bound` endpoint targets, the first in `(address, target)` order, as the set is.
+        let mut kept: (Option<IpAddr>, usize) = (None, 0);
+        let endpoint_targets = (endpoints.iter())
+            .filter(|(address, _)| !services.contains_key(address))
+            .filter(|(address, _)| {
+                kept = match kept {
+                    (Some(last), n) if last == *address => (Some(last), n + 1),
+                    _ => (Some(*address), 1),
+                };
+                let keep = kept.1 <= bound;
+                left_out.pointers += usize::from(!keep);
+                keep
+            })
+            .map(|(address, target)| (*address, target));
         let targets = (services.iter())
             .map(|(&address, (_, _, target))| (address, target))
-            .chain(
-                (endpoints.iter())
-                    .filter(|(address, _)| !services.contains_key(address))
-                    .map(|(address, target)| (*address, target)),
-            );
+            .chain(endpoint_targets);
         for (address, target) in targets {
             let owner = Name::reverse(address);
             let within = (settings.reverse.iter().enumerate())
@@ -292,19 +304,20 @@ struct Built {
     endpoints: usize,
     /// Records left out by a name too long.
     names: usize,
+    /// The SRV records of `srv` sets so far, which become records at the end.
+    srv_records: usize,
+    /// Whether the Service's records and PTR targets pass `bounds.records_per_service`: the work stopped there, the
+    /// rest of the fields are partial.
+    oversized: bool,
 }
 
 impl Built {
-    /// The records of `service` (D221), its endpoints those of `slices`; with `pointers`, its addresses' PTR
-    /// targets.
-    fn of(
-        zone: &Name<'_>,
-        ttl: Ttl,
-        bound: usize,
-        service: &Service,
-        slices: Option<&Slices>,
-        pointers: bool,
-    ) -> Self {
+    /// The records of `service` (D221), its endpoints those of `slices`, and its addresses' PTR targets when there
+    /// is a reverse zone. Stops, [`oversized`](Self::oversized), once its records and PTR targets pass
+    /// `bounds.records_per_service`: the bound applies to the work, not to its result alone.
+    fn of(settings: &Settings, service: &Service, slices: Option<&Slices>) -> Self {
+        let (zone, ttl) = (&settings.zone, settings.ttl.get());
+        let pointers = !settings.reverse.is_empty();
         let mut built = Self::default();
         let labels = [
             service.name().as_str().as_bytes(),
@@ -344,7 +357,7 @@ impl Built {
                 let mut slices: Vec<&Held<Stored>> =
                     slices.into_iter().flat_map(BTreeMap::values).collect();
                 slices.sort_unstable_by_key(|held| held.seq);
-                built.endpoints_of(&slices, &owner, ttl, bound, pointers, &mut srv);
+                built.endpoints_of(settings, &slices, &owner, &mut srv);
             }
             // §2.5.
             ServiceKind::External(name) => {
@@ -356,6 +369,10 @@ impl Built {
                 ));
             }
             ServiceKind::ExternalAddress(_) => {}
+        }
+        if built.is_over(settings) {
+            built.oversized = true;
+            return built;
         }
         for (name, set) in srv {
             let weight = (WEIGHTS / u16::try_from(set.entries.max(1)).unwrap_or(u16::MAX)).max(1);
@@ -379,13 +396,13 @@ impl Built {
     /// the SRV of the later slice's ports, which only slices written by hand, not the controller, can differ in).
     fn endpoints_of(
         &mut self,
+        settings: &Settings,
         slices: &[&Held<Stored>],
         owner: &Name<'static>,
-        ttl: Ttl,
-        bound: usize,
-        pointers: bool,
         srv: &mut SrvSets,
     ) {
+        let (ttl, bound) = (settings.ttl.get(), settings.bounds.endpoints);
+        let pointers = !settings.reverse.is_empty();
         let mut seen: BTreeSet<(IpAddr, String)> = BTreeSet::new();
         let mut addresses: BTreeSet<IpAddr> = BTreeSet::new();
         for held in slices {
@@ -417,8 +434,17 @@ impl Built {
                 if pointers {
                     self.pointers.push((address, name, true));
                 }
+                if self.is_over(settings) {
+                    return;
+                }
             }
         }
+    }
+
+    /// Whether the records, the PTR targets and the SRV records so far pass `bounds.records_per_service`.
+    fn is_over(&self, settings: &Settings) -> bool {
+        self.records.len() + self.pointers.len() + self.srv_records
+            > settings.bounds.records_per_service
     }
 
     /// The SRV record of `port`, its name, protocol and number, at `target` of `entries` addresses, to `srv`
@@ -440,7 +466,7 @@ impl Built {
         match child(&[port.as_bytes(), protocol], owner) {
             Some(at) => {
                 let set = srv.entry(at).or_default();
-                set.records.insert((number, target.clone()));
+                self.srv_records += usize::from(set.records.insert((number, target.clone())));
                 set.entries += entries;
             }
             None => self.names += 1,
