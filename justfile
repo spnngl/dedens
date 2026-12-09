@@ -29,7 +29,7 @@ kubernetes_minors := "1.35 1.37"
 kind := env("DEDENS_KIND", "kind")
 kind_kubeconfig := "target/kind/kubeconfig"
 # The nfpm image of `just packages` (D156).
-nfpm := "docker.io/goreleaser/nfpm:v2.49.0@sha256:9ea46a59c4d055ef7071b22f3520b53e8dad98e18043b2f881b53bd7ffec634e"
+nfpm := "docker.io/goreleaser/nfpm:v2.49.1@sha256:eef1129e5a84c44fe49fcd11f6ed70df6af7302660b5a4f877d4abd7de85bda3"
 
 # List recipes.
 default:
