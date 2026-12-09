@@ -9,7 +9,7 @@ rapx_version := "0.7.75"
 # renovate: datasource=crate depName=kani-verifier
 kani_version := "0.68.0"
 # renovate: datasource=github-tags depName=NLnetLabs/unbound extractVersion=^release-(?<version>.*)$
-unbound_version := "1.26.2"
+unbound_version := "1.26.3"
 # Verus's release (D180), its own rustc and Z3 in it (`just verus-install`). vstd in Cargo.toml moves with it
 # (`just vstd-sync`, which `fuzz-lock.yml` runs on Renovate's branches): `just verus` fails on any other.
 # renovate: datasource=github-releases depName=verus-lang/verus extractVersion=^release/(?<version>\d+\.\d+\.\d+\.\d+\.[0-9a-f]+)$
