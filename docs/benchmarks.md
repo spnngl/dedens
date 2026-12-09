@@ -3335,3 +3335,29 @@ an Apple M5 shared with other builds:
   at 100 000 Services and slices and 2^20 records about 180 + 480 + 800 = 1.5 GB, and 1.7 GB at the 200 000 slices
   `Bounds::SLICES` allows (the mirror doubling at most, to 360 MB). A Service's
   records are built before they are counted: at most `records_per_service` of them, 65 536, 30 MB.
+
+## The Kubernetes client's cost (D226)
+
+What kube-rs, k8s-openapi and tokio add to `dedensd` (2026-12-09, Apple M-series, macOS, shared machine). The
+build: `cargo build --release -p dedensd` from an empty target directory (fat LTO, one codegen unit), before (D223,
+`798230eb`) and after, alternated twice under `/usr/bin/time -p`.
+
+| `dedensd` | Crates (`cargo tree -e normal`) | Binary (stripped) | Build, wall | Build, CPU (user + sys) |
+|---|---|---|---|---|
+| Before | 209 | 9 446 272 B (9.0 MiB) | 58 s, 62 s | 147 s, 153 s |
+| After | 300 | 12 675 520 B (12.1 MiB) | 82 s, 89 s | 229 s, 235 s |
+
++91 crates, +3.1 MiB (+34 %), +80 s of CPU (+53 %). The resident set: the ignored `kubernetes_client::kind` test
+(recipe in `apps/dedensd/src/kubernetes/mod.rs`) against kind 1.37, the release test binary, `ps`'s RSS of the
+process (the macOS system allocator, not the image's mimalloc):
+
+| Moment | RSS (KiB) |
+|---|---|
+| Before the watches | 6 848 |
+| Idle: Services, EndpointSlices, Namespaces listed (2, 2, 5 objects) | 11 152 |
+| Loaded: 1000 Services and their 1000 EndpointSlices followed as changes | 9 680 |
+| A second watch thread listing the 2010 objects beside the first | 18 784 |
+
+The process's peak footprint was 12.5 MB. kube-rs holds no object once handed over (no reflector store), so what
+the watches hold does not grow with the cluster; a list's pages (500 objects) pass through. 1000 Services were
+seen in 3.9 s (as fast as `kubectl apply` wrote them) and 2010 objects listed in 61 ms.

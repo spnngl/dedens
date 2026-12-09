@@ -310,6 +310,10 @@ exclude_re = [
   'updates\.rs:\d+:\d+: replace (match guard error\.kind\(\) != std::io::ErrorKind::NotFound with (true|false)|!= with ==) in (discard|save)$',
   # Two equal owners of the PTR of a Service's address (D225) are the same target: `<=` keeps the same record `<` does.
   'build\.rs:\d+:\d+: replace < with <= in Mirror::build$',
+  # A watch's lists counted, for its relists metric, and a list's objects, for a log line (D226): the counters of the
+  # watch thread go to the global recorder, process-wide, which no test installs, as the panic hook (D121). What a
+  # list hands over is in the events, which the tests read.
+  'kubernetes/client\.rs:\d+:\d+: replace (> with (==|<|>=)|\+= with \*=) in follow$',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never

@@ -14,6 +14,9 @@ mod dnscrypt;
 mod download;
 mod flights;
 mod health;
+// Public for the tests alone: not an API.
+#[doc(hidden)]
+pub mod kubernetes;
 mod lists;
 mod log;
 mod notify;
@@ -123,6 +126,10 @@ pub fn main() -> anyhow::Result<()> {
     }
     // Resolved while still root, so a user or a group that does not exist fails the start before any socket is bound.
     let plan = privileges::resolve(config.user.as_ref()).with_context(|| format!("in {path}"))?;
+    // As root, so that a cluster that cannot be reached with what is written fails the start (D226).
+    if let Some(source) = &config.kubernetes {
+        kubernetes::check(source).with_context(|| format!("in {path}: `kubernetes`"))?;
+    }
     config.warn_access(&config.listen);
     process();
     // Every socket is bound before any thread starts, so a taken address fails the start.
@@ -438,6 +445,7 @@ fn process() {
     secondary::describe();
     notify::describe();
     zones::describe();
+    kubernetes::describe();
     isolate::hook();
     #[cfg(unix)]
     descriptors();
