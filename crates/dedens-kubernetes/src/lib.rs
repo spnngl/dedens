@@ -19,5 +19,6 @@ pub use object::{
     Protocol, Refusal, Service, ServiceKind, ServicePort,
 };
 pub use settings::{
-    Bounds, Debounce, Namespaces, Selector, SelectorError, ServiceKey, Settings, ZoneTtl,
+    Bounds, Debounce, Namespaces, Selector, SelectorError, ServiceKey, Settings, SettingsError,
+    ZoneTtl,
 };

@@ -24,8 +24,9 @@ sans-IO; the kube-rs client over them is step 07's, the serving step 08's.
 - The fuzz target is `fuzz/src/kubernetes.rs` (the `fuzz` crate, not this one): a new object mapped here goes there,
   with its captures as seeds in `justfile` and `fuzz/src/smoke.rs`.
 - `Mirror` (D225) is what steps 07 and 08 drive: 07 turns kube-rs `watcher::Event`s into `Event` and `List`, 08
-  debounces (`Settings::debounce`) and calls `Mirror::build` only after `apply` or `replace` returned true. A slice's
-  field a record reads, newly mapped, also goes in `mirror.rs`'s `same_records`, or its change builds no version (a
-  Service is compared whole).
+  debounces (`Settings::debounce`, `Debounce::pause` between builds) and calls `Mirror::build` only after `apply` or
+  `replace` returned true, restarting the watches when `wants_relist` is true. The mirror holds a slice as `Ready`
+  alone: a slice's field a record reads, newly mapped, goes in `Ready::of` (`mirror.rs`), or it is neither kept nor
+  compared; a Service is held whole.
 - A version's records are D221's and D225's alone; one CoreDNS answers differently is listed in `tests/build.rs`
   `NOT_COMPARED` with its reason, else the comparison with step 01's captures fails.

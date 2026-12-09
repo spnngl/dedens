@@ -16,8 +16,8 @@ use dedens_proto::rdata::{RData, Soa, Srv, Txt};
 use dedens_proto::{Class, Name, Record, Serial, Ttl};
 use dedens_zone::{Limits, Report, Zone};
 
-use crate::mirror::{Held, Mirror, Slices};
-use crate::{EndpointSlice, Endpoints, Label, Protocol, Service, ServiceKind};
+use crate::mirror::{Held, Mirror, Slices, Stored};
+use crate::{Label, Protocol, Service, ServiceKind};
 
 /// The SOA's refresh, retry and expire, `CoreDNS`'s (`plugin/backend_lookup.go`, `SOA`).
 const REFRESH: u32 = 7200;
@@ -55,8 +55,11 @@ pub struct Version {
 /// What a version's bounds left out ([`Bounds`](crate::Bounds)): gauges, the caller logs when one leaves 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LeftOut {
-    /// Services whose records would have passed `bounds.records`, the newest first.
+    /// Services whose records would have passed `bounds.records`: whole Services are left out, taken in the order
+    /// their keys came, so a Service that no longer fits leaves room for a newer, smaller one.
     pub services: usize,
+    /// Services whose records would have passed `bounds.records_per_service`, left out whole.
+    pub oversized: usize,
     /// A Service's ready endpoints past `bounds.endpoints`, the newest slice's first. An SRV name holds a record per
     /// endpoint kept at most, as the API refuses a slice's port names repeated.
     pub endpoints: usize,
@@ -82,7 +85,9 @@ pub enum BuildError {
 }
 
 /// The serial of a version built at `now`, Unix seconds: the clock's low 32 bits, or `last` plus one when that is
-/// not ahead of `last` (RFC 1982 §3.2), so each serial is ahead of the one before. A restart starts from the clock.
+/// not ahead of `last` (RFC 1982 §3.2), so each serial is ahead of the one before. Builds at least a second apart
+/// ([`Debounce::pause`](crate::Debounce::pause)) keep the clock ahead of `last`, so that the serial follows the
+/// clock and a restart, which starts from it, does not go back (a secondary refuses a serial going back, D215).
 #[must_use]
 pub fn next_serial(now: u64, last: Option<Serial>) -> Serial {
     // The low 32 bits: serials wrap (RFC 1982 §3.1).
@@ -96,9 +101,9 @@ pub fn next_serial(now: u64, last: Option<Serial>) -> Serial {
     }
 }
 
-/// Which name an address's PTR points to: a Service's address before an endpoint's, then the first by namespace,
-/// Service and target (D225).
-type Rank<'m> = (bool, &'m Label, &'m Label, Name<'static>);
+/// The Service an address is of, and the name its PTR points to: of two Services, the first by namespace and name
+/// (D225).
+type Owner<'m> = (&'m Label, &'m Label, Name<'static>);
 
 /// The records every version has: the apex's of the zone, and of each reverse zone.
 struct Apex {
@@ -127,13 +132,21 @@ impl Mirror {
         let mut budget = (settings.bounds.records)
             .saturating_sub(records.len() + reverse.iter().map(Vec::len).sum::<usize>());
         let mut left_out = LeftOut::default();
-        let mut pointers: BTreeMap<IpAddr, Rank<'_>> = BTreeMap::new();
+        // The addresses of Services, each with its Service; the (address, name) of endpoints.
+        let mut services: BTreeMap<IpAddr, Owner<'_>> = BTreeMap::new();
+        let mut endpoints: BTreeSet<(IpAddr, Name<'static>)> = BTreeSet::new();
         let bound = settings.bounds.endpoints;
         for (namespace, held, slices) in self.by_age() {
             let service = &held.object;
             let has_reverse = !settings.reverse.is_empty();
             let built = Built::of(&settings.zone, ttl, bound, service, slices, has_reverse);
+            // The PTR records are counted as made, so a version over the bound by them is left out whole; those of an
+            // address another Service has, or outside every reverse zone, are counted without being written.
             let cost = built.records.len() + built.pointers.len();
+            if cost > settings.bounds.records_per_service {
+                left_out.oversized += 1;
+                continue;
+            }
             if cost > budget {
                 left_out.services += 1;
                 continue;
@@ -142,27 +155,40 @@ impl Mirror {
             left_out.endpoints += built.endpoints;
             left_out.names += built.names;
             records.extend(built.records);
-            for (address, target, endpoint) in built.pointers {
-                let rank = (endpoint, namespace, service.name(), target);
-                match pointers.entry(address) {
+            for (address, target, of_endpoint) in built.pointers {
+                if of_endpoint {
+                    endpoints.insert((address, target));
+                    continue;
+                }
+                let owner = (namespace, service.name(), target);
+                match services.entry(address) {
                     Entry::Vacant(entry) => {
-                        entry.insert(rank);
+                        entry.insert(owner);
                     }
                     Entry::Occupied(mut entry) => {
-                        if rank < *entry.get() {
-                            entry.insert(rank);
+                        if owner < *entry.get() {
+                            entry.insert(owner);
                         }
                     }
                 }
             }
         }
-        for (address, (_, _, _, target)) in pointers {
+        // `CoreDNS` `serviceRecordForIP` (`reverse.go`): the Service whose address it is, else each endpoint's name.
+        let targets = (services.iter())
+            .map(|(&address, (_, _, target))| (address, target))
+            .chain(
+                (endpoints.iter())
+                    .filter(|(address, _)| !services.contains_key(address))
+                    .map(|(address, target)| (*address, target)),
+            );
+        for (address, target) in targets {
             let owner = Name::reverse(address);
             let within = (settings.reverse.iter().enumerate())
                 .filter(|(_, apex)| owner.is_within(apex))
                 .max_by_key(|(_, apex)| apex.label_count());
             if let Some((n, _)) = within {
-                reverse[n].push(Record::new(owner, Class::IN, ttl, &RData::Ptr(target)));
+                let ptr = RData::Ptr(target.clone());
+                reverse[n].push(Record::new(owner, Class::IN, ttl, &ptr));
             }
         }
         let limits = Limits {
@@ -315,7 +341,7 @@ impl Built {
             }
             // §2.4.1, §2.4.2, §2.4.3.
             ServiceKind::Headless => {
-                let mut slices: Vec<&Held<EndpointSlice>> =
+                let mut slices: Vec<&Held<Stored>> =
                     slices.into_iter().flat_map(BTreeMap::values).collect();
                 slices.sort_unstable_by_key(|held| held.seq);
                 built.endpoints_of(&slices, &owner, ttl, bound, pointers, &mut srv);
@@ -348,10 +374,12 @@ impl Built {
         built
     }
 
-    /// The records of a headless Service's ready endpoints, the first `bound` of its slices in order, each once.
+    /// The records of a headless Service's ready endpoints, the first `bound` of its slices in order, each once: an
+    /// address and hostname that an earlier slice had adds nothing of a later one, its ports neither (`CoreDNS` adds
+    /// the SRV of the later slice's ports, which only slices written by hand, not the controller, can differ in).
     fn endpoints_of(
         &mut self,
-        slices: &[&Held<EndpointSlice>],
+        slices: &[&Held<Stored>],
         owner: &Name<'static>,
         ttl: Ttl,
         bound: usize,
@@ -361,24 +389,10 @@ impl Built {
         let mut seen: BTreeSet<(IpAddr, String)> = BTreeSet::new();
         let mut addresses: BTreeSet<IpAddr> = BTreeSet::new();
         for held in slices {
-            let slice = &held.object;
-            // Of an endpoint's addresses only the first: the controller writes one (kubernetes/kubernetes#106267).
-            let endpoints: Vec<(IpAddr, Option<&Label>)> = match slice.endpoints() {
-                Endpoints::Ipv4(endpoints) => endpoints
-                    .iter()
-                    .filter(|e| e.ready())
-                    .filter_map(|e| Some((IpAddr::V4(*e.addresses().first()?), e.hostname())))
-                    .collect(),
-                Endpoints::Ipv6(endpoints) => endpoints
-                    .iter()
-                    .filter(|e| e.ready())
-                    .filter_map(|e| Some((IpAddr::V6(*e.addresses().first()?), e.hostname())))
-                    .collect(),
-                // D221: an FQDN slice publishes nothing (CoreDNS).
-                Endpoints::Fqdn(_) => Vec::new(),
-            };
-            for (address, hostname) in endpoints {
-                let host = hostname.map_or_else(|| dashed(address), |h| h.as_str().to_owned());
+            let slice = &held.object.ready;
+            for &(address, ref hostname) in &slice.endpoints {
+                let host =
+                    (hostname.as_ref()).map_or_else(|| dashed(address), |h| h.as_str().to_owned());
                 if seen.contains(&(address, host.clone())) {
                     continue;
                 }
@@ -397,16 +411,8 @@ impl Built {
                 }
                 self.records
                     .push(address_record(name.clone(), ttl, address));
-                for port in slice.ports() {
-                    if let (Some(port_name), Some(number)) = (port.name(), port.number()) {
-                        self.srv(
-                            srv,
-                            owner,
-                            (port_name, port.protocol(), number.get()),
-                            &name,
-                            1,
-                        );
-                    }
+                for (port_name, protocol, number) in &slice.ports {
+                    self.srv(srv, owner, (port_name, *protocol, number.get()), &name, 1);
                 }
                 if pointers {
                     self.pointers.push((address, name, true));

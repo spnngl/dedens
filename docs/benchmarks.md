@@ -3311,16 +3311,24 @@ an Apple M5 shared with other builds:
 
 | | 10 000 Services | 50 000 Services |
 |---|---|---|
-| `build`: `Mirror::build`, the version whole | 67.5 ms | 394 ms |
-| `apply`: `Zone::apply` of one `EndpointSlice`'s changes, given | 58.5 ms | 381 ms |
-| `diff`: `Zone::diff` of the two versions | 7.1 ms | 41.8 ms |
+| `build`: `Mirror::build`, the version whole | 58.4 ms | 318 ms |
+| `apply`: `Zone::apply` of one `EndpointSlice`'s changes, given | 55.8 ms | 275 ms |
+| `diff`: `Zone::diff` of the two versions | 5.0 ms | 26.0 ms |
+| `mirror`: the objects cloned into a `Mirror` (`replace` of the three lists) | 6.1 ms | 36.3 ms |
+| memory of a mirror (`alloc` - `dealloc` of `mirror`: Services whole, slices as `Ready`) | 18.1 MB | 90.9 MB |
 | memory of a version (`alloc` - `dealloc` + `grow` - `shrink` of `build`) | 23.0 MB | 116.5 MB |
-| peak of `build` (`max alloc`) | 36.8 MB | 184.1 MB |
+| peak of `build` (`max alloc`, the mirror apart) | 38.4 MB | 192.3 MB |
 
-- Strategy: a full build per version. `Zone::apply` copies and walks the zone (D207), 87-97 % of a build, and it
+- Strategy: a full build per version. `Zone::apply` copies and walks the zone (D207), 86-96 % of a build, and it
   needs the records the old objects made, which the mirror would have to keep; a version costs 460 bytes a record.
-- Debounce: quiet 100 ms, at most 1 s. Step 01's churn capture (a Deployment's ready pods 1 to 13 to 3) brought 78
-  slice changes in 12 s, up to 22 in a second, an IPv4 and an IPv6 slice changed together each time: a build a
-  second at most under such a stream, 40 % of a core at 50 000 Services, 7 % at 10 000; the answers lag a change
-  by 1.4 s at most at 50 000 (step 08 adds the swap).
-- `Bounds::RECORDS` 2^20: twice the 100 000 Services of `Bounds::SERVICES` in this shape, about 470 MB a version.
+  The bench builds with the oldest minor's types (1.35) and reads its captures; a slice's name being generated, the
+  slices are found by their Service and IPv4.
+- Debounce: quiet 100 ms, at most 1 s of changes waited for, then at least max(1 s, the last build's duration) from
+  the end of a build to the start of the next, builds never queuing. Step 01's churn capture (a Deployment's ready
+  pods 1 to 13 to 3) brought 78 slice changes in 12 s, up to 22 in a second, an IPv4 and an IPv6 slice changed
+  together each time: a build every 1.3 s at most under such a stream at 50 000 Services (a 0.32 s build after a 1 s
+  pause), 25 % of a core, 6 % at 10 000; the answers lag a change by 1.4 s at most at 50 000 (the pause, then the
+  build; step 08 adds the swap). The serial, a second a version at most, stays behind the clock.
+- `Bounds::RECORDS` 2^20: twice the 100 000 Services of `Bounds::SERVICES` in this shape, about 480 MB a version.
+- Peak memory: the mirror, the version served and the build in progress. At 50 000 Services 91 + 117 + 192 = 400 MB;
+  at the bounds (100 000 Services and slices, 2^20 records) about 180 + 480 + 800 = 1.5 GB.
