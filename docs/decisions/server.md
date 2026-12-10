@@ -4042,10 +4042,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     zone is unsigned: the source takes no key. The debounce is D225's defaults, not configurable.
   - Threads (D57): the watches' thread, renamed `dedensd-kubernetes-watch`, sends on its bounded channel to
     `dedensd-kubernetes`, which applies each message to the `Mirror`, drains the channel before each build (a list
-    never waits behind one: D226's memory bullet), debounces, builds, and wakes the reload thread with the version
-    (`Wake::Cluster`: the zones, their IXFR changes, the `Cluster`). The reload thread holds it (`zones.rs`) and builds
-    the configuration again from the text last read (`Read::Last`), as for a secondary: one way for a version to
-    reach the queries, NOTIFY (D217) included. The version is not sent: the source leaves it in a `Slot`, replacing
+    never waits behind one: D226's memory bullet), debounces, builds, leaves the version in its `Slot` and wakes the
+    reload thread. The reload thread holds it (`zones.rs`) and builds the configuration again from the text last read
+    (`Read::Last`), as for a secondary: one way for a version to reach the queries, NOTIFY (D217) included. The version is not sent: the source leaves it in a `Slot`, replacing
     the one there, and the wake carries nothing (`Wake::Cluster`), so the memory is the version served and the one
     pending, however slow a reload is; the reload thread takes the newest and the next wake finds the slot empty or
     full. A full channel blocks the watches: the API server holds the rest. A change of the mirror's `Settings`
@@ -4076,10 +4075,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     old one goes at a settings change, it stays open.
   - A lost watch keeps the last version served and the gate open (an API server restart must not take the DNS down).
     The staleness does not show in `lag_seconds` (set when a version swaps, it keeps its last small value) nor in
-    `builds_total` (it stops in a quiet cluster too): it shows in D226's failure counters, and in
-    `last_list_seconds{resource}`, the age of each resource's last whole list, which a quiet cluster keeps as well,
-    with the failures flat. A build that fails keeps the last version and, if the failure is not a bug, is tried
-    again at the next change. The cluster domain's apex names (`ns.dns`, `hostmaster`, `dns-version`) too long
+    `builds_total` (it stops in a quiet cluster too): it shows in the rate of D226's failure counters.
+    `last_list_timestamp_seconds{resource}` is the Unix time of each resource's last whole list (start, a 410, a relist
+    asked); it does not move when kube-rs resumes a watch, so it stays old in a quiet cluster too. A build that fails
+    keeps the last version; the next change builds again. The cluster domain's apex names (`ns.dns`, `hostmaster`, `dns-version`) too long
     fail at the configuration (`Settings::validate`), not at every build.
   - IXFR history (D214): kept by `Zone::diff` for a zone with a `transfer` list, D207/D214's bound, none without.
     NOTIFY (D217) on each new serial. Replicas each build their own versions, so one serial can name other records
@@ -4093,8 +4092,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     makes them readable (09). Landlock (`plan/11`): the service-account directory (its `..data` symlink is swapped at
     rotation) or the kubeconfig's files, and TCP to the API server's port.
   - Metrics: `dedensd_kubernetes_builds_total{result}`, `_build_seconds` (the build alone: the diff for the IXFR
-    history, 26 ms at 50 000 Services, is not in it), `_objects{resource}`, `_last_list_seconds{resource}` (Unix
-    time), `_lag_seconds` (the first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
+    history, 26 ms at 50 000 Services, is not in it), `_objects{resource}`, `_last_list_timestamp_seconds{resource}` (Unix
+    time of the last whole list), `_lag_seconds` (the first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
     gauge of what it holds), `_bound_hits_total{resource}` and `_left_out{what}` (D225's bounds, a warning at the
     first); D226's `events_total{resource,kind}` keeps its labels.
   - Tests (`apps/dedensd/tests/kubernetes.rs`, the binary against the loopback API server replaying D220's

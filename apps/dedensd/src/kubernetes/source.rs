@@ -60,10 +60,10 @@ const BUILD_SECONDS: &str = "dedensd_kubernetes_build_seconds";
 const OBJECTS: &str = "dedensd_kubernetes_objects";
 /// From the first change a version holds received to the version served, in seconds, of the last version served.
 const LAG_SECONDS: &str = "dedensd_kubernetes_lag_seconds";
-/// When the last whole list of a resource came, in Unix seconds, by `resource`: absent until the first, and a
-/// resource whose watch is lost keeps its old time while D226's failure counter rises. A quiet cluster keeps it too,
-/// with the counter flat: the two together tell a lost watch from a quiet one, which `lag_seconds` cannot.
-const LAST_LIST_SECONDS: &str = "dedensd_kubernetes_last_list_seconds";
+/// The Unix time of the last whole list of a resource (start, a 410, a relist asked), by `resource`: absent until
+/// the first. It does not move when kube-rs resumes a watch, so it stays old in a healthy quiet cluster too: a
+/// lost watch shows in the rate of D226's failure counter, not here.
+const LAST_LIST_TIMESTAMP_SECONDS: &str = "dedensd_kubernetes_last_list_timestamp_seconds";
 /// The endpoints and ports of the slices held that `dedens-kubernetes` dropped (D223), by `reason`.
 const DROPPED: &str = "dedensd_kubernetes_dropped";
 /// Objects the mirror's bounds left out (D225), by `resource`.
@@ -88,8 +88,8 @@ pub(crate) fn describe() {
         "From a Kubernetes change received to the version holding it served, in seconds, of the last version (D227)"
     );
     metrics::describe_gauge!(
-        LAST_LIST_SECONDS,
-        "When the last whole list of a Kubernetes resource came, in Unix seconds, by resource: with the failures, it tells a lost watch from a quiet one (D227)"
+        LAST_LIST_TIMESTAMP_SECONDS,
+        "Unix time of the last whole list of a Kubernetes resource (start, 410, relist asked), by resource; it does not move when a watch resumes (D227)"
     );
     metrics::describe_gauge!(
         DROPPED,
@@ -326,7 +326,7 @@ impl Builder {
                     clippy::cast_precision_loss,
                     reason = "a gauge is a float; the seconds number far below 2⁵²"
                 )]
-                metrics::gauge!(LAST_LIST_SECONDS, "resource" => resource.as_str())
+                metrics::gauge!(LAST_LIST_TIMESTAMP_SECONDS, "resource" => resource.as_str())
                     .set(unix as f64);
                 self.mirror.replace(list)
             }
@@ -1016,6 +1016,21 @@ mod tests {
         let tuned = Mutex::new(domain(Some(5 * SECOND)).tuning());
         builder.tune(&tuned);
         assert_eq!(builder.due(), Some(start + 5 * SECOND));
+
+        // The history of the cluster zone: kept from the next build once on, dropped at the next once off.
+        let first = builder.build(start + 5 * SECOND, 1000).unwrap();
+        assert!(first.zones[0].1.is_empty(), "off");
+        let mut on = domain(None);
+        on.history = BTreeSet::from(["cluster.local.".parse().unwrap()]);
+        builder.tune(&Mutex::new(on.tuning()));
+        let after = start + 10 * SECOND;
+        builder.received(Watched::List(List::Namespaces(namespaces())), after, 1001);
+        let second = builder.build(after, 1001).unwrap();
+        assert!(!second.zones[0].1.is_empty(), "on");
+        builder.tune(&tuned);
+        builder.received(Watched::List(List::Namespaces(Vec::new())), after, 1002);
+        let third = builder.build(after, 1002).unwrap();
+        assert!(third.zones[0].1.is_empty(), "off again");
     }
 
     /// D225: a version is built a pause after the last one ends, however soon a change comes.
@@ -1148,7 +1163,7 @@ mod tests {
         );
         assert_eq!(value(LEFT_OUT, "services").as_deref(), Some("Gauge(0.0)"));
         assert_eq!(
-            value(LAST_LIST_SECONDS, "namespaces").as_deref(),
+            value(LAST_LIST_TIMESTAMP_SECONDS, "namespaces").as_deref(),
             Some("Gauge(1000.0)"),
             "the clock of the list"
         );
@@ -1160,7 +1175,7 @@ mod tests {
             BUILDS,
             BUILD_SECONDS,
             OBJECTS,
-            LAST_LIST_SECONDS,
+            LAST_LIST_TIMESTAMP_SECONDS,
             BOUND_HITS,
             LEFT_OUT,
         ] {
