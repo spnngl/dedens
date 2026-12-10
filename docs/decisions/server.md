@@ -2727,7 +2727,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     record after a refused one kept (a hole breaks the chain); one `Changeset` per RRset (RFC 1995 §4's sequence is
     per version); keeping a changeset over the limit alone and dropping the rest (the oldest of a chain is what
     goes first, NSD).
-- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217, D221, D224) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
+- D208 (amends D41, D54, D55, D91, D99; amended by D211, D214, D215, D216, D217, D221, D224, D227) The authoritative stage (`Stage::Authoritative`, `dedens_server::Authoritative`; `dedensd`'s
   `authoritative` stage): `dedensd` answers the zones it is the authority for, from `dedens-zone`'s `Zone` (D204,
   D206), in the same pipeline as its other stages (the phase's choice 1: no second binary). The stage holds its
   zones as `Arc<Zone>` sorted by apex in canonical order (RFC 4034 §6.1), no apex twice (`Duplicate`); the zone of a
@@ -3810,7 +3810,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: the names as records of each version of the zone (a record per possible address cannot be held);
     reverse names of pods (CoreDNS has none with `pods insecure`); signing a cluster's names (a key in the
     cluster's version, and a proof for every possible address).
-- D225 (amends D221) The cluster domain's versions (the Kubernetes phase): in `dedens-kubernetes`, sans-IO, a
+- D225 (amends D221; amended by D227) The cluster domain's versions (the Kubernetes phase): in `dedens-kubernetes`, sans-IO, a
   `Mirror` of the Services, EndpointSlices and Namespaces the watches report (step 07 feeds it, step 08 debounces,
   builds and swaps), and `Mirror::build`, an immutable `Version`: the cluster domain's D208 `Zone`, a `Zone` per
   reverse zone the configuration lists, the namespaces held (step 05), the serial, what the bounds left out.
@@ -3895,11 +3895,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     the watch events applied one by one against their result listed at once, and the answers after them, each event's
     `apply` true exactly when the records changed; each bound; each filter; `ns_service` whatever the filter; the PTR
     of an address two Services' endpoints share, and the bound of an address's PTR targets; `relists`; the
-    debounce pause; the reverse zones and the pause validated; the TTLs; the serial. Not done: D224's `Cluster` on the
-    generated zone (step 08).
+    debounce pause; the reverse zones and the pause validated; the TTLs; the serial. D224's `Cluster` on the generated
+    zone: D227's tests.
   - Rejected: incremental versions (`Zone::apply`, above); the mirror applying `labels` itself (the API selects, and
     D223's objects hold no labels); a reverse zone from `ServiceCIDR` objects (not on every cluster).
-- D226 (amends D223) The Kubernetes API's watches (the Kubernetes phase): `dedensd` follows the Services,
+- D226 (amends D223; amended by D227) The Kubernetes API's watches (the Kubernetes phase): `dedensd` follows the Services,
   EndpointSlices and Namespaces of a cluster with kube-rs (user's choice, 2026-12-07) on a thread of its own, and hands
   each object mapped by `dedens-kubernetes` (D223) over a channel (`apps/dedensd/src/kubernetes/`). Building the
   names is the mirror's (step 06), starting the thread and reading the channel the zone source's (step 08).
@@ -3917,7 +3917,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     minor for every build of the workspace, and a build for another one (`K8S_OPENAPI_ENABLED_VERSION`, as `just
     check`'s `kubernetes-minors` sets it) stops on two minors. `.cargo/config.toml`'s 1.35 (D223) is the one source;
     a build from outside the repository gets none and stops.
-  - Runtime: the thread `dedensd-kubernetes` runs a current-thread tokio runtime, compio untouched; on it one client
+  - Runtime: the thread `dedensd-kubernetes-watch` (D227's name; `dedensd-kubernetes` is the source's) runs a
+    current-thread tokio runtime, compio untouched; on it one client
     and one kube-runtime `watcher` per resource, joined (`join3`). A watch's panic is caught (`catch_unwind` of its
     future), logged by the panic hook (D121), counted as a failure, and the watch started again, with a list, after
     a backoff: a watch is a task, not the runtime (D121); the panic is counted in `failures`, not under D121's
@@ -3937,9 +3938,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     what was held (06's `replace`). An object a list holds that D223 refuses is absent from it, counted
     (`refusals_total`) and logged at `debug`: the mirror has nothing of it to drop. `Changed` is one resource's
     change after the list, `Update`: `Applied(T)` (added or modified), `Deleted(T)`, `Refused(Refusal)` (the object
-    of the change refused: what was held of its name goes). The types map one to one onto the mirror's (step 06,
-    `Event`, `List`, `Change`), and step 08 does the mapping and takes its validated `Selector` for `Selectors`
-    (strings here). The resources are not ordered among themselves.
+    of the change refused: what was held of its name goes). D227 replaced these types by the mirror's they mapped one
+    to one onto (`Watched` is `List(List)` or `Event(Event)`, a change a `Change`), and the selectors' strings by
+    D225's validated `Selector`. The resources are not ordered among themselves.
   - Configuration, top-level `kubernetes:` (`Source`), absent = off, fixed at start (step 08 warns of a change on
     reload, as `health`): `kubeconfig` and `context`, both optional. Neither: kube-rs's `Config::infer()`
     (`KUBECONFIG` or `~/.kube/config`, else in-cluster: `KUBERNETES_SERVICE_HOST`, `_PORT`, the ServiceAccount's
@@ -4023,3 +4024,72 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: kube-rs's `tower-test` mock (no TLS, no token file, no configuration inferred: what is tested here);
     the watches on compio (kube-rs is tokio's, and an adapter of our own is what D62 refuses); a multi-thread tokio
     runtime (three watches, one thread); `default_backoff()` and the `v1_35` feature (above).
+- D227 (amends D208, D225, D226) The `kubernetes` zone source (the Kubernetes phase): `dedensd` serves a cluster
+  domain built from the watches (D226) by the mirror (D225), each version swapped into the authoritative stage as a
+  secondary's transferred zone is (D215) (`apps/dedensd/src/kubernetes/source.rs`).
+  - Configuration: the connection is the top-level `kubernetes:` (D226), fixed at start; a zone entry's `kubernetes:
+    {ttl, namespaces, namespace_labels, labels, ns_service, bounds, pods, startup_timeout_ms}` is a third source,
+    exclusive with `file` and `secondary`, `transfer` and `notify` allowed, `update` refused (nothing can add a name
+    at or below `pod`, which `Cluster` answers first, D224); a reverse zone is an entry of the same stage with
+    `kubernetes: {reverse_of: <cluster domain>}` and nothing else. One cluster domain a process (a second is a
+    configuration error, as a `kubernetes` zone with no top-level `kubernetes:`; one added at a reload takes a
+    restart: an error logged, the zone SERVFAIL). `bounds` only lowers D225's (D115).
+    `pods`: `insecure` by default (kubeadm's Corefile; the user's choice, 2026-12-07) or `disabled`, the opt-out of
+    the SSRF hole D224 writes (`169-254-169-254.default.pod.<zone>`), which the configuration docs say. A cluster
+    zone is unsigned: the source takes no key. The debounce is D225's defaults, not configurable.
+  - Threads (D57): the watches' thread, renamed `dedensd-kubernetes-watch`, sends on its bounded channel to
+    `dedensd-kubernetes`, which applies each message to the `Mirror`, drains the channel before each build (a list
+    never waits behind one: D226's memory bullet), debounces, builds, and wakes the reload thread with the version
+    (`Wake::Cluster`: the zones, their IXFR changes, the `Cluster`). The reload thread holds it (`zones.rs`) and builds
+    the configuration again from the text last read (`Read::Last`), as for a secondary: one way for a version to
+    reach the queries, NOTIFY (D217) included. A full channel blocks the watches: the API server holds the rest. A
+    settings change at a reload starts a new source (a new mirror, listed anew) under a new generation, whose versions
+    alone the reload thread takes; the last version serves until the new source's first, whose serial goes on from it
+    (`next_serial`); the old threads end once their `Weak` is dropped. Thread `dedensd-kubernetes` holds nothing of
+    the API; the watches resolve the connection (`Source::resolve`) themselves, after the drop (D122).
+  - D226's types replaced by the mirror's (review of 07): `Watched` is `List(dedens_kubernetes::List)` or
+    `Event(dedens_kubernetes::Event)`, a change `dedens_kubernetes::Change`; the selectors D225's validated `Selector`
+    (`labels` for Services and EndpointSlices, a `namespace_labels` selector for Namespaces).
+  - Relists (D225): `Mirror::relists` names a resource whose bound left keys out once a key of it goes; the source
+    asks its watch to list again (`Relists`, a flag a resource the watch takes within a second), at most once a
+    resource every 60 s after its last list, the wait doubling while one is wanted at each, up to 15 minutes, back to
+    60 s once none is (`Relisting`).
+  - Before the first version: SERVFAIL with EDE 14, Not Ready (RFC 8914 §4.15; the user, 2026-12-05: not EDE 24,
+    which says a zone failed to load and stays the secondaries', D215) by `Authoritative::with_not_ready`, as CoreDNS
+    answers SERVFAIL before its first sync (`kubernetes.go`, `Records`). The first version is built when the three
+    resources have listed, or at the startup timeout (default 5 s, CoreDNS's `startupTimeout`, at most 300 s, `0`
+    waits for the lists) from what listed, a `warn!` naming the resources not listed; with the Services not listed
+    none is built and the zone stays SERVFAIL, as an empty zone would deny every Service with NXDOMAIN. Without a
+    version kept, the first waits 1 s at least, so that a restart within the second does not reuse a serial. The
+    readiness gate `kubernetes` (D222) opens once a version built from the three lists serves; taken before the
+    old one goes at a settings change, it stays open.
+  - A lost watch keeps the last version served and the gate open (an API server restart must not take the DNS down);
+    the staleness shows in the metrics (`lag_seconds`, `builds_total`) and D226's failure counters. A failed build
+    keeps the last version.
+  - IXFR history (D214): kept by `Zone::diff` for a zone with a `transfer` list, D207/D214's bound, none without.
+    NOTIFY (D217) on each new serial. Replicas each build their own versions, so one serial can name other records
+    on another replica: transfers go to one pod (09's chart), and a serial this process did not build gets the zone
+    whole (D214's rule for an unknown serial).
+  - The swap cost (`docs/benchmarks.md` "The cluster domain's swap"): a change answered 175 ms after its event at
+    10 000 Services and 481 ms at 50 000 (debounce 100 ms, build 58 and 318 ms, diff 5 and 26 ms), the swap, built
+    to reloaded, under 2 ms: D225's debounce rate is kept.
+  - Privilege: the token, CA and keys are read by the watches after the drop, by `user` (D122, D226); the deployment
+    makes them readable (09). Landlock (`plan/11`): the service-account directory (its `..data` symlink is swapped at
+    rotation) or the kubeconfig's files, and TCP to the API server's port.
+  - Metrics: `dedensd_kubernetes_builds_total{result}`, `_build_seconds`, `_objects{resource}`, `_lag_seconds` (the
+    first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
+    gauge of what it holds), `_bound_hits_total{resource}` and `_left_out{what}` (D225's bounds, a warning at the
+    first); D226's `events_total{resource,kind}` keeps its labels.
+  - Tests (`apps/dedensd/tests/kubernetes.rs`, the binary against the loopback API server replaying D220's
+    captures): SERVFAIL EDE 14 and `/readyz` 503 naming the gate, then the Services, a PTR, D224's names on the
+    generated zone, and 200; an IXFR from a serial never built answered whole; past the startup timeout with the
+    Services unlisted still SERVFAIL; a watched change served within the debounce bound, NOTIFY sent, an IXFR of its
+    changes; a `410 Gone` relisted with the zone served meanwhile; a settings change at a reload going on from the
+    last version (serial ahead, IXFR of its changes, gate open); a bound hit warned, no warning otherwise.
+    Configuration errors (`config/authoritative.rs`); the rate limit of relists and the resource asked, the first
+    version's due time, the pause after a build, the startup timeout without the Services, the metrics described,
+    the generation of each source, the thread ending with its source (`source.rs`).
+    Against kind: the recipe in `source.rs`'s module docs.
+  - Rejected: a source per zone entry (the reverse zones are the cluster domain's: one mirror builds them all); a
+    version applied to the stage in place (D208's zones are immutable `Arc`s, a rebuild is under 2 ms); the startup
+    timeout serving an empty zone (above); EDE 24 before the sync (above).

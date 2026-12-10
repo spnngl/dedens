@@ -59,9 +59,13 @@
   thread, whose `dedensd-notify` thread sends each new one to the zone's `notify_to` by `dedens-net`'s `notify.rs`.
 - Server, a health probe (D222): the `health` listener's `dedensd-health` thread (`apps/dedensd/src/health.rs`) reads
   the head, `/readyz` 200 once every gate of its `Readiness` is open, the DNS listeners' when "serving" is logged.
-- Server, the Kubernetes API (D226): the `dedensd-kubernetes` thread (`apps/dedensd/src/kubernetes/`), kube-runtime's
-  `watcher` on a tokio runtime of its own, maps each Service, EndpointSlice and Namespace by `dedens-kubernetes` and
-  sends each list whole, then each change, as a `Watched` over a channel.
+- Server, the Kubernetes API (D226): the `dedensd-kubernetes-watch` thread (`apps/dedensd/src/kubernetes/`),
+  kube-runtime's `watcher` on a tokio runtime of its own, maps each Service, EndpointSlice and Namespace by
+  `dedens-kubernetes` and sends each list whole, then each change, as a `Watched` over a channel.
+- Server, a cluster domain (D227): the `dedensd-kubernetes` thread (`apps/dedensd/src/kubernetes/source.rs`) applies
+  each `Watched` to the `Mirror`, debounces, builds a version (D225) and wakes the reload thread with it
+  (`Wake::Cluster`), which holds it (`zones.rs`) and builds the configuration again from the text last read, the zones
+  and their `Cluster` swapped in as a secondary's are.
 - Server, a response from upstream: `Message::decode` (D28) → `forward::usable` → with `dnssec: validate`,
   `validate.rs` (D77; its cost: `budget.rs`, D117; questions in flight shared: `apps/dedensd/src/flights.rs`, D86)
   → `Cache::insert` or `Cache::insert_checked`, encoded once there and served as a hit from then on (D43).
