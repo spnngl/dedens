@@ -1,7 +1,7 @@
 //! The watches of the Kubernetes API (D226): kube-runtime's `watcher` follows the Services, `EndpointSlices` and
 //! Namespaces of a cluster on the thread `dedensd-kubernetes-watch`, a current-thread tokio runtime of its own beside
 //! compio's, and hands what it maps by `dedens-kubernetes` (D223) over a channel as a [`Watched`]: each list whole,
-//! then each change. The zone source (D227, [`Kubernetes`]) starts them, and builds the zones from what they hand
+//! then each change. The zone source (D227, `source.rs`) starts them, and builds the zones from what they hand
 //! over: the start only resolves the connection, to fail early (`check`).
 //!
 //! The connection is `kubernetes:` of the configuration ([`Source`]): kube-rs's `Config::infer()` (a kubeconfig at
