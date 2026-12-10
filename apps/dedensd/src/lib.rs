@@ -155,7 +155,7 @@ pub fn main() -> anyhow::Result<()> {
     let readiness = Readiness::default();
     let listeners = readiness.gate(health::LISTENERS);
     if let Some(health) = health {
-        health::serve(health, readiness, health::REQUEST_TIME)
+        health::serve(health, readiness.clone(), health::REQUEST_TIME)
             .context("cannot start the health thread")?;
     }
     // As the user, before the listeners start: the first query is answered from the files the secondaries kept (D215).
@@ -179,9 +179,11 @@ pub fn main() -> anyhow::Result<()> {
             odoh: config.odoh.clone(),
             #[cfg(feature = "dnscrypt")]
             dnscrypt: config.dnscrypt.clone(),
+            kubernetes: config.kubernetes,
         },
         config.downloads,
         (store, config.peers, restored),
+        readiness,
     )
     .context("cannot handle SIGHUP")?;
     log::notices(&listen, &services);

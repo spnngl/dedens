@@ -1,8 +1,8 @@
 //! The watches of the Kubernetes API (D226): kube-runtime's `watcher` follows the Services, `EndpointSlices` and
 //! Namespaces of a cluster on the thread `dedensd-kubernetes-watch`, a current-thread tokio runtime of its own beside
 //! compio's, and hands what it maps by `dedens-kubernetes` (D223) over a channel as a [`Watched`]: each list whole,
-//! then each change. Building the names from them is the mirror's (step 06), starting the thread and reading its
-//! channel the zone source's (step 08): the start only resolves the connection, to fail early (`check`).
+//! then each change. The zone source (D227, [`Kubernetes`]) starts them, and builds the zones from what they hand
+//! over: the start only resolves the connection, to fail early (`check`).
 //!
 //! The connection is `kubernetes:` of the configuration ([`Source`]): kube-rs's `Config::infer()` (a kubeconfig at
 //! `KUBECONFIG` or `~/.kube/config`, else in-cluster: `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, the
@@ -22,6 +22,7 @@
 //! ```
 
 mod client;
+mod source;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,7 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use serde::Deserialize;
 
 pub use self::client::{CHANNEL, watch};
+pub(crate) use self::source::{Built, ClusterDomain, Kubernetes};
 
 /// Objects a watch received, each kind counted: `resource`, and `kind` one of `list` (an object of a list), `apply`
 /// and `delete`.
@@ -62,6 +64,7 @@ pub(crate) fn describe() {
         "Kubernetes objects refused, by resource and reason"
     );
     metrics::describe_counter!(CLIENT_FAILURES, "Kubernetes API clients not made");
+    source::describe();
 }
 
 /// `kubernetes:` of the configuration: where the API server and the credentials are (D226). Fixed at start.

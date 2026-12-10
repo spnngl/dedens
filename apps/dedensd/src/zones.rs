@@ -7,19 +7,24 @@
 //!
 //! A zone loaded again keeps the changes from its last version, `Zone::diff`, which IXFR answers from (D214): in
 //! memory, lost to a restart.
+//!
+//! The last version of the cluster domain the Kubernetes source built is held here too (D227), as a secondary zone's
+//! is: each reading serves it.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, ensure};
 use dedens_proto::{Name, Rcode, Ttl, Update};
-use dedens_server::History;
+use dedens_server::{Cluster, History};
 use dedens_zone::journal::Journal;
 use dedens_zone::{Include, Limits, Rejection, Source, Zone};
 
+use crate::kubernetes::Built;
 use crate::lists::Stamp;
 use crate::updates::{self, Restored};
 
@@ -116,12 +121,25 @@ struct Version {
     used: bool,
 }
 
-/// The zones loaded so far, by apex and file, and the versions of the secondary zones, by apex. Part of the
-/// [`Store`](crate::lists::Store).
+/// The last version of the cluster domain the Kubernetes source built (D227).
+#[derive(Debug)]
+struct Generated {
+    built: Built,
+    /// Whether no reading served it yet.
+    fresh: bool,
+    /// Whether the reading under way used it: what is not is dropped at its end.
+    used: bool,
+}
+
+/// The zones loaded so far, by apex and file, the versions of the secondary zones, by apex, and the last version of
+/// the cluster domain. Part of the [`Store`](crate::lists::Store).
 #[derive(Debug, Default)]
 pub(crate) struct Held {
     zones: HashMap<(Name<'static>, PathBuf), Kept>,
     secondaries: HashMap<Name<'static>, Version>,
+    /// The Kubernetes source whose versions are taken: one of a source no longer configured is not.
+    generation: u64,
+    generated: Option<Generated>,
     /// Whether the server serves: a zone failing to load keeps its last version then.
     serving: bool,
     /// Whether the readings that follow are asked by an update: the zones held keep their version (D216).
@@ -162,6 +180,9 @@ impl Held {
         for version in self.secondaries.values_mut() {
             version.used = false;
         }
+        if let Some(generated) = &mut self.generated {
+            generated.used = false;
+        }
     }
 
     /// Ends a reading that succeeded: the zones it did not use are dropped, and the gauges describe those kept.
@@ -175,6 +196,11 @@ impl Held {
         for (apex, version) in &self.secondaries {
             if !version.used {
                 metrics::gauge!(SERIAL, "zone" => apex.to_string()).set(0.0);
+            }
+        }
+        if let Some(generated) = self.generated.take_if(|generated| !generated.used) {
+            for (zone, _) in &generated.built.zones {
+                metrics::gauge!(SERIAL, "zone" => zone.apex().to_string()).set(0.0);
             }
         }
         self.zones.retain(|_, kept| kept.used);
@@ -192,15 +218,66 @@ impl Held {
             self.secondaries
                 .iter()
                 .map(|(apex, version)| (apex, &version.zone)),
+        )
+        .chain(
+            (self.generated.iter())
+                .flat_map(|generated| &generated.built.zones)
+                .map(|(zone, _)| (zone.apex(), zone)),
         );
+        let mut count = 0_u32;
         for (apex, zone) in served {
             metrics::gauge!(SERIAL, "zone" => apex.to_string()).set(f64::from(zone.soa().serial));
+            count += 1;
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a gauge is a float; the zones number far below 2⁵²"
-        )]
-        metrics::gauge!(ZONES).set((self.zones.len() + self.secondaries.len()) as f64);
+        metrics::gauge!(ZONES).set(f64::from(count));
+    }
+
+    /// From now on, the versions of the Kubernetes source `generation` are taken, those of before ignored (D227).
+    pub(crate) const fn generating(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// Takes `built`, the next reading serving it; `false` for a version of a source no longer configured.
+    pub(crate) fn built(&mut self, built: Built) -> bool {
+        if built.generation != self.generation {
+            return false;
+        }
+        self.generated = Some(Generated {
+            built,
+            fresh: true,
+            used: false,
+        });
+        true
+    }
+
+    /// The zones of the last version of the cluster domain, with their changes: what the next source goes on from.
+    pub(crate) fn last_generated(&self) -> Vec<(Arc<Zone>, History)> {
+        (self.generated.iter())
+            .flat_map(|generated| generated.built.zones.iter().cloned())
+            .collect()
+    }
+
+    /// The zone of apex `apex` of the last version of the cluster domain, with its changes, and what the names of
+    /// the cluster domain the zone does not hold answer when `apex` is the cluster domain; `None` before the first
+    /// version.
+    pub(crate) fn generated(
+        &mut self,
+        apex: &Name<'static>,
+    ) -> Option<(Arc<Zone>, History, Option<Arc<Cluster>>)> {
+        let generated = self.generated.as_mut()?;
+        let index = (generated.built.zones.iter()).position(|(zone, _)| zone.apex() == apex)?;
+        generated.used = true;
+        let (zone, history) = generated.built.zones.get(index)?.clone();
+        let cluster = (index == 0).then(|| Arc::clone(&generated.built.cluster));
+        Some((zone, history, cluster))
+    }
+
+    /// Whether the reading that ended served a version of the cluster domain new to the readings: whether it was
+    /// built from the three lists, and when the first change it holds was received.
+    pub(crate) fn swapped(&mut self) -> Option<(bool, Instant)> {
+        let generated = (self.generated.as_mut()).filter(|generated| generated.fresh)?;
+        generated.fresh = false;
+        Some((generated.built.synced, generated.built.since))
     }
 
     /// The version of the secondary zone of apex `apex` to serve, `None` while it has none (D215).
@@ -419,7 +496,7 @@ impl Held {
 /// again (a file touched or rewritten the same); none when `new` is no next version of `old`, its serial not ahead:
 /// an IXFR from before then gets the zone whole (RFC 1995 §4). A zone whose records changed and serial did not is the
 /// publisher's mistake, which no secondary can follow (RFC 1034 §4.3.5): a warning.
-fn changes(apex: &Name<'static>, old: &Zone, new: &Zone, history: History) -> History {
+pub(crate) fn changes(apex: &Name<'static>, old: &Zone, new: &Zone, history: History) -> History {
     if old == new {
         return history;
     }

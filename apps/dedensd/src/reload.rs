@@ -16,6 +16,8 @@ use dedens_server::Pipeline;
 use crate::config::{Downloads, Listen, Peers, unix_seconds};
 use crate::download::{self, Fetched, Fetcher, sweep};
 use crate::flights::Flights;
+use crate::health::Readiness;
+use crate::kubernetes::Kubernetes;
 use crate::lists::Store;
 use crate::notify::Notifier;
 use crate::privileges::Identity;
@@ -147,6 +149,8 @@ pub(crate) struct Fixed {
     /// The `DNSCrypt` resolver's settings: its key is read at start (D99).
     #[cfg(feature = "dnscrypt")]
     pub(crate) dnscrypt: Option<crate::dnscrypt::Section>,
+    /// Where the Kubernetes API server is (D226): resolved and checked at start, as the user.
+    pub(crate) kubernetes: Option<crate::kubernetes::Source>,
 }
 
 /// The first wait after a failed download or reload; each failure in a row doubles it, up to the refresh interval.
@@ -265,7 +269,8 @@ fn hangups(_: mpsc::Sender<Wake>) -> io::Result<()> {
 /// the anchors they are followed to (RFC 5011, D200), or a secondary zone's version (D215), building `text` again
 /// too; `secondaries`, then those of each configuration built, go to their thread, which starts with the zones
 /// `restored`; and once it made the updates a
-/// serving thread handed it (D216), answered once their zones serve. One thread for all, so a refresh
+/// serving thread handed it (D216), answered once their zones serve; and at each version of the cluster domain the
+/// Kubernetes source built (D227), which starts with the gate it takes from `readiness`. One thread for all, so a refresh
 /// never replaces the pipeline of a reload with an older one. A panic while fetching or reloading is logged and
 /// counts as a failure; the thread goes on, and a reload that failed after the lists or the anchors followed
 /// changed is tried again on the next tick (D104). The SIGHUP handler is installed before this returns: a SIGHUP once the server logged that it
@@ -281,6 +286,7 @@ pub(crate) fn control(
     fixed: Fixed,
     mut downloads: Downloads,
     (mut store, peers, restored): (Store, Peers, Restored),
+    readiness: Readiness,
 ) -> io::Result<()> {
     // The server serves: from now on, a zone failing to load keeps its last version (D208).
     store.zones.serve();
@@ -291,6 +297,8 @@ pub(crate) fn control(
     zones.configure(&downloads.state_dir, peers.secondaries);
     let mut notifier = Notifier::default();
     notifier.notify(peers.notifications);
+    let mut kubernetes = Kubernetes::new(fixed.kubernetes.clone(), hangup.clone(), readiness);
+    kubernetes.configure(peers.cluster, &mut store.zones);
     current.updates().connect(hangup.clone());
     hangups(hangup.clone())?;
     thread::Builder::new()
@@ -328,7 +336,7 @@ pub(crate) fn control(
                             &mut text,
                             (&current, &fixed),
                             &mut store,
-                            (&mut zones, &mut notifier),
+                            (&mut zones, &mut notifier, &mut kubernetes),
                         )?;
                         let every = new.refresh;
                         downloads = new;
@@ -366,7 +374,7 @@ pub(crate) fn control(
                         &mut text,
                         (&current, &fixed),
                         &mut store,
-                        (&mut zones, &mut notifier),
+                        (&mut zones, &mut notifier, &mut kubernetes),
                     );
                     // Saved, and served unless the reload failed.
                     answer(&mut made);
@@ -399,7 +407,8 @@ fn follow(probe: &Probe, following: &mut bool, follows: bool) {
 }
 
 /// The one reload `wake` and the wakes `queued` after it ask for, `None` for none: an answer of the root's keys
-/// reloads when the anchors trusted changed (D200), a secondary zone's version always (D215), a SIGHUP reads the
+/// reloads when the anchors trusted changed (D200), a secondary zone's version always (D215), a version of the
+/// cluster domain of the source configured always (D227), a SIGHUP reads the
 /// file (D104), whichever came first. An UPDATE is made, in the order they came (RFC 2136 §3.7), and pushed on `made`
 /// with the RCODE of its reply: one that changed a zone reloads the text last loaded to serve it (D216). `followed`
 /// is the probe and the anchors seeding the rollover, kept in `state_dir`, `None` when no stage follows one; `now`
@@ -423,6 +432,10 @@ fn woken(
             Wake::Zone(apex, zone) => {
                 store.zones.transferred(apex, zone);
                 (Some(Read::Last), true)
+            }
+            Wake::Cluster(built) => {
+                let taken = store.zones.built(*built);
+                (taken.then_some(Read::Last), taken)
             }
             Wake::Update(asked) => {
                 let result = guarded("update", || store.zones.update(&asked.update, &asked.zone));
@@ -482,8 +495,8 @@ fn root_keys(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reload {
     read: Read,
-    /// The anchors followed (D200) or a secondary zone's version (D215) changed: the state is saved, or the version
-    /// in the store, and a reload that fails must be tried again.
+    /// The anchors followed (D200), a secondary zone's version (D215) or the cluster domain's (D227) changed: the
+    /// state is saved, or the version in the store, and a reload that fails must be tried again.
     changed: bool,
 }
 
@@ -515,7 +528,7 @@ fn reload(
     text: &mut String,
     (current, fixed): (&Current, &Fixed),
     store: &mut Store,
-    (zones, notifier): (&mut Secondaries, &mut Notifier),
+    (zones, notifier, kubernetes): (&mut Secondaries, &mut Notifier, &mut Kubernetes),
 ) -> Option<Downloads> {
     let config = file.display();
     let built = guarded("reload", || {
@@ -559,6 +572,9 @@ fn reload(
             if new.dnscrypt != fixed.dnscrypt {
                 tracing::warn!(%config, "changes to `dnscrypt` take a restart");
             }
+            if new.kubernetes != fixed.kubernetes {
+                tracing::warn!(%config, "changes to `kubernetes` take a restart");
+            }
             new.warn_access(&fixed.listen);
             if let (Some(presented), Some(new)) = (&fixed.presented, new.presented) {
                 presented.replace(new);
@@ -566,6 +582,8 @@ fn reload(
             current.replace(new.pipeline);
             zones.configure(&new.downloads.state_dir, new.peers.secondaries);
             notifier.notify(new.peers.notifications);
+            kubernetes.served(&mut store.zones);
+            kubernetes.configure(new.peers.cluster, &mut store.zones);
             metrics::counter!(RELOADS, "result" => "ok").increment(1);
             tracing::info!(%config, "reloaded");
             Some(new.downloads)
