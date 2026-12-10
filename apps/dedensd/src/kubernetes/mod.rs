@@ -1,5 +1,5 @@
 //! The watches of the Kubernetes API (D226): kube-runtime's `watcher` follows the Services, `EndpointSlices` and
-//! Namespaces of a cluster on the thread `dedensd-kubernetes`, a current-thread tokio runtime of its own beside
+//! Namespaces of a cluster on the thread `dedensd-kubernetes-watch`, a current-thread tokio runtime of its own beside
 //! compio's, and hands what it maps by `dedens-kubernetes` (D223) over a channel as a [`Watched`]: each list whole,
 //! then each change. Building the names from them is the mirror's (step 06), starting the thread and reading its
 //! channel the zone source's (step 08): the start only resolves the connection, to fail early (`check`).
@@ -24,10 +24,11 @@
 mod client;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use dedens_kubernetes::{EndpointSlice, Namespace, Refusal, Service};
+use dedens_kubernetes::{Event, List};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use serde::Deserialize;
 
@@ -140,16 +141,6 @@ pub(crate) fn check(source: &Source) -> anyhow::Result<()> {
     })
 }
 
-/// What a watch selects: 06's filters, as label selectors of the API (`key=value,...`). None: everything. Strings,
-/// unchecked, until step 08 takes 06's validated `Selector` (its `Display` is this text).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Selectors {
-    /// The `labelSelector` of the Services and `EndpointSlices` watches (06's `labels`).
-    pub labels: Option<String>,
-    /// The `labelSelector` of the Namespaces watch (06's `namespace_labels`).
-    pub namespace_labels: Option<String>,
-}
-
 /// A resource watched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Resource {
@@ -173,54 +164,52 @@ impl Resource {
     }
 }
 
-/// What a watch hands over, in the order of its resource; the resources are not ordered among themselves. Shaped
-/// for step 08 to map one to one onto the mirror's (`dedens_kubernetes::mirror`, step 06): [`Listed`] is its `List`,
-/// [`Changed`] its `Event` and [`Update`] its `Change`.
+/// What a watch hands over, in the order of its resource; the resources are not ordered among themselves: the
+/// mirror's own (`dedens_kubernetes::mirror`, D225), [`Mirror::replace`](dedens_kubernetes::Mirror::replace) taking
+/// a list and [`Mirror::apply`](dedens_kubernetes::Mirror::apply) a change.
 ///
 /// A resource's first message is its whole list, replacing what was held of it; each change follows. A list that
-/// starts again (`410 Gone`, a watch failed) is sent whole again: what was held stays until it arrives. A list
-/// that fails is never sent, nor part of it.
+/// starts again (`410 Gone`, a watch failed, a relist asked by [`Relists`]) is sent whole again: what was held
+/// stays until it arrives. A list that fails is never sent, nor part of it. An object `dedens-kubernetes` refused is
+/// absent from a list (counted), as the list holds nothing for it to drop; a change to one is
+/// [`Change::Refused`](dedens_kubernetes::Change::Refused): what was held of its name goes, as no version of it is
+/// known good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Watched {
     /// A list of a resource, whole.
-    List(Listed),
+    List(List),
     /// A change to an object of a resource, after its list.
-    Change(Changed),
+    Event(Event),
 }
 
-/// A resource's whole list: the objects `dedens-kubernetes` mapped. An object it refused is absent (counted), as
-/// the list holds nothing for it to drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Listed {
-    /// The Services.
-    Services(Vec<Service>),
-    /// The `EndpointSlices`.
-    Slices(Vec<EndpointSlice>),
-    /// The Namespaces.
-    Namespaces(Vec<Namespace>),
+/// The relists the zone source asks of the watches (D225: a bound that left objects out wants one, once the room
+/// is freed): a flag a resource, which its watch takes within a second of waiting on the API server, and lists again,
+/// what it held kept until the list is whole. The source rate-limits the asking.
+#[derive(Debug, Default)]
+pub struct Relists {
+    services: AtomicBool,
+    slices: AtomicBool,
+    namespaces: AtomicBool,
 }
 
-/// A change to an object of one of the three resources.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Changed {
-    /// A Service.
-    Service(Update<Service>),
-    /// An `EndpointSlice`.
-    Slice(Update<EndpointSlice>),
-    /// A Namespace.
-    Namespace(Update<Namespace>),
-}
+impl Relists {
+    /// Asks the watch of `resource` to list again.
+    pub fn ask(&self, resource: Resource) {
+        self.flag(resource).store(true, Ordering::Relaxed);
+    }
 
-/// What happened to an object after its list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Update<T> {
-    /// Added or modified: its version replaces the one held.
-    Applied(T),
-    /// Deleted, as it last was: the version held goes.
-    Deleted(T),
-    /// A version `dedens-kubernetes` refused (D223): what was held of its name goes, as no version of it is known
-    /// good. Counted.
-    Refused(Refusal),
+    /// Whether a relist of `resource` was asked since the last take.
+    fn take(&self, resource: Resource) -> bool {
+        self.flag(resource).swap(false, Ordering::Relaxed)
+    }
+
+    fn flag(&self, resource: Resource) -> &AtomicBool {
+        match resource {
+            Resource::Services => &self.services,
+            Resource::EndpointSlices => &self.slices,
+            Resource::Namespaces => &self.namespaces,
+        }
+    }
 }
 
 #[cfg(test)]
