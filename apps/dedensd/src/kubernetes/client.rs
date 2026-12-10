@@ -1,4 +1,4 @@
-//! The thread `dedensd-kubernetes`: one tokio runtime of a thread, one kube-runtime `watcher` per resource on one
+//! The thread `dedensd-kubernetes-watch`: one tokio runtime of a thread, one kube-runtime `watcher` per resource on one
 //! client, each list buffered whole and each change mapped, then sent on the channel (D226).
 //!
 //! kube-rs's defaults stand: lists of 500 objects a page, bookmarks, a watch resumed from its last
@@ -19,10 +19,13 @@
 use std::fmt::Debug;
 use std::io;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use dedens_kubernetes::{EndpointSlice, Namespace, Refusal, Service};
+use dedens_kubernetes::{
+    Change, EndpointSlice, Event, List, Namespace, Refusal, Selector, Service,
+};
 use flume::Sender;
 use futures_util::{FutureExt, StreamExt, future};
 use k8s_openapi::api::core::v1 as core;
@@ -33,10 +36,7 @@ use kube::runtime::watcher::{self, DefaultBackoff};
 use kube::{Api, Client};
 use serde::de::DeserializeOwned;
 
-use super::{
-    CLIENT_FAILURES, Changed, EVENTS, FAILURES, Listed, REFUSALS, RELISTS, Resource, Selectors,
-    Update, Watched,
-};
+use super::{CLIENT_FAILURES, EVENTS, FAILURES, REFUSALS, RELISTS, Relists, Resource, Watched};
 
 /// The messages a channel holds before a watch waits for its reader: a list is one, however many objects it holds,
 /// and so is each change. A thousand changes are what a reader that debounces (step 08) falls behind by in a
@@ -50,16 +50,20 @@ const READER_CHECK: Duration = Duration::from_secs(1);
 /// The longest wait of [`DefaultBackoff`], should it ever end.
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// Starts the thread `dedensd-kubernetes`: a client made from what `resolve` gives, retried after a backoff until
-/// one is, then the three watches, each until `events` has no reader. `resolve` runs on the thread, after the drop
-/// (D122): the files it reads are read as `user`.
+/// Starts the thread `dedensd-kubernetes-watch`: a client made from what `resolve` gives, retried after a backoff
+/// until one is, then the three watches, each until `events` has no reader. `resolve` runs on the thread, after the
+/// drop (D122): the files it reads are read as `user`. The Services and `EndpointSlices` are those `labels` selects,
+/// the Namespaces those `namespace_labels` does (D225's filters, each the `labelSelector` of its requests, none when
+/// empty); a watch lists again when `relists` asks it.
 ///
 /// # Errors
 ///
 /// The runtime or the thread could not be made.
 pub fn watch<R>(
     resolve: R,
-    selectors: Selectors,
+    labels: Selector,
+    namespace_labels: Selector,
+    relists: Arc<Relists>,
     events: Sender<Watched>,
 ) -> io::Result<JoinHandle<()>>
 where
@@ -69,25 +73,33 @@ where
         .enable_all()
         .build()?;
     thread::Builder::new()
-        .name("dedensd-kubernetes".to_owned())
+        .name("dedensd-kubernetes-watch".to_owned())
         .spawn(move || {
             runtime.block_on(async {
                 let Some(client) = connect(resolve, &events).await else {
                     return;
                 };
-                let labels = selectors.labels.as_deref();
+                let watch = Watch {
+                    client: &client,
+                    relists: &relists,
+                    events: &events,
+                };
                 future::join3(
-                    supervise::<core::Service>(&client, labels, &events),
-                    supervise::<discovery::EndpointSlice>(&client, labels, &events),
-                    supervise::<core::Namespace>(
-                        &client,
-                        selectors.namespace_labels.as_deref(),
-                        &events,
-                    ),
+                    supervise::<core::Service>(watch, &labels),
+                    supervise::<discovery::EndpointSlice>(watch, &labels),
+                    supervise::<core::Namespace>(watch, &namespace_labels),
                 )
                 .await;
             });
         })
+}
+
+/// What the three watches share.
+#[derive(Clone, Copy)]
+struct Watch<'a> {
+    client: &'a Client,
+    relists: &'a Relists,
+    events: &'a Sender<Watched>,
 }
 
 /// Waits `wait`, then says whether `events` still has a reader.
@@ -139,10 +151,10 @@ trait Kind:
     fn map(&self) -> Result<Self::Mapped, Refusal>;
 
     /// A whole list of the resource.
-    fn list(objects: Vec<Self::Mapped>) -> Listed;
+    fn list(objects: Vec<Self::Mapped>) -> List;
 
     /// A change to an object of the resource.
-    fn change(update: Update<Self::Mapped>) -> Changed;
+    fn change(change: Change<Self::Mapped>) -> Event;
 }
 
 impl Kind for core::Service {
@@ -153,12 +165,12 @@ impl Kind for core::Service {
         Service::try_from(self)
     }
 
-    fn list(objects: Vec<Service>) -> Listed {
-        Listed::Services(objects)
+    fn list(objects: Vec<Service>) -> List {
+        List::Services(objects)
     }
 
-    fn change(update: Update<Service>) -> Changed {
-        Changed::Service(update)
+    fn change(change: Change<Service>) -> Event {
+        Event::Service(change)
     }
 }
 
@@ -170,12 +182,12 @@ impl Kind for discovery::EndpointSlice {
         EndpointSlice::try_from(self)
     }
 
-    fn list(objects: Vec<EndpointSlice>) -> Listed {
-        Listed::Slices(objects)
+    fn list(objects: Vec<EndpointSlice>) -> List {
+        List::Slices(objects)
     }
 
-    fn change(update: Update<EndpointSlice>) -> Changed {
-        Changed::Slice(update)
+    fn change(change: Change<EndpointSlice>) -> Event {
+        Event::Slice(change)
     }
 }
 
@@ -187,12 +199,12 @@ impl Kind for core::Namespace {
         Namespace::try_from(self)
     }
 
-    fn list(objects: Vec<Namespace>) -> Listed {
-        Listed::Namespaces(objects)
+    fn list(objects: Vec<Namespace>) -> List {
+        List::Namespaces(objects)
     }
 
-    fn change(update: Update<Namespace>) -> Changed {
-        Changed::Namespace(update)
+    fn change(change: Change<Namespace>) -> Event {
+        Event::Namespace(change)
     }
 }
 
@@ -223,9 +235,9 @@ impl Progress {
 }
 
 /// [`follow`] of `K`, started again after a backoff each time it panics, until `events` has no reader.
-async fn supervise<K: Kind>(client: &Client, labels: Option<&str>, events: &Sender<Watched>) {
-    restarting(K::RESOURCE, events, async |progress| {
-        follow::<K>(client, labels, events, progress).await;
+async fn supervise<K: Kind>(watch: Watch<'_>, labels: &Selector) {
+    restarting(K::RESOURCE, watch.events, async |progress| {
+        follow::<K>(watch, labels, progress).await;
     })
     .await;
 }
@@ -270,17 +282,17 @@ fn gone_at_start(error: &watcher::Error) -> bool {
 
 /// The watch of `K` selected by `labels`: each list buffered and sent whole, each change mapped and sent, each
 /// failure warned of and counted, until `events` has no reader (looked at every [`READER_CHECK`] of a wait, and
-/// before each item, so a long list too).
-async fn follow<K: Kind>(
-    client: &Client,
-    labels: Option<&str>,
-    events: &Sender<Watched>,
-    progress: &mut Progress,
-) {
+/// before each item, so a long list too); listed again from the start when `relists` asks, looked at as often.
+async fn follow<K: Kind>(watch: Watch<'_>, labels: &Selector, progress: &mut Progress) {
+    let Watch {
+        client,
+        relists,
+        events,
+    } = watch;
     let resource = K::RESOURCE.as_str();
     let mut config = watcher::Config::default();
-    if let Some(labels) = labels {
-        config = config.labels(labels);
+    if !labels.is_empty() {
+        config = config.labels(&labels.to_string());
     }
     let watching = || watch_stream(Api::<K>::all(client.clone()), config.clone());
     let mut stream = std::pin::pin!(watching());
@@ -290,6 +302,11 @@ async fn follow<K: Kind>(
     loop {
         if events.is_disconnected() {
             return;
+        }
+        if relists.take(K::RESOURCE) {
+            tracing::info!(resource, "Kubernetes list asked again");
+            list = None;
+            stream.set(watching());
         }
         // Dropping the wait is safe: kube-rs's watcher is an `unfold`, which keeps its state across polls.
         let item = match tokio::time::timeout(READER_CHECK, stream.next()).await {
@@ -341,11 +358,11 @@ async fn follow<K: Kind>(
             }
             Ok(watcher::Event::Apply(object)) => {
                 backoff.reset();
-                changed(&object, "apply", Update::Applied)
+                changed(&object, "apply", Change::Applied)
             }
             Ok(watcher::Event::Delete(object)) => {
                 backoff.reset();
-                changed(&object, "delete", Update::Deleted)
+                changed(&object, "delete", Change::Deleted)
             }
         };
         tracing::debug!(?message, "Kubernetes message");
@@ -369,16 +386,16 @@ fn mapped<K: Kind>(object: &K, kind: &'static str) -> Result<K::Mapped, Refusal>
 fn changed<K: Kind>(
     object: &K,
     kind: &'static str,
-    wrap: fn(K::Mapped) -> Update<K::Mapped>,
+    wrap: fn(K::Mapped) -> Change<K::Mapped>,
 ) -> Watched {
-    let update = match mapped(object, kind) {
+    let change = match mapped(object, kind) {
         Ok(object) => wrap(object),
         Err(refusal) => {
             tracing::warn!(resource = K::RESOURCE.as_str(), %refusal, "Kubernetes object refused");
-            Update::Refused(refusal)
+            Change::Refused(refusal)
         }
     };
-    Watched::Change(K::change(update))
+    Watched::Event(K::change(change))
 }
 
 #[cfg(test)]
