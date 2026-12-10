@@ -32,11 +32,14 @@ pub struct Authoritative {
     /// The access lists of the zone at the same index of `zones`.
     access: Box<[ZoneAccess]>,
     /// The apexes of the zones the server is the authority for without a version to answer from, sorted as
-    /// `zones`, none of theirs: a secondary zone not transferred yet or expired (D215).
+    /// `zones`, none of theirs: a secondary zone not transferred yet or expired (D215), a Kubernetes zone not built
+    /// yet (D227).
     unavailable: Box<[Name<'static>]>,
     /// The access lists of the apex at the same index of `unavailable`: a NOTIFY for such a zone is what brings it
     /// its first version (D215).
     unavailable_access: Box<[ZoneAccess]>,
+    /// The EDE the SERVFAIL of the apex at the same index of `unavailable` carries: why it has no version.
+    unavailable_why: Box<[InfoCode]>,
     /// The changes that led to the zone at the same index of `zones`, IXFR's answers (D214).
     histories: Box<[History]>,
     /// The cluster whose domain is the apex of the zone at the same index of `zones`, if any: its pod and namespace
@@ -116,6 +119,7 @@ impl Authoritative {
             access: access.into(),
             unavailable: Box::default(),
             unavailable_access: Box::default(),
+            unavailable_why: Box::default(),
             answers: Answers::new(),
         })
     }
@@ -131,24 +135,55 @@ impl Authoritative {
     ///
     /// [`Duplicate`] when an apex is given twice, or is that of a zone of the stage.
     pub fn with_unavailable(
-        mut self,
+        self,
         apexes: impl IntoIterator<Item = (Name<'static>, ZoneAccess)>,
     ) -> Result<Self, Duplicate> {
-        let mut apexes: Vec<_> = apexes.into_iter().collect();
-        apexes.sort_by(|(a, _), (b, _)| a.cmp(b));
-        if let Some(pair) = apexes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(Duplicate(pair[0].0.clone()));
+        self.without_version(apexes, InfoCode::INVALID_DATA)
+    }
+
+    /// The stage with `apexes` too, as [`with_unavailable`](Self::with_unavailable)'s but zones not built yet: a
+    /// Kubernetes zone before its first version (D227), answered SERVFAIL with EDE 14, Not Ready (RFC 8914 §4.15:
+    /// "the server is unable to answer the query, as it was not fully functional when the query was received"), as
+    /// `CoreDNS` answers SERVFAIL before its first sync (`plugin/kubernetes/kubernetes.go`, `Records`).
+    ///
+    /// # Errors
+    ///
+    /// [`Duplicate`] when an apex is given twice, or is that of a zone of the stage or of an apex without a version.
+    pub fn with_not_ready(
+        self,
+        apexes: impl IntoIterator<Item = (Name<'static>, ZoneAccess)>,
+    ) -> Result<Self, Duplicate> {
+        self.without_version(apexes, InfoCode::NOT_READY)
+    }
+
+    /// The stage with `apexes` too, without a version, their SERVFAIL carrying `why`.
+    fn without_version(
+        mut self,
+        apexes: impl IntoIterator<Item = (Name<'static>, ZoneAccess)>,
+        why: InfoCode,
+    ) -> Result<Self, Duplicate> {
+        let held = (self.unavailable.iter().cloned())
+            .zip(self.unavailable_access.iter().cloned())
+            .zip(self.unavailable_why.iter().copied());
+        let mut apexes: Vec<_> = (apexes.into_iter().map(|zone| (zone, why)))
+            .chain(held)
+            .collect();
+        apexes.sort_by(|((a, _), _), ((b, _), _)| a.cmp(b));
+        if let Some(pair) = (apexes.windows(2)).find(|pair| pair[0].0.0 == pair[1].0.0) {
+            return Err(Duplicate(pair[0].0.0.clone()));
         }
-        if let Some((apex, _)) = apexes.iter().find(|(apex, _)| {
+        if let Some(((apex, _), _)) = apexes.iter().find(|((apex, _), _)| {
             self.zones
                 .binary_search_by(|zone| zone.apex().cmp(apex))
                 .is_ok()
         }) {
             return Err(Duplicate(apex.clone()));
         }
-        let (apexes, access): (Vec<_>, Vec<_>) = apexes.into_iter().unzip();
+        let (zones, why): (Vec<_>, Vec<_>) = apexes.into_iter().unzip();
+        let (apexes, access): (Vec<_>, Vec<_>) = zones.into_iter().unzip();
         self.unavailable = apexes.into();
         self.unavailable_access = access.into();
+        self.unavailable_why = why.into();
         Ok(self)
     }
 
@@ -282,19 +317,14 @@ impl Authoritative {
         let question = client.question.as_ref()?;
         let at = match self.authority(question)? {
             Held::Zone(at) => at,
-            Held::Unavailable(_) => {
+            Held::Unavailable(missing) => {
                 if question.qclass != Class::IN && question.qclass != Class::ANY {
                     return None;
                 }
                 self.answers.unavailable();
+                let why = self.unavailable_why[missing];
                 return Some(
-                    client
-                        .reply(
-                            Message::default(),
-                            Rcode::SERVFAIL,
-                            Some(InfoCode::INVALID_DATA),
-                            out,
-                        )
+                    (client.reply(Message::default(), Rcode::SERVFAIL, Some(why), out))
                         .map_or(Step::Drop, Step::Reply),
                 );
             }
@@ -411,7 +441,8 @@ impl Authoritative {
     ///
     /// The zone's access list decides first: REFUSED with EDE 18 (Prohibited) to a client it does not permit (D211).
     /// A zone without a version (D215), of class IN, is answered after its list and the transport, SERVFAIL with EDE 24
-    /// (Invalid Data), as Knot does (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`).
+    /// (Invalid Data), as Knot does (`NS_NEED_ZONE`, `NS_NEED_AUTH`, `NS_NEED_ZONE_CONTENTS`), or EDE 14 (Not Ready)
+    /// for one not built yet (D227).
     /// Over TCP and TLS the transfer is a [`Step::Transfer`]. An IXFR from a client whose serial is not behind
     /// the zone's, or over UDP, gets the SOA alone (RFC 1995 §2, §4; Knot's `ixfr_process_query`, BIND's
     /// `xfrout.c`); the changes since the client's serial, condensed (§6), when the history has them, else the
@@ -443,14 +474,13 @@ impl Authoritative {
             self.answers.refused(ixfr);
             return replied(client.reply(Message::default(), Rcode::REFUSED, Some(error), out));
         }
-        let Some(index) = held else {
-            self.answers.unavailable();
-            return replied(client.reply(
-                Message::default(),
-                Rcode::SERVFAIL,
-                Some(InfoCode::INVALID_DATA),
-                out,
-            ));
+        let index = match held {
+            Held::Zone(index) => index,
+            Held::Unavailable(missing) => {
+                self.answers.unavailable();
+                let why = self.unavailable_why[missing];
+                return replied(client.reply(Message::default(), Rcode::SERVFAIL, Some(why), out));
+            }
         };
         let zone = &self.zones[index];
         let changes = if ixfr {
@@ -506,19 +536,22 @@ impl Authoritative {
         Some(len.map_or(Step::Drop, |len| Step::Notify(len, Box::new(notified))))
     }
 
-    /// The zone whose apex and class are those of `question`: its index in `zones` when it has a version, `None`
-    /// when it has none (a zone of class IN, D215), with its access lists; `None` when no zone is the question's.
-    fn exact(&self, question: &Question<'_>) -> Option<(Option<usize>, &ZoneAccess)> {
+    /// The zone whose apex and class are those of `question`, with its access lists: one of `zones`, or one without
+    /// a version (a zone of class IN, D215); `None` when no zone is the question's.
+    fn exact(&self, question: &Question<'_>) -> Option<(Held, &ZoneAccess)> {
         if let Some(index) = (self.apex(&question.name))
             .filter(|&index| self.zones[index].class() == question.qclass)
         {
-            return Some((Some(index), &self.access[index]));
+            return Some((Held::Zone(index), &self.access[index]));
         }
         let missing = (self.unavailable)
             .binary_search_by(|apex| apex.cmp(&question.name))
             .ok()
             .filter(|_| question.qclass == Class::IN)?;
-        Some((None, &self.unavailable_access[missing]))
+        Some((
+            Held::Unavailable(missing),
+            &self.unavailable_access[missing],
+        ))
     }
 }
 

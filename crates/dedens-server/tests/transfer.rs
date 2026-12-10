@@ -437,6 +437,30 @@ fn d215_a_zone_without_a_version_answers_a_transfer_servfail_after_its_list_and_
     }
 }
 
+/// D227: the apex of a Kubernetes zone not built yet answers a transfer SERVFAIL with EDE 14 (Not Ready), after its
+/// list.
+#[test]
+fn d227_a_zone_not_built_yet_answers_a_transfer_servfail_not_ready() {
+    let stage = |access| {
+        let zones = Authoritative::new([load(FILES[2])]).expect("one zone");
+        let zones = zones
+            .with_not_ready([(dns("cluster.local."), access)])
+            .expect("an apex");
+        Pipeline::new(vec![Stage::Authoritative(zones)])
+    };
+    let mut out = vec![0; MAX_MESSAGE_LEN];
+    for (access, rcode, error) in [
+        (permitting(), Rcode::SERVFAIL, InfoCode::NOT_READY),
+        (ZoneAccess::default(), Rcode::REFUSED, InfoCode::PROHIBITED),
+    ] {
+        let (request, _) = request(&dns("cluster.local."), Asked::Axfr(None), true, None);
+        let step = ask(&stage(access), &request, Transport::Tcp, &mut out);
+        let reply = reply(&step, &out);
+        assert_eq!(reply.rcode(), rcode);
+        assert_eq!(ede(&reply), Some(error));
+    }
+}
+
 // --- RFC 5936 §5, D211 ---
 
 #[test]

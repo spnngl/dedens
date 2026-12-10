@@ -10,7 +10,7 @@ use dedens_cache::{Cache, Config};
 use dedens_proto::edns::{Edns, EdnsFlags, EdnsOption, InfoCode};
 use dedens_proto::{Class, Flags, Message, Question, Rcode, Record, RecordType, Transport, Ttl};
 use dedens_server::{
-    Access, Authoritative, Denial, Forward, Network, Pipeline, Stage, Step, ZoneAccess,
+    Access, Authoritative, Denial, Duplicate, Forward, Network, Pipeline, Stage, Step, ZoneAccess,
 };
 use dedens_testkit::dns;
 use dedens_zone::{Limits, Source, Zone};
@@ -533,6 +533,41 @@ fn rfc8914_4_25_a_zone_without_a_version_is_servfail() {
         assert!(
             matches!(&options[..], [EdnsOption::Ede(error)] if error.code == InfoCode::INVALID_DATA),
             "{qclass}: {options:?}"
+        );
+    }
+}
+
+/// D227: the names of a Kubernetes zone not built yet are answered SERVFAIL with EDE 14 Not Ready (RFC 8914 §4.15),
+/// beside a secondary zone without a version, which keeps EDE 24; an apex of both is a duplicate.
+#[test]
+fn rfc8914_4_15_a_zone_not_built_yet_is_servfail_not_ready() {
+    let stage = Authoritative::new([example()])
+        .and_then(|stage| stage.with_not_ready([(dns("cluster.local"), ZoneAccess::default())]))
+        .and_then(|stage| stage.with_unavailable([(dns("org"), ZoneAccess::default())]))
+        .expect("three apexes");
+    let twice = (stage.clone()).with_not_ready([(dns("ORG."), ZoneAccess::default())]);
+    assert_eq!(twice.err(), Some(Duplicate(dns("org"))));
+    let zone = (stage.clone()).with_not_ready([(dns("example"), ZoneAccess::default())]);
+    assert_eq!(zone.err(), Some(Duplicate(dns("example"))));
+    let pipeline = Pipeline::new(vec![Stage::Authoritative(stage)]);
+    for (name, code) in [
+        ("kubernetes.default.svc.cluster.local", InfoCode::NOT_READY),
+        ("cluster.local", InfoCode::NOT_READY),
+        ("www.org", InfoCode::INVALID_DATA),
+    ] {
+        let mut query = Message::query(7, Question::new(dns(name), RecordType::A));
+        query.edns = Some(Edns::default());
+        let mut out = vec![0; 65535];
+        let step = pipeline.query(&wire(&query), Transport::Udp, addr(INSIDE), 0, &mut out);
+        let Step::Reply(len) = step else {
+            panic!("{name}: {step:?}")
+        };
+        let reply = decode(&out[..len]);
+        assert_eq!(reply.rcode(), Rcode::SERVFAIL, "{name}");
+        let options = reply.edns.map(|edns| edns.options).unwrap_or_default();
+        assert!(
+            matches!(&options[..], [EdnsOption::Ede(error)] if error.code == code),
+            "{name}: {options:?}"
         );
     }
 }
