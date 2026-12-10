@@ -34,7 +34,7 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use serde::Deserialize;
 
 pub use self::client::{CHANNEL, watch};
-pub(crate) use self::source::{Built, ClusterDomain, Kubernetes};
+pub(crate) use self::source::{Built, ClusterDomain, Kubernetes, Slot};
 
 /// Objects a watch received, each kind counted: `resource`, and `kind` one of `list` (an object of a list), `apply`
 /// and `delete`.

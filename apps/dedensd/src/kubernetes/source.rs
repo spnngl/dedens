@@ -2,10 +2,14 @@
 //! zones of the watches (D226) and the mirror (D225), as a secondary zone is made of its transfers (D215).
 //!
 //! [`Kubernetes`], on the reload thread, starts the thread `dedensd-kubernetes` for the cluster domain configured, and
-//! again when its settings change. That thread starts the watches, applies what they hand over to a [`Mirror`],
-//! debounces ([`Debounce`](dedens_kubernetes::Debounce)), builds each version and hands it to the reload thread as
-//! [`Wake::Cluster`], which serves it as it serves a secondary zone's: the configuration built again from the text
-//! last read (`Read::Last`). A full channel blocks the watches: the API server holds the rest.
+//! again, its lists made anew, when the mirror's [`Settings`] change; the `pods`, the `transfer` lists and the
+//! `startup_timeout_ms` apply in place ([`Tuning`]; the `pods` at the reading, [`Held::generated`]). That thread
+//! starts the watches, applies what they hand over to a [`Mirror`], debounces
+//! ([`Debounce`](dedens_kubernetes::Debounce)), builds each version and leaves it in its [`Slot`], one place for the
+//! newest, waking the reload thread ([`Wake::Cluster`]), which serves it as it serves a secondary zone's: the
+//! configuration built again from the text last read (`Read::Last`). A version not taken when the next is built is
+//! replaced, so the memory is the version served and one waiting, whatever the reload thread is busy with. A full
+//! channel blocks the watches: the API server holds the rest.
 //!
 //! Before the first version the zones answer SERVFAIL with EDE 14, Not Ready (`with_not_ready`), and the readiness
 //! gate [`GATE`] is closed. The first version is built once the three resources listed, or at the startup timeout
@@ -26,7 +30,7 @@
 //! ```
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, iter, thread};
 
@@ -35,7 +39,7 @@ use dedens_kubernetes::{
     next_serial,
 };
 use dedens_proto::{Name, Serial};
-use dedens_server::{Cluster, History, Pods};
+use dedens_server::{History, Pods};
 use dedens_zone::Zone;
 use flume::{Receiver, RecvTimeoutError};
 
@@ -56,6 +60,10 @@ const BUILD_SECONDS: &str = "dedensd_kubernetes_build_seconds";
 const OBJECTS: &str = "dedensd_kubernetes_objects";
 /// From the first change a version holds received to the version served, in seconds, of the last version served.
 const LAG_SECONDS: &str = "dedensd_kubernetes_lag_seconds";
+/// When the last whole list of a resource came, in Unix seconds, by `resource`: absent until the first, and a
+/// resource whose watch is lost keeps its old time while D226's failure counter rises. A quiet cluster keeps it too,
+/// with the counter flat: the two together tell a lost watch from a quiet one, which `lag_seconds` cannot.
+const LAST_LIST_SECONDS: &str = "dedensd_kubernetes_last_list_seconds";
 /// The endpoints and ports of the slices held that `dedens-kubernetes` dropped (D223), by `reason`.
 const DROPPED: &str = "dedensd_kubernetes_dropped";
 /// Objects the mirror's bounds left out (D225), by `resource`.
@@ -78,6 +86,10 @@ pub(crate) fn describe() {
     metrics::describe_gauge!(
         LAG_SECONDS,
         "From a Kubernetes change received to the version holding it served, in seconds, of the last version (D227)"
+    );
+    metrics::describe_gauge!(
+        LAST_LIST_SECONDS,
+        "When the last whole list of a Kubernetes resource came, in Unix seconds, by resource: with the failures, it tells a lost watch from a quiet one (D227)"
     );
     metrics::describe_gauge!(
         DROPPED,
@@ -109,12 +121,13 @@ const RELIST_MIN: Duration = Duration::from_secs(60);
 /// bound is not; under churn at a full bound, a relist each quarter of an hour.
 const RELIST_MAX: Duration = Duration::from_mins(15);
 
-/// A cluster domain, as configured: what [`Kubernetes`] starts a source of, and starts again when it changes.
+/// A cluster domain, as configured: what [`Kubernetes`] starts a source of, and starts again when its settings
+/// change; the rest applies to the source running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClusterDomain {
     /// The mirror's settings: the cluster domain, its reverse zones, filters and bounds.
     pub(crate) settings: Settings,
-    /// Whether its pod names answer (D224).
+    /// Whether its pod names answer (D224): applied by the reading of the configuration, to the version served.
     pub(crate) pods: Pods,
     /// How long the first version waits for the three lists; `None` waits for them.
     pub(crate) startup_timeout: Option<Duration>,
@@ -122,19 +135,71 @@ pub(crate) struct ClusterDomain {
     pub(crate) history: BTreeSet<Name<'static>>,
 }
 
+impl ClusterDomain {
+    /// What applies to the source running.
+    fn tuning(&self) -> Tuning {
+        Tuning {
+            startup_timeout: self.startup_timeout,
+            history: self.history.clone(),
+        }
+    }
+}
+
+/// What a reload changes of the source running without starting it again, which would list the API anew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tuning {
+    /// See [`ClusterDomain::startup_timeout`].
+    startup_timeout: Option<Duration>,
+    /// See [`ClusterDomain::history`].
+    history: BTreeSet<Name<'static>>,
+}
+
 /// A version of the cluster domain, handed to the reload thread.
 #[derive(Debug)]
 pub(crate) struct Built {
-    /// The source that built it: a version of a source no longer configured is not served.
-    pub(crate) generation: u64,
     /// The cluster domain's zone, then the reverse zones, each with the changes that led to it.
     pub(crate) zones: Vec<(Arc<Zone>, History)>,
-    /// What the cluster domain's names the zone does not hold answer (D224).
-    pub(crate) cluster: Arc<Cluster>,
+    /// The Namespaces held: what the cluster domain's names the zone does not hold answer (D224), with the `pods` of
+    /// the configuration serving it.
+    pub(crate) namespaces: BTreeSet<Label>,
     /// Whether it was built from the three lists.
     pub(crate) synced: bool,
     /// When the first change it holds was received: the lag, once it serves.
     pub(crate) since: Instant,
+}
+
+/// Where a source leaves its newest version for the reload thread: one at most, a version not taken replaced by the
+/// next. A source of another [`Kubernetes::configure`] has a slot of its own, so that it cannot replace a version
+/// of this one's.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    version: Mutex<Option<Built>>,
+    wakes: mpsc::Sender<Wake>,
+}
+
+impl Slot {
+    pub(crate) fn new(wakes: mpsc::Sender<Wake>) -> Self {
+        Self {
+            version: Mutex::new(None),
+            wakes,
+        }
+    }
+
+    /// Leaves `built`, replacing the version not taken; wakes the reload thread unless a wake is already on its way,
+    /// so the wakes queued are one at most. `false` when the reload thread is gone.
+    pub(crate) fn leave(&self, built: Built) -> bool {
+        let before = (self.version.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(built);
+        before.is_some() || self.wakes.send(Wake::Cluster).is_ok()
+    }
+
+    /// Takes the version left, if any.
+    pub(crate) fn take(&self) -> Option<Built> {
+        (self.version.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 /// The relists of a resource the source asks (D225): one at least [`RELIST_MIN`] after the last list, the wait
@@ -191,12 +256,10 @@ impl Relisting {
 #[derive(Debug)]
 struct Builder {
     mirror: Mirror,
-    pods: Pods,
-    history: BTreeSet<Name<'static>>,
-    generation: u64,
+    /// What the reload thread last set ([`Builder::tune`]).
+    tuning: Tuning,
     /// When the source started.
     started: Instant,
-    startup_timeout: Option<Duration>,
     /// The first and the last change received that no version holds.
     pending: Option<(Instant, Instant)>,
     /// When the last build ended and how long it took; `None` before the first.
@@ -206,6 +269,8 @@ struct Builder {
     zones: Vec<(Arc<Zone>, History)>,
     /// Whether the last version was built from the three lists.
     synced: bool,
+    /// Whether the last version warned that the `ns_service` has no clusterIP.
+    ns_unaddressed: bool,
     relisting: [(Resource, Relisting); 3],
     /// The bounds hit so far, exported.
     hits: Hits,
@@ -214,23 +279,16 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(
-        domain: ClusterDomain,
-        generation: u64,
-        zones: Vec<(Arc<Zone>, History)>,
-        started: Instant,
-    ) -> Self {
+    fn new(domain: ClusterDomain, zones: Vec<(Arc<Zone>, History)>, started: Instant) -> Self {
         Self {
+            tuning: domain.tuning(),
             mirror: Mirror::new(domain.settings),
-            pods: domain.pods,
-            history: domain.history,
-            generation,
             started,
-            startup_timeout: domain.startup_timeout,
             pending: None,
             last: None,
             zones,
             synced: false,
+            ns_unaddressed: false,
             relisting: [
                 Resource::Services,
                 Resource::EndpointSlices,
@@ -242,8 +300,16 @@ impl Builder {
         }
     }
 
-    /// Applies `watched`, received at `now`.
-    fn received(&mut self, watched: Watched, now: Instant) {
+    /// Takes what the reload thread last set in `shared`.
+    fn tune(&mut self, shared: &Mutex<Tuning>) {
+        let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if *shared != self.tuning {
+            self.tuning.clone_from(&shared);
+        }
+    }
+
+    /// Applies `watched`, received at `now`, `unix` seconds after the epoch.
+    fn received(&mut self, watched: Watched, now: Instant, unix: u64) {
         let changed = match watched {
             Watched::List(list) => {
                 let resource = match &list {
@@ -256,6 +322,12 @@ impl Builder {
                         relisting.listed(now);
                     }
                 }
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a gauge is a float; the seconds number far below 2⁵²"
+                )]
+                metrics::gauge!(LAST_LIST_SECONDS, "resource" => resource.as_str())
+                    .set(unix as f64);
                 self.mirror.replace(list)
             }
             Watched::Event(event) => self.mirror.apply(event),
@@ -287,7 +359,7 @@ impl Builder {
             let at = if self.mirror.synced() {
                 self.started
             } else if self.mirror.listed().services {
-                self.started + self.startup_timeout?
+                self.started + self.tuning.startup_timeout?
             } else {
                 return None;
             };
@@ -317,6 +389,8 @@ impl Builder {
         self.report();
         let version = match built {
             Ok(version) => version,
+            // `Settings::validate` refuses a cluster domain whose apex names do not fit, so these are a bug of the
+            // zone's build: they would come again, the mirror unchanged, so `pending` is not restored (D227).
             Err(error @ (BuildError::TooLong(_) | BuildError::Zone { .. })) => {
                 metrics::counter!(BUILDS, "result" => "error").increment(1);
                 tracing::error!(%error, "Kubernetes zone not built, the last version stays served");
@@ -341,18 +415,19 @@ impl Builder {
         }
         self.synced = synced;
         self.left(version.left_out);
-        if !version.ns_addressed && self.mirror.settings().ns_service.is_some() {
+        let unaddressed = !version.ns_addressed && self.mirror.settings().ns_service.is_some();
+        if unaddressed && !self.ns_unaddressed {
             tracing::warn!(
                 "the `ns_service` has no clusterIP: ns.dns of the cluster domain has no address"
             );
         }
-        let cluster = Cluster::new(version.namespaces.iter().map(Label::as_str), self.pods);
+        self.ns_unaddressed = unaddressed;
         let zones: Vec<(Arc<Zone>, History)> = (iter::once(version.zone).chain(version.reverse))
             .map(|zone| {
                 let apex = zone.apex().clone();
                 let history = (self.zones.iter())
                     .find(|(old, _)| old.apex() == &apex)
-                    .filter(|_| self.history.contains(&apex))
+                    .filter(|_| self.tuning.history.contains(&apex))
                     .map_or_else(History::default, |(old, history)| {
                         changes(&apex, old, &zone, history.clone())
                     });
@@ -362,9 +437,8 @@ impl Builder {
         self.zones.clone_from(&zones);
         tracing::info!(serial = serial.get(), synced, "Kubernetes zone built");
         Some(Built {
-            generation: self.generation,
             zones,
-            cluster: Arc::new(cluster),
+            namespaces: version.namespaces,
             synced,
             since,
         })
@@ -447,24 +521,26 @@ const fn wants(resources: Resources, resource: Resource) -> bool {
     }
 }
 
-/// The thread `dedensd-kubernetes`: what `events` hands over applied, each list drained before a build, and each
-/// version handed to `wakes`, until `alive` is dropped or the reload thread is gone.
+/// The thread `dedensd-kubernetes`: what `events` hands over applied, each list drained before a build, each
+/// version left in `slot`, and the `tuning` of the reload thread taken, until `alive` is dropped or the reload thread
+/// is gone.
 fn run(
     mut builder: Builder,
     alive: &Weak<()>,
     events: &Receiver<Watched>,
     relists: &Relists,
-    wakes: &mpsc::Sender<Wake>,
+    (slot, tuning): (&Slot, &Mutex<Tuning>),
 ) {
     while alive.strong_count() > 0 {
+        builder.tune(tuning);
         let wait = (builder.due()).map_or(CHECK, |due| {
             due.saturating_duration_since(Instant::now()).min(CHECK)
         });
         match events.recv_timeout(wait) {
             Ok(watched) => {
-                builder.received(watched, Instant::now());
+                builder.received(watched, Instant::now(), unix_seconds());
                 for watched in events.try_iter().take(CHANNEL) {
-                    builder.received(watched, Instant::now());
+                    builder.received(watched, Instant::now(), unix_seconds());
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -479,20 +555,20 @@ fn run(
         }
         if builder.due().is_some_and(|due| due <= now)
             && let Some(built) = builder.build(now, unix_seconds())
-            && wakes.send(Wake::Cluster(Box::new(built))).is_err()
+            && !slot.leave(built)
         {
             return;
         }
     }
 }
 
-/// The source of `domain` started: the watches over `connection`, and the thread `dedensd-kubernetes` handing its
-/// versions, of `generation`, to `wakes` while `alive` is held, going on from `zones`, the last version's.
+/// The source of `domain` started: the watches over `connection`, and the thread `dedensd-kubernetes` leaving its
+/// versions in `slot` while `alive` is held, going on from `zones`, the last version's, and taking `tuning`'s.
 fn start(
     (domain, connection): (ClusterDomain, Source),
-    (generation, zones): (u64, Vec<(Arc<Zone>, History)>),
+    zones: Vec<(Arc<Zone>, History)>,
     alive: Weak<()>,
-    wakes: mpsc::Sender<Wake>,
+    (slot, tuning): (Arc<Slot>, Arc<Mutex<Tuning>>),
 ) -> io::Result<()> {
     let (sender, events) = flume::bounded(CHANNEL);
     let relists = Arc::new(Relists::default());
@@ -501,11 +577,11 @@ fn start(
         Namespaces::Labelled(selector) => selector.clone(),
         Namespaces::All | Namespaces::Listed(_) => Selector::default(),
     };
-    let builder = Builder::new(domain, generation, zones, Instant::now());
+    let builder = Builder::new(domain, zones, Instant::now());
     let asked = Arc::clone(&relists);
     thread::Builder::new()
         .name("dedensd-kubernetes".to_owned())
-        .spawn(move || run(builder, &alive, &events, &asked, &wakes))?;
+        .spawn(move || run(builder, &alive, &events, &asked, (&slot, &tuning)))?;
     watch(
         async move || connection.resolve().await,
         labels,
@@ -523,8 +599,6 @@ pub(crate) struct Kubernetes {
     connection: Option<Source>,
     wakes: mpsc::Sender<Wake>,
     readiness: Readiness,
-    /// The last source started's.
-    generation: u64,
     running: Option<Running>,
 }
 
@@ -532,6 +606,8 @@ pub(crate) struct Kubernetes {
 #[derive(Debug)]
 struct Running {
     domain: ClusterDomain,
+    /// What the thread takes of `domain` that applies in place.
+    tuning: Arc<Mutex<Tuning>>,
     /// Held while it runs, `None` when it did not start: its thread ends within [`CHECK`] once dropped, and the
     /// watches within a second after.
     _alive: Option<Arc<()>>,
@@ -551,33 +627,45 @@ impl Kubernetes {
             connection,
             wakes,
             readiness,
-            generation: 0,
             running: None,
         }
     }
 
-    /// Runs the source of `domain`, the cluster domain of the configuration built, `None` for none: started again,
-    /// with a mirror listed anew, when its settings changed, the versions of before served until the new source's
-    /// first, its serials ahead of theirs; those of `zones` the last source built.
+    /// Runs the source of `domain`, the cluster domain of the configuration built, `None` for none. Its `pods`, its
+    /// `startup_timeout` and its `history` apply in place; started again, with a mirror listed anew, when its
+    /// settings changed, the versions of before served until the new source's first, its serials ahead of theirs;
+    /// those of `zones` the last source built.
     pub(crate) fn configure(&mut self, domain: Option<ClusterDomain>, zones: &mut Held) {
-        if self.running.as_ref().map(|running| &running.domain) == domain.as_ref() {
-            return;
-        }
+        let domain = match (self.running.as_mut(), domain) {
+            (None, None) => return,
+            (Some(running), Some(domain)) if running.domain.settings == domain.settings => {
+                *running
+                    .tuning
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = domain.tuning();
+                running.domain = domain;
+                return;
+            }
+            (_, domain) => domain,
+        };
         // Taken before the gate of before goes: open, it stays so.
         let gate = domain.as_ref().map(|_| self.readiness.gate(GATE));
-        self.generation += 1;
-        zones.generating(self.generation);
+        let slot = domain
+            .as_ref()
+            .map(|_| Arc::new(Slot::new(self.wakes.clone())));
+        zones.generating(slot.clone());
         self.running = None;
-        let (Some(domain), Some(gate)) = (domain, gate) else {
+        let (Some(domain), Some(gate), Some(slot)) = (domain, gate, slot) else {
             return;
         };
+        let tuning = Arc::new(Mutex::new(domain.tuning()));
         let alive = if let Some(connection) = self.connection.clone() {
             let alive = Arc::new(());
             let started = start(
                 (domain.clone(), connection),
-                (self.generation, zones.last_generated()),
+                zones.last_generated(),
                 Arc::downgrade(&alive),
-                self.wakes.clone(),
+                (slot, Arc::clone(&tuning)),
             );
             started
                 .inspect_err(|error| tracing::error!(%error, "the Kubernetes source did not start"))
@@ -591,6 +679,7 @@ impl Kubernetes {
         };
         self.running = Some(Running {
             domain,
+            tuning,
             _alive: alive,
             gate,
         });
@@ -669,33 +758,32 @@ mod tests {
     #[test]
     fn the_first_version_waits_for_the_lists() {
         let start = Instant::now();
-        let mut builder = Builder::new(domain(Some(5 * SECOND)), 1, Vec::new(), start);
+        let mut builder = Builder::new(domain(Some(5 * SECOND)), Vec::new(), start);
         assert_eq!(builder.due(), None);
-        builder.received(Watched::List(List::Slices(Vec::new())), start);
-        builder.received(Watched::List(List::Namespaces(Vec::new())), start);
+        builder.received(Watched::List(List::Slices(Vec::new())), start, 1000);
+        builder.received(Watched::List(List::Namespaces(Vec::new())), start, 1000);
         assert_eq!(
             builder.due(),
             None,
             "the Services unlisted, past the timeout"
         );
-        builder.received(Watched::List(List::Services(Vec::new())), start);
+        builder.received(Watched::List(List::Services(Vec::new())), start, 1000);
         assert_eq!(builder.due(), Some(start + FIRST_WAIT));
         let built = builder.build(start, 1000).unwrap();
         assert!(built.synced);
-        assert_eq!(built.generation, 1);
         let apexes: Vec<_> = (built.zones.iter())
             .map(|(zone, _)| (zone.apex().to_string(), zone.soa().serial))
             .collect();
         assert_eq!(apexes, [("cluster.local.".to_owned(), 1000)]);
         assert_eq!(builder.due(), None, "nothing changed");
-        builder.received(Watched::List(List::Services(Vec::new())), start);
+        builder.received(Watched::List(List::Services(Vec::new())), start, 1000);
         assert_eq!(builder.due(), None, "a list changing nothing");
 
-        let mut next = Builder::new(domain(None), 2, built.zones, start);
-        next.received(Watched::List(List::Services(Vec::new())), start);
+        let mut next = Builder::new(domain(None), built.zones, start);
+        next.received(Watched::List(List::Services(Vec::new())), start, 1000);
         assert_eq!(next.due(), None, "no startup timeout");
-        next.received(Watched::List(List::Slices(Vec::new())), start);
-        next.received(Watched::List(List::Namespaces(Vec::new())), start);
+        next.received(Watched::List(List::Slices(Vec::new())), start, 1000);
+        next.received(Watched::List(List::Namespaces(Vec::new())), start, 1000);
         assert_eq!(next.due(), Some(start), "a version kept: no first wait");
         let built = next.build(start, 900).unwrap();
         assert_eq!(built.zones[0].0.soa().serial, 1001);
@@ -706,15 +794,15 @@ mod tests {
     #[test]
     fn the_startup_timeout_serves_what_listed() {
         let start = Instant::now();
-        let mut builder = Builder::new(domain(Some(5 * SECOND)), 1, Vec::new(), start);
-        builder.received(Watched::List(List::Services(Vec::new())), start);
+        let mut builder = Builder::new(domain(Some(5 * SECOND)), Vec::new(), start);
+        builder.received(Watched::List(List::Services(Vec::new())), start, 1000);
         assert_eq!(builder.due(), Some(start + 5 * SECOND));
         let built = builder.build(start + 5 * SECOND, 1000).unwrap();
         assert!(!built.synced);
         assert_eq!(builder.due(), None);
         let listed = start + 6 * SECOND;
-        builder.received(Watched::List(List::Slices(Vec::new())), listed);
-        builder.received(Watched::List(List::Namespaces(Vec::new())), listed);
+        builder.received(Watched::List(List::Slices(Vec::new())), listed, 1000);
+        builder.received(Watched::List(List::Namespaces(Vec::new())), listed, 1000);
         let debounce = builder.mirror.settings().debounce;
         let due = builder.due().unwrap();
         assert!(due >= listed + debounce.quiet, "{due:?}");
@@ -727,8 +815,8 @@ mod tests {
     #[test]
     fn a_list_restarts_its_resource_wait_alone() {
         let start = Instant::now();
-        let mut builder = Builder::new(domain(None), 1, Vec::new(), start);
-        builder.received(Watched::List(List::Slices(Vec::new())), start);
+        let mut builder = Builder::new(domain(None), Vec::new(), start);
+        builder.received(Watched::List(List::Slices(Vec::new())), start, 1000);
         let listed: Vec<_> = (builder.relisting.iter())
             .map(|(resource, relisting)| (*resource, relisting.listed))
             .collect();
@@ -751,19 +839,20 @@ mod tests {
         let mut domain = domain(None);
         domain.settings.bounds.namespaces = 1;
         let start = Instant::now();
-        let mut builder = Builder::new(domain, 1, Vec::new(), start);
+        let mut builder = Builder::new(domain, Vec::new(), start);
         for list in [
             List::Services(Vec::new()),
             List::Slices(Vec::new()),
             List::Namespaces(namespaces.clone()),
         ] {
-            builder.received(Watched::List(list), start);
+            builder.received(Watched::List(list), start, 1000);
         }
         for namespace in namespaces {
             let gone = dedens_kubernetes::Change::Deleted(namespace);
             builder.received(
                 Watched::Event(dedens_kubernetes::Event::Namespace(gone)),
                 start,
+                1000,
             );
         }
         assert_eq!(
@@ -778,32 +867,70 @@ mod tests {
         );
     }
 
-    /// D227: the thread ends once its source is dropped, the watches still sending: a reload does not keep it.
+    /// A version of no zone, built `after` the start.
+    fn built(after: Duration) -> Built {
+        Built {
+            zones: Vec::new(),
+            namespaces: BTreeSet::new(),
+            synced: true,
+            since: Instant::now() + after,
+        }
+    }
+
+    /// D227: the thread runs while its source is held, the watches still sending, and ends within [`CHECK`] once it
+    /// is dropped: a reload does not keep it.
     #[test]
     fn the_thread_ends_with_its_source() {
-        let builder = Builder::new(domain(None), 1, Vec::new(), Instant::now());
-        let alive = Arc::downgrade(&Arc::new(()));
+        let builder = Builder::new(domain(None), Vec::new(), Instant::now());
+        let source = Arc::new(());
+        let alive = Arc::downgrade(&source);
         let (sender, events) = flume::bounded(1);
         let (wakes, _woken) = mpsc::channel();
+        let slot = Slot::new(wakes);
+        let tuning = Mutex::new(domain(None).tuning());
         let (ended, done) = mpsc::channel();
         thread::spawn(move || {
-            run(builder, &alive, &events, &Relists::default(), &wakes);
+            run(
+                builder,
+                &alive,
+                &events,
+                &Relists::default(),
+                (&slot, &tuning),
+            );
             ended.send(()).unwrap();
         });
-        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(()));
+        // A cycle of its wait passes, the source held.
+        assert_eq!(
+            done.recv_timeout(CHECK + CHECK / 2),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "still running"
+        );
+        drop(source);
+        assert_eq!(done.recv_timeout(CHECK + CHECK / 2), Ok(()), "ended");
         drop(sender);
     }
 
-    /// D227: the thread hands the first version over once due, not before: the lists listed at once, a while after
-    /// the start.
+    /// D227: the thread leaves the first version in its slot once due, not before: the lists listed at once, a while
+    /// after the start.
     #[test]
     fn the_thread_hands_the_first_version_once_due() {
-        let builder = Builder::new(domain(None), 1, Vec::new(), Instant::now());
+        let builder = Builder::new(domain(None), Vec::new(), Instant::now());
         let source = Arc::new(());
         let alive = Arc::downgrade(&source);
         let (sender, events) = flume::bounded(CHANNEL);
         let (wakes, woken) = mpsc::channel();
-        thread::spawn(move || run(builder, &alive, &events, &Relists::default(), &wakes));
+        let slot = Arc::new(Slot::new(wakes));
+        let tuning = Mutex::new(domain(None).tuning());
+        let left = Arc::clone(&slot);
+        thread::spawn(move || {
+            run(
+                builder,
+                &alive,
+                &events,
+                &Relists::default(),
+                (&left, &tuning),
+            );
+        });
         for list in [
             List::Services(Vec::new()),
             List::Slices(Vec::new()),
@@ -812,39 +939,100 @@ mod tests {
             sender.send(Watched::List(list)).unwrap();
         }
         assert!(woken.recv_timeout(FIRST_WAIT / 2).is_err(), "not due");
-        assert!(woken.recv_timeout(Duration::from_secs(5)).is_ok(), "due");
+        assert!(matches!(
+            woken.recv_timeout(Duration::from_secs(5)),
+            Ok(Wake::Cluster)
+        ));
+        assert!(slot.take().is_some(), "due");
         drop(source);
     }
 
-    /// D227: each source configured is of the next generation, so that the versions of the one before are told
-    /// apart; the same settings keep the source and its generation.
+    /// D227: a slot holds one version, the newest, and wakes once for the versions left before it is taken: the
+    /// memory is the version served and one waiting, whatever the reload thread is busy with; once it is taken,
+    /// the next wakes again, and a reload thread gone is told.
     #[test]
-    fn each_source_is_of_the_next_generation() {
+    fn a_slot_holds_the_newest_version_and_wakes_once() {
+        let (wakes, woken) = mpsc::channel();
+        let slot = Slot::new(wakes);
+        assert!(slot.take().is_none());
+        for second in 1..=3 {
+            assert!(slot.leave(built(second * SECOND)));
+        }
+        assert_eq!(woken.try_iter().count(), 1, "one wake for three versions");
+        let taken = slot.take().unwrap();
+        assert!(taken.since > Instant::now() + 2 * SECOND, "the newest");
+        assert!(slot.take().is_none(), "taken once");
+        assert!(slot.leave(built(SECOND)));
+        assert_eq!(woken.try_iter().count(), 1, "woken again once taken");
+        drop(woken);
+        assert!(
+            slot.leave(built(SECOND)),
+            "a version waiting: no wake to fail"
+        );
+        slot.take();
+        assert!(!slot.leave(built(SECOND)), "the reload thread is gone");
+    }
+
+    /// D227: a settings change starts the source again, in its own slot; the `pods`, the `startup_timeout` and the
+    /// `history` change in place, the lists kept; the source dropped ends its slot.
+    #[test]
+    fn only_a_settings_change_starts_the_source_again() {
         let (wakes, _woken) = mpsc::channel();
         let mut kubernetes = Kubernetes::new(None, wakes, Readiness::default());
         let mut zones = Held::default();
         kubernetes.configure(Some(domain(None)), &mut zones);
-        kubernetes.configure(Some(domain(None)), &mut zones);
-        assert_eq!(kubernetes.generation, 1);
-        kubernetes.configure(Some(domain(Some(SECOND))), &mut zones);
-        assert_eq!(kubernetes.generation, 2);
+        let started = Arc::clone(&kubernetes.running.as_ref().unwrap().tuning);
+        let slot = Arc::clone(zones.slot().unwrap());
+
+        let mut tuned = domain(Some(SECOND));
+        tuned.pods = Pods::Disabled;
+        tuned.history = BTreeSet::from(["cluster.local.".parse().unwrap()]);
+        kubernetes.configure(Some(tuned.clone()), &mut zones);
+        let running = kubernetes.running.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&started, &running.tuning), "kept");
+        assert!(Arc::ptr_eq(&slot, zones.slot().unwrap()), "kept");
+        assert_eq!(*started.lock().unwrap(), tuned.tuning(), "tuned");
+        assert_eq!(running.domain, tuned, "the pods are read from it");
+
+        let mut changed = tuned;
+        changed.settings.bounds.namespaces = 1;
+        kubernetes.configure(Some(changed), &mut zones);
+        let running = kubernetes.running.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&started, &running.tuning), "started again");
+        assert!(!Arc::ptr_eq(&slot, zones.slot().unwrap()), "own slot");
+
+        kubernetes.configure(None, &mut zones);
+        assert!(kubernetes.running.is_none());
+        assert!(zones.slot().is_none());
+    }
+
+    /// D227: the thread takes the `startup_timeout` and the `history` the reload thread set, in place.
+    #[test]
+    fn the_builder_takes_what_the_reload_tunes() {
+        let start = Instant::now();
+        let mut builder = Builder::new(domain(None), Vec::new(), start);
+        builder.received(Watched::List(List::Services(Vec::new())), start, 1000);
+        assert_eq!(builder.due(), None, "no startup timeout");
+        let tuned = Mutex::new(domain(Some(5 * SECOND)).tuning());
+        builder.tune(&tuned);
+        assert_eq!(builder.due(), Some(start + 5 * SECOND));
     }
 
     /// D225: a version is built a pause after the last one ends, however soon a change comes.
     #[test]
     fn a_build_waits_the_pause_after_the_last() {
         let start = Instant::now();
-        let mut builder = Builder::new(domain(None), 1, Vec::new(), start);
+        let mut builder = Builder::new(domain(None), Vec::new(), start);
         for list in [
             List::Services(Vec::new()),
             List::Slices(Vec::new()),
             List::Namespaces(Vec::new()),
         ] {
-            builder.received(Watched::List(list), start);
+            builder.received(Watched::List(list), start, 1000);
         }
         builder.build(start, 1000).unwrap();
         let after = Instant::now();
-        builder.received(Watched::List(List::Namespaces(namespaces())), after);
+        builder.received(Watched::List(List::Namespaces(namespaces())), after, 1000);
         let due = builder.due().unwrap();
         // The pause is a second at least; the quiet, 100 ms.
         assert!(
@@ -852,6 +1040,58 @@ mod tests {
             "{:?}",
             due - after
         );
+    }
+
+    /// D227: the warning that the `ns_service` has no clusterIP comes once, as it starts, not at each version.
+    #[test]
+    fn the_ns_service_warns_on_the_transition_only() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        let warnings = || {
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            log.matches("has no clusterIP").count()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let mut domain = domain(None);
+            domain.settings.ns_service = Some(dedens_kubernetes::ServiceKey {
+                namespace: "kube-system".parse().unwrap(),
+                name: "dns".parse().unwrap(),
+            });
+            let start = Instant::now();
+            let mut builder = Builder::new(domain, Vec::new(), start);
+            for list in [
+                List::Services(Vec::new()),
+                List::Slices(Vec::new()),
+                List::Namespaces(Vec::new()),
+            ] {
+                builder.received(Watched::List(list), start, 1000);
+            }
+            builder.build(start, 1000).unwrap();
+            assert_eq!(warnings(), 1, "on the transition");
+            builder.build(start, 1001).unwrap();
+            builder.build(start, 1002).unwrap();
+            assert_eq!(warnings(), 1, "not again");
+            builder.ns_unaddressed = false;
+            builder.build(start, 1003).unwrap();
+            assert_eq!(warnings(), 2, "again once it was addressed");
+        });
     }
 
     /// The Namespaces of the captured list.
@@ -880,13 +1120,13 @@ mod tests {
             let mut domain = domain(None);
             domain.settings.bounds.namespaces = 1;
             let start = Instant::now();
-            let mut builder = Builder::new(domain, 1, Vec::new(), start);
+            let mut builder = Builder::new(domain, Vec::new(), start);
             for list in [
                 List::Services(Vec::new()),
                 List::Slices(Vec::new()),
                 List::Namespaces(namespaces),
             ] {
-                builder.received(Watched::List(list), start);
+                builder.received(Watched::List(list), start, 1000);
             }
             builder.build(start + FIRST_WAIT, 1000).unwrap();
             builder.build(start + FIRST_WAIT, 1001).unwrap();
@@ -907,11 +1147,23 @@ mod tests {
             "counted once"
         );
         assert_eq!(value(LEFT_OUT, "services").as_deref(), Some("Gauge(0.0)"));
+        assert_eq!(
+            value(LAST_LIST_SECONDS, "namespaces").as_deref(),
+            Some("Gauge(1000.0)"),
+            "the clock of the list"
+        );
         let mut exported: Vec<_> = (snapshot.iter())
             .map(|(key, _, description, _)| (key.key().name().to_owned(), description.is_some()))
             .collect();
         exported.dedup();
-        for name in [BUILDS, BUILD_SECONDS, OBJECTS, BOUND_HITS, LEFT_OUT] {
+        for name in [
+            BUILDS,
+            BUILD_SECONDS,
+            OBJECTS,
+            LAST_LIST_SECONDS,
+            BOUND_HITS,
+            LEFT_OUT,
+        ] {
             assert!(
                 exported.contains(&(name.to_owned(), true)),
                 "{name}: {exported:?}"

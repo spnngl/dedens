@@ -66,7 +66,8 @@ belongs in `crates/dedens-server` and its sans-IO tests.
   reader. `kubernetes::check` runs after `drop_root`, never before: kube-rs runs an exec plugin there.
 - The Kubernetes source's thread, `dedensd-kubernetes` (`src/kubernetes/source.rs`, D227), owns the watches' receiver:
   dropping the `Arc` its `Weak` points to (`Running`, at a settings change or the end) ends it within `CHECK`, and the
-  watches a second later. A version reaches the queries only through
-  `Wake::Cluster` and a rebuild (`Read::Last`), as a secondary's does; `Store::generating` ignores the versions of a
-  source replaced, which may still be in the channel. It drains the channel before each build, so a list never waits
-  behind one.
+  watches a second later. A version reaches the queries only through the source's `Slot` (one, replaced, so memory is
+  the version served and one pending), the payload-free `Wake::Cluster` and a rebuild (`Read::Last`), as a
+  secondary's does; `Held::generating` gives a new source its own `Slot`, so a replaced source's versions go
+  nowhere. `pods`, `history` and `startup_timeout_ms` are applied in place at a reload (`pods` at reading time); any
+  other setting restarts the source. It drains the channel before each build, so a list never waits behind one.

@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,7 +58,7 @@ pub(crate) enum Reply {
     Whole(Request),
     /// A watch's body, then the connection closed.
     Closed(Vec<u8>),
-    /// A watch that sends nothing, held open.
+    /// A watch that sends nothing, held open until the client closes it ([`Api::closed`]).
     Held,
 }
 
@@ -65,6 +66,7 @@ pub(crate) enum Reply {
 pub(crate) struct Api {
     pub(crate) addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
+    closed: Arc<AtomicUsize>,
 }
 
 impl Api {
@@ -75,19 +77,34 @@ impl Api {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a TCP port");
         let addr = listener.local_addr().expect("its address");
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicUsize::new(0));
         let (config, answer, kept) = (Arc::new(config), Arc::new(answer), Arc::clone(&seen));
+        let counted = Arc::clone(&closed);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                let (config, answer, seen) =
-                    (Arc::clone(&config), Arc::clone(&answer), Arc::clone(&kept));
+                let (config, answer, seen, closed) = (
+                    Arc::clone(&config),
+                    Arc::clone(&answer),
+                    Arc::clone(&kept),
+                    Arc::clone(&counted),
+                );
                 thread::spawn(move || {
                     let connection = ServerConnection::new(config).expect("a TLS connection");
-                    serve(StreamOwned::new(connection, stream), &*answer, &seen);
+                    serve(
+                        StreamOwned::new(connection, stream),
+                        &*answer,
+                        (&seen, &closed),
+                    );
                 });
             }
         });
-        Self { addr, seen }
+        Self { addr, seen, closed }
+    }
+
+    /// The watches held open ([`Reply::Held`]) that the client has closed so far.
+    pub(crate) fn closed(&self) -> usize {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// The requests so far.
@@ -131,7 +148,11 @@ impl Watches {
 type Stream = StreamOwned<ServerConnection, TcpStream>;
 
 /// Answers the requests of one connection until it closes or a watch ends it.
-fn serve(stream: Stream, answer: &(dyn Fn(&Seen) -> Reply + Send + Sync), seen: &Mutex<Vec<Seen>>) {
+fn serve(
+    stream: Stream,
+    answer: &(dyn Fn(&Seen) -> Reply + Send + Sync),
+    (seen, closed): (&Mutex<Vec<Seen>>, &AtomicUsize),
+) {
     let mut reader = BufReader::new(stream);
     loop {
         let Some(request) = read(&mut reader) else {
@@ -172,9 +193,11 @@ fn serve(stream: Stream, answer: &(dyn Fn(&Seen) -> Reply + Send + Sync), seen: 
                 let _ = stream
                     .write_all(head.as_bytes())
                     .and_then(|()| stream.flush());
-                loop {
-                    thread::park();
-                }
+                // Until the client closes the connection: its watch is dropped.
+                let mut sink = [0; 64];
+                while reader.read(&mut sink).is_ok_and(|read| read > 0) {}
+                closed.fetch_add(1, Ordering::Relaxed);
+                return;
             }
         }
     }

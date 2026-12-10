@@ -237,10 +237,8 @@ impl Mirror {
         let settings = &self.settings;
         let zone = &settings.zone;
         let ttl = settings.ttl.get();
-        let too_long = || BuildError::TooLong(zone.clone());
-        let ns = child(&[b"ns", b"dns"], zone).ok_or_else(too_long)?;
-        let mailbox = child(&[b"hostmaster"], zone).ok_or_else(too_long)?;
-        let version = child(&[b"dns-version"], zone).ok_or_else(too_long)?;
+        let (ns, mailbox, version) =
+            apex_names(zone).ok_or_else(|| BuildError::TooLong(zone.clone()))?;
         let mut records = soa_ns(zone, &ns, &mailbox, serial, ttl);
         let glue = settings.ns_service.as_ref().and_then(|key| {
             let held = self.spaces.get(&key.namespace)?.services.get(&key.name)?;
@@ -475,6 +473,16 @@ impl Built {
             None => self.names += 1,
         }
     }
+}
+
+/// The names of a cluster domain's apex (D221): `ns.dns.<zone>`, `hostmaster.<zone>` and `dns-version.<zone>`;
+/// `None` when one passes 255 bytes. [`Settings::validate`] refuses such a zone, so that no build fails for it.
+pub(crate) fn apex_names(zone: &Name<'_>) -> Option<(Name<'static>, Name<'static>, Name<'static>)> {
+    Some((
+        child(&[b"ns", b"dns"], zone)?,
+        child(&[b"hostmaster"], zone)?,
+        child(&[b"dns-version"], zone)?,
+    ))
 }
 
 /// `labels` prepended to `parent`; `None` when a label or the name is too long.

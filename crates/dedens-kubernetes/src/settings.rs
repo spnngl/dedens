@@ -56,12 +56,17 @@ impl Settings {
     /// # Errors
     ///
     /// [`SettingsError`] for a [`min_interval`](Debounce::min_interval) under a second (the serial, the clock's
-    /// seconds, would not be ahead of the last, [`next_serial`](crate::next_serial)), a reverse zone that is under
+    /// seconds, would not be ahead of the last, [`next_serial`](crate::next_serial)), a cluster domain whose apex
+    /// names (`ns.dns.<zone>`, `hostmaster.<zone>`, `dns-version.<zone>`) pass 255 bytes, which would fail every
+    /// build ([`BuildError::TooLong`](crate::BuildError::TooLong)), a reverse zone that is under
     /// neither `in-addr.arpa` nor `ip6.arpa`, one listed twice, or one that is, contains or lies within the cluster
     /// domain: a PTR record and a name of the cluster domain would share a zone.
     pub fn validate(&self) -> Result<(), SettingsError> {
         if self.debounce.min_interval < Debounce::MIN_INTERVAL {
             return Err(SettingsError::MinInterval(self.debounce.min_interval));
+        }
+        if crate::build::apex_names(&self.zone).is_none() {
+            return Err(SettingsError::ZoneTooLong(self.zone.clone()));
         }
         for (n, apex) in self.reverse.iter().enumerate() {
             let labels: Vec<&[u8]> = apex.labels().collect();
@@ -93,6 +98,9 @@ pub enum SettingsError {
     /// A pause between builds under [`Debounce::MIN_INTERVAL`].
     #[error("the pause between builds, {0:?}, is under a second")]
     MinInterval(Duration),
+    /// A cluster domain too long for the names of its apex.
+    #[error("the cluster domain {0} is too long for the names of its apex")]
+    ZoneTooLong(Name<'static>),
     /// A reverse zone that is under neither `in-addr.arpa` nor `ip6.arpa`.
     #[error("reverse zone {0} is under neither in-addr.arpa nor ip6.arpa")]
     ReverseOutsideArpa(Name<'static>),

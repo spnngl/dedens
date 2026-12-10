@@ -63,8 +63,8 @@
   kube-runtime's `watcher` on a tokio runtime of its own, maps each Service, EndpointSlice and Namespace by
   `dedens-kubernetes` and sends each list whole, then each change, as a `Watched` over a channel.
 - Server, a cluster domain (D227): the `dedensd-kubernetes` thread (`apps/dedensd/src/kubernetes/source.rs`) applies
-  each `Watched` to the `Mirror`, debounces, builds a version (D225) and wakes the reload thread with it
-  (`Wake::Cluster`), which holds it (`zones.rs`) and builds the configuration again from the text last read, the zones
+  each `Watched` to the `Mirror`, debounces, builds a version (D225), leaves it in a one-version slot and wakes
+  the reload thread (`Wake::Cluster`), which takes it (`zones.rs`) and builds the configuration again from the text last read, the zones
   and their `Cluster` swapped in as a secondary's are.
 - Server, a response from upstream: `Message::decode` (D28) → `forward::usable` → with `dnssec: validate`,
   `validate.rs` (D77; its cost: `budget.rs`, D117; questions in flight shared: `apps/dedensd/src/flights.rs`, D86)

@@ -19,12 +19,13 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, ensure};
+use dedens_kubernetes::Label;
 use dedens_proto::{Name, Rcode, Ttl, Update};
-use dedens_server::{Cluster, History};
+use dedens_server::{Cluster, History, Pods};
 use dedens_zone::journal::Journal;
 use dedens_zone::{Include, Limits, Rejection, Source, Zone};
 
-use crate::kubernetes::Built;
+use crate::kubernetes::{Built, Slot};
 use crate::lists::Stamp;
 use crate::updates::{self, Restored};
 
@@ -125,6 +126,9 @@ struct Version {
 #[derive(Debug)]
 struct Generated {
     built: Built,
+    /// What its names the zone does not hold answer, as the last reading's `pods` made it: `pods` is the
+    /// configuration's, not the source's, so it applies at the reload that writes it.
+    cluster: Option<(Pods, Arc<Cluster>)>,
     /// Whether no reading served it yet.
     fresh: bool,
     /// Whether the reading under way used it: what is not is dropped at its end.
@@ -137,8 +141,9 @@ struct Generated {
 pub(crate) struct Held {
     zones: HashMap<(Name<'static>, PathBuf), Kept>,
     secondaries: HashMap<Name<'static>, Version>,
-    /// The Kubernetes source whose versions are taken: one of a source no longer configured is not.
-    generation: u64,
+    /// Where the Kubernetes source configured leaves its versions: one of a source no longer configured is not
+    /// taken.
+    slot: Option<Arc<Slot>>,
     generated: Option<Generated>,
     /// Whether the server serves: a zone failing to load keeps its last version then.
     serving: bool,
@@ -232,18 +237,27 @@ impl Held {
         metrics::gauge!(ZONES).set(f64::from(count));
     }
 
-    /// From now on, the versions of the Kubernetes source `generation` are taken, those of before ignored (D227).
-    pub(crate) const fn generating(&mut self, generation: u64) {
-        self.generation = generation;
+    /// From now on, the versions left in `slot`, the Kubernetes source's, are taken, those of the source before
+    /// ignored (D227).
+    pub(crate) fn generating(&mut self, slot: Option<Arc<Slot>>) {
+        self.slot = slot;
     }
 
-    /// Takes `built`, the next reading serving it; `false` for a version of a source no longer configured.
-    pub(crate) fn built(&mut self, built: Built) -> bool {
-        if built.generation != self.generation {
+    /// The slot of the source configured.
+    #[cfg(test)]
+    pub(crate) const fn slot(&self) -> Option<&Arc<Slot>> {
+        self.slot.as_ref()
+    }
+
+    /// Takes the version the source left in its slot, the next reading serving it; `false` when it left none: a
+    /// wake of a source no longer configured, or of a version a later one took.
+    pub(crate) fn built(&mut self) -> bool {
+        let Some(built) = self.slot.as_ref().and_then(|slot| slot.take()) else {
             return false;
-        }
+        };
         self.generated = Some(Generated {
             built,
+            cluster: None,
             fresh: true,
             used: false,
         });
@@ -258,17 +272,26 @@ impl Held {
     }
 
     /// The zone of apex `apex` of the last version of the cluster domain, with its changes, and what the names of
-    /// the cluster domain the zone does not hold answer when `apex` is the cluster domain; `None` before the first
-    /// version.
+    /// the cluster domain the zone does not hold answer, its pod names as `pods` says, when `apex` is the cluster
+    /// domain; `None` before the first version.
     pub(crate) fn generated(
         &mut self,
         apex: &Name<'static>,
+        pods: Pods,
     ) -> Option<(Arc<Zone>, History, Option<Arc<Cluster>>)> {
         let generated = self.generated.as_mut()?;
         let index = (generated.built.zones.iter()).position(|(zone, _)| zone.apex() == apex)?;
         generated.used = true;
         let (zone, history) = generated.built.zones.get(index)?.clone();
-        let cluster = (index == 0).then(|| Arc::clone(&generated.built.cluster));
+        let cluster = (index == 0).then(|| match &generated.cluster {
+            Some((made, cluster)) if *made == pods => Arc::clone(cluster),
+            _ => {
+                let names = generated.built.namespaces.iter().map(Label::as_str);
+                let cluster = Arc::new(Cluster::new(names, pods));
+                generated.cluster = Some((pods, Arc::clone(&cluster)));
+                cluster
+            }
+        });
         Some((zone, history, cluster))
     }
 
@@ -1310,6 +1333,37 @@ pub(crate) mod tests {
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("WARN"), "{log}");
         assert!(log.contains("its serial did not"), "{log}");
+    }
+
+    /// D227: the pods of the configuration apply to the version taken at each reading: one cluster per `pods`, kept
+    /// while it does not change, and the version is taken once.
+    #[test]
+    fn the_pods_apply_to_the_version_served_at_each_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = isi(dir.path());
+        let zone = Held::default().zone(&apex(), &path, plain(&path)).unwrap();
+        let (wakes, _woken) = std::sync::mpsc::channel();
+        let slot = Arc::new(Slot::new(wakes));
+        let mut held = Held::default();
+        held.generating(Some(Arc::clone(&slot)));
+        assert!(!held.built(), "nothing left");
+        assert!(held.generated(&apex(), Pods::Insecure).is_none());
+        assert!(slot.leave(Built {
+            zones: vec![(zone, History::default())],
+            namespaces: std::collections::BTreeSet::from(["default".parse().unwrap()]),
+            synced: true,
+            since: Instant::now(),
+        }));
+        assert!(held.built());
+        assert!(!held.built(), "taken once");
+        let cluster = |held: &mut Held, pods| held.generated(&apex(), pods).unwrap().2.unwrap();
+        let insecure = cluster(&mut held, Pods::Insecure);
+        assert!(Arc::ptr_eq(&insecure, &cluster(&mut held, Pods::Insecure)));
+        let disabled = cluster(&mut held, Pods::Disabled);
+        assert!(!Arc::ptr_eq(&insecure, &disabled), "made anew");
+        assert!(Arc::ptr_eq(&disabled, &cluster(&mut held, Pods::Disabled)));
+        held.generating(None);
+        assert!(!held.built(), "no source");
     }
 
     #[test]

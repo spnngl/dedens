@@ -1198,6 +1198,29 @@ fn d225_a_pause_under_a_second_is_refused() {
     assert_eq!(settings.validate(), Ok(()));
 }
 
+/// A cluster domain whose `dns-version.<zone>` (the longest apex name) would pass 255 bytes is refused, as every
+/// build would fail for it; one whose apex names fit is not.
+#[test]
+fn a_cluster_domain_too_long_for_its_apex_names_is_refused() {
+    let zone = |last: usize| {
+        let labels = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(last),
+        ];
+        name(&format!("{}.", labels.join(".")))
+    };
+    let fits = Settings::new(zone(49));
+    assert_eq!(fits.validate(), Ok(()));
+    assert!(Mirror::new(fits).build(Serial::new(1)).is_ok());
+    let too_long = zone(50);
+    assert_eq!(
+        Settings::new(too_long.clone()).validate(),
+        Err(SettingsError::ZoneTooLong(too_long))
+    );
+}
+
 /// Reverse zones are refused that are under neither tree, listed twice, or the cluster domain's.
 #[test]
 fn the_reverse_zones_are_validated() {

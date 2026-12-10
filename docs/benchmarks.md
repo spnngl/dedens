@@ -3385,8 +3385,12 @@ shared with other builds, macOS system allocator:
 | resident set, after 10 changes | 130 MiB | 607 MiB |
 
 - Where the time goes: the debounce's quiet 100 ms, the build (58 and 318 ms, D225) and the diff kept for IXFR (5
-  and 26 ms); the swap, the pipeline built again around the same `Arc<Zone>`s, is under 2 ms. The debounce's rate
+  and 26 ms); the swap, the pipeline built again around the same `Arc<Zone>`s, is under 2 ms *here*: the configuration holds the
+  two cluster zones alone, and a rebuild from the text last read costs what the rest of a configuration costs (zone
+  files read for their changes, lists, stages), which this bench does not measure. The debounce's rate
   stays D225's (at least max(1 s, the last build) between builds): the swap adds nothing worth spacing builds for.
+- The heap of a version and of its IXFR history alone is not measured (no counting allocator ran): the resident set
+  is all there is.
 - The resident set holds the mirror, the version served, its IXFR history and what the allocator kept of the lists
   (kube-rs's pages, the list buffered before it is sent, D226) and of the builds; single runs, noisy as the D226
   rows. In-flight queries hold a version for the time of an answer only.
