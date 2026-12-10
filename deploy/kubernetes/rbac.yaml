@@ -1,0 +1,36 @@
+# What dedensd reads of the API (D228, D226): the three resources it mirrors, each listed and watched, nothing else and
+# nothing written. CoreDNS's kubeadm ClusterRole (`system:coredns`) reads the same, and Endpoints and Pods besides, which
+# dedensd does not use (EndpointSlices only; pod names are decoded from the name, D224).
+#
+# A ClusterRole whatever `namespaces` says: the watches are cluster-wide and the zone's `namespaces` filters what they
+# bring (D225), so a Role per namespace would be refused (README, "A zone for some namespaces").
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dedensd
+  namespace: dedensd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dedensd
+rules:
+  - apiGroups: [""]
+    resources: [services, namespaces]
+    verbs: [list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dedensd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dedensd
+subjects:
+  - kind: ServiceAccount
+    name: dedensd
+    namespace: dedensd

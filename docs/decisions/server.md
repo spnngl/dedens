@@ -4114,3 +4114,66 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: a source per zone entry (the reverse zones are the cluster domain's: one mirror builds them all); a
     version applied to the stage in place (D208's zones are immutable `Arc`s, a rebuild is under 2 ms); the startup
     timeout serving an empty zone (above); EDE 24 before the sync (above).
+
+- D228 Example manifests for a cluster domain server (the Kubernetes phase): `deploy/kubernetes/`, applied with
+  `kubectl apply -k`, run `dedensd` beside CoreDNS, which forwards the cluster domain and the Services' reverse zones
+  to it (D227); `deploy/kubernetes/README.md` is the guide. Tried on kind 1.37 (containerd 2.3, kindnet) under Pod
+  Security `restricted` enforced.
+  - Files: `namespace.yaml`, `rbac.yaml`, `config.yaml` (a ConfigMap), `deployment.yaml` (with a PodDisruptionBudget),
+    `service.yaml`, `kustomization.yaml`, and `networkpolicy.yaml` outside the kustomization (its `cidr` is the
+    nodes' subnet, and a CNI that does not enforce NetworkPolicy gives nothing for it). No Helm chart and no
+    replacement of `kube-system/coredns` (the phase's choice 5): the values that differ (domain, Service CIDR,
+    families, nodes' subnet, image tag) are those the README names.
+  - RBAC: a ServiceAccount, a ClusterRole `list` and `watch` on `services`, `namespaces`, `discovery.k8s.io`
+    `endpointslices`, nothing more (`kubectl auth can-i` as it: `get`, `create`, `endpoints`, `pods` and `secrets`
+    refused), and a ClusterRoleBinding. **Not** namespaced Roles when `namespaces` limits the zone: D226's client lists
+    and watches the whole cluster (`Api::all`) and the settings filter what the zone holds, so a Role would be
+    refused at the first list (`docs/TODECIDE.md`, "Kubernetes: watches per namespace").
+  - Pod: `runAsNonRoot`, the image's user and group 10001 (`USER 10001:10001`), `fsGroup` 10001,
+    `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, every
+    capability dropped. No `emptyDir` on `/var/cache/dedensd` or `/var/lib/dedensd` (the plan had them): a cluster
+    server with no cache, no secondary zone and no state to keep writes nothing, which the pods on a read-only root
+    showed.
+  - Port: the container listens on 1053 and the Service maps 53 to it, as the user chose (2026-12-05): no capability
+    and no sysctl for a port below 1024. A runtime that sets `net.ipv4.ip_unprivileged_port_start=0` (containerd's
+    `enable_unprivileged_ports`, kind's) allows 53 and the README says to change `listen` and the ports together.
+    `listen` has both families, `health` (D222) one, the pod's primary: 8053.
+  - `io_uring`: `RuntimeDefault` refuses `io_uring_setup`, so the pods serve on `poll` (D107, D174), the `serving`
+    event and the warning say so. A `Localhost` profile allowing `io_uring_setup`, `io_uring_enter` and
+    `io_uring_register` is documented and not shipped: a profile is a file on every node.
+  - Config: `access: {allow: [0.0.0.0/0, ::/0]}`, the zones being answered to every client whatever `access` says
+    (D208) and no stage after them: the start would warn of the default (D91) at each listener otherwise. `threads:
+    2`, as a pod with no CPU limit sees every core of its node. `kubernetes: {}`, the token and CA of the
+    ServiceAccount (D226), projected by kubelet (`automountServiceAccountToken: true`). The ConfigMap is read at the
+    start of a pod: a change of it takes `kubectl rollout restart` (SIGHUP is the reload, and nothing sends it).
+  - Secrets (TSIG keys, D211): `defaultMode: 0400` and `fsGroup`: kubelet makes the file root's, group-readable, which
+    D115's check passes quietly (root-owned, the process in the group), the others-readable one it refuses. Tried: no
+    warning at the start. For a secondary only; not shipped.
+  - Zone transfers go to one pod. Replicas build their versions apart, the same records under serials that differ
+    (D227), so a secondary names the address of a pod (the headless Service `dedensd-pods`, port 1053), never the
+    ClusterIP: a transfer or an IXFR through the Service could ask a replica for what another holds.
+  - Probes: `startupProbe` on `/readyz` for 60 s (the lists of a large cluster), `readinessProbe` `/readyz`, `livenessProbe`
+    `/livez` (D222: a restart for a stuck process, never for a slow or lost API). `preStop` is a `sleep` action of
+    5 s (the image has no shell; CoreDNS's `lameduck` is 5 s) while kube-proxy and the EndpointSlices still send
+    queries and SIGTERM closes the listeners at once (D222). `maxUnavailable: 0`, 2 replicas, a PodDisruptionBudget
+    `minAvailable: 1`, a topology spread over nodes `ScheduleAnyway` (a preference: one node, as kind, or a tainted
+    one, must not leave a pod unscheduled). Resources: kubeadm's CoreDNS values (100m, 70Mi, 170Mi limit) until
+    `docs/benchmarks.md` has the memory per 10 000 Services.
+  - NetworkPolicy: 1053 from anywhere, 8053 from the nodes' subnet alone (D222: the health listener has no access
+    list). kindnet enforces it, and kubelet's probes still pass from the node network.
+  - The image: `ghcr.io/spnngl/dedensd` with no tag, set by `kustomize edit set image`: the release workflow
+    publishes version tags only, and v0.1.0 predates the `kubernetes` source.
+  - Tests: `apps/dedensd/tests/manifests.rs` reads the ConfigMap's `dedensd.yaml` with `dedensd::read_config` as the
+    binary does, and checks that the container's ports, the probes, the Services' target ports, the user of the
+    `Containerfile`, the mount path of its entrypoint, `ns_service`, the RBAC rules and the NetworkPolicy's ports
+    agree, the Pod Security fields, and the kustomization's list. Against kind 1.37 (the day's recipe, README "Send
+    the zones to dedensd"): `kubectl apply --dry-run=server` then apply; two pods ready under `enforce: restricted`;
+    `can-i` as the ServiceAccount; the names of D221 (a Service, `ns.dns`, a PTR, an SRV) answered through
+    CoreDNS's forward; a Service created while the pods were scaled to zero answered once they were back; a rolling
+    restart under 250 queries in 25 s lost none; the NetworkPolicy blocking another pod's 8053 and not kubelet's
+    probes; a TSIG Secret mounted without a warning.
+  - Rejected: a Helm chart (choice 5); replacing CoreDNS or editing its ConfigMap in the shipped files (the stub-domain
+    block is the user's edit); a `Deployment` on port 53 with `NET_BIND_SERVICE` (a capability for a port the Service
+    can map); a seccomp profile shipped for `io_uring`; `emptyDir` volumes nothing writes; a NetworkPolicy in the
+    kustomization (a wrong subnet fails the probes on a CNI that enforces it); a DaemonSet (the Service balances
+    over any pods, and the API's load is the pods').

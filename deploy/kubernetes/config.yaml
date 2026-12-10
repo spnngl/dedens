@@ -1,0 +1,37 @@
+# The configuration of dedensd in the cluster (D228): the cluster domain and the reverse zones of the Services, served
+# from the API (D227) beside CoreDNS, which forwards them here (README). `apps/dedensd/tests/manifests.rs` reads the
+# text below as the binary does.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dedensd
+  namespace: dedensd
+data:
+  dedensd.yaml: |
+    # Above 1023 so that the container needs no capability and no `net.ipv4.ip_unprivileged_port_start`: the Service
+    # maps 53 to it. Both families: a dual-stack Service reaches the pod on its address of the family; drop the
+    # second address where the pod has no IPv6 at all.
+    listen: ["0.0.0.0:1053", "[::]:1053"]
+    # Kubelet's probes, `/livez` and `/readyz` (D222). One address, so one family: the pod's primary, IPv4 here.
+    health: "0.0.0.0:8053"
+    # A thread per core is the default, and a pod without a CPU limit sees every core of its node.
+    threads: 2
+    # `access` governs the stages after the zones, and there are none: every client is answered for the zones either way
+    # (D208). Written, so that the start does not warn of the default, which refuses a client outside the private networks.
+    access: {allow: ["0.0.0.0/0", "::/0"]}
+    # Nothing written: in-cluster, the ServiceAccount's token and CA (D226).
+    kubernetes: {}
+    pipeline: [zones]
+    stages:
+      zones:
+        type: authoritative
+        zones:
+          # The cluster domain (`kubeadm`'s default), and the Service `ns.dns.<domain>` names: deployment's own.
+          - name: cluster.local
+            kubernetes:
+              ns_service: {namespace: dedensd, name: dedensd}
+          # The Services' addresses, as reverse zones: one per octet-aligned block of the cluster's Service CIDR
+          # (10.96.0.0/16 here, kind's), README "The cluster's own values".
+          - name: 96.10.in-addr.arpa
+            kubernetes:
+              reverse_of: cluster.local

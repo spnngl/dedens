@@ -24,7 +24,7 @@
 | `crates/dedens-repo` | The repository checks of the gate (D140, D163), its tests alone: decisions, RFC coverage, `CLAUDE.md` links, crates' `clippy.toml`, pinned Rust | files (`git ls-files`) |
 | `apps/dedens` | The dig-like CLI; a library its binary and `fuzz/` call (D181) | via `dedens-net`, files |
 | `apps/dedensd` | The server: threads and sockets around `dedens-server`, upstream via `dedens-net`; drops root once bound (D122); the Kubernetes API's watches, kube-rs on a tokio thread of their own (D226); a library its binary and `fuzz/` call (D181) | sockets, files, HTTP (lists, the Kubernetes API) |
-| `deploy/` | What a release ships beside the binaries (D153, D156, D158): the image's `dedensd.yaml`, the deb and rpm packages' files (systemd unit, sysusers, maintainer scripts, man pages that `just man` writes and each binary's tests compare with its command line), the licence report's `about.toml` | none |
+| `deploy/` | What a release ships beside the binaries (D153, D156, D158): the image's `dedensd.yaml`, the deb and rpm packages' files (systemd unit, sysusers, maintainer scripts, man pages that `just man` writes and each binary's tests compare with its command line), the licence report's `about.toml`; `kubernetes/`, example manifests of `dedensd` as a cluster domain server beside CoreDNS (D228), read by `apps/dedensd/tests/manifests.rs` | none |
 | `fuzz/` | libFuzzer targets of the parsers of outside data, the binaries' included (D181), own workspace | none |
 | `testdata/` | Real data the tests, benches, fuzz targets and simulations share: captures, RFC example zones, lists (D161) | read as files |
 

@@ -1,0 +1,9 @@
+# `kubectl apply -k deploy/kubernetes` (D228): everything but networkpolicy.yaml, which wants your nodes' subnet.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - config.yaml
+  - deployment.yaml
+  - service.yaml

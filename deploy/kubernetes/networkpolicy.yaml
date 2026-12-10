@@ -1,0 +1,24 @@
+# Who reaches dedensd (D228, D222): the DNS port from anywhere, the health port from the nodes only. The health
+# listener has no access list and answers any peer that reaches it (D222's threat statement): kubelet's probes are all
+# that it is for. Not in kustomization.yaml: `cidr` is the subnet of YOUR nodes (kind's here), and a policy with the
+# wrong one fails the probes on a CNI that enforces it and does not let the node's own traffic through (Calico and
+# Cilium do; README, "Who reaches the health port").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dedensd
+  namespace: dedensd
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dedensd
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {port: 1053, protocol: UDP}
+        - {port: 1053, protocol: TCP}
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.0/16
+      ports:
+        - {port: 8053, protocol: TCP}
