@@ -20,12 +20,12 @@
 //!
 //! Answered from a laptop, the kind cluster of `just kind-up` (`kubectl` on the `PATH`), with a configuration whose
 //! `kubernetes:` names `target/kind/kubeconfig` and whose authoritative stage has `{name: cluster.local, kubernetes:
-//! {}}`:
+//! {}}`, listening on a port a laptop leaves free (macOS's mDNS holds 5353):
 //!
 //! ```sh
 //! just kind-up 1.37
-//! cargo run -p dedensd -- --config kind.yaml &
-//! dig @127.0.0.1 -p 5353 kubernetes.default.svc.cluster.local
+//! cargo run -p dedensd -- --config kind.yaml &    # listen: ['127.0.0.1:15353']
+//! dig @127.0.0.1 -p 15353 kubernetes.default.svc.cluster.local
 //! just kind-down
 //! ```
 
