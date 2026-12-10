@@ -3366,3 +3366,27 @@ over (no reflector store). They do not show what a list costs in a large cluster
 is sent (D226), so a list's memory grows with the cluster. Measured before that buffering, on 2010 objects; not measured since, nor
 on a cluster of tens of thousands. 1000 Services were seen in 3.9 s (as fast as `kubectl apply` wrote them) and
 2010 objects listed in 61 ms.
+
+## The cluster domain's swap (D227)
+
+`apps/dedensd/benches/kubernetes.rs`: the release `dedensd` serving `cluster.local.` (with a `transfer` list, so each
+version's IXFR changes are kept) and `10.in-addr.arpa.` from the tests' loopback API server (TLS), listing the
+objects of the D225 bench above; each sample one watched change of a Service's cluster IP, timed from the change
+released by the API server to its new address answered over UDP. The swap alone is the time between the source's
+"Kubernetes zone built" event (after the build and the IXFR diff) and the reload thread's "reloaded" (the
+configuration built again from the text last read, the version swapped in). 10 samples each, 2026-12-10, Apple M5
+shared with other builds, macOS system allocator:
+
+| | 10 000 Services | 50 000 Services |
+|---|---|---|
+| change to answer, median (fastest, slowest) | 175 ms (168, 212) | 481 ms (469, 627) |
+| swap, built to reloaded, median (max) | 0.2 ms (0.6) | 0.5 ms (1.3) |
+| resident set, the lists served | 158 MiB | 679 MiB |
+| resident set, after 10 changes | 130 MiB | 607 MiB |
+
+- Where the time goes: the debounce's quiet 100 ms, the build (58 and 318 ms, D225) and the diff kept for IXFR (5
+  and 26 ms); the swap, the pipeline built again around the same `Arc<Zone>`s, is under 2 ms. The debounce's rate
+  stays D225's (at least max(1 s, the last build) between builds): the swap adds nothing worth spacing builds for.
+- The resident set holds the mirror, the version served, its IXFR history and what the allocator kept of the lists
+  (kube-rs's pages, the list buffered before it is sent, D226) and of the builds; single runs, noisy as the D226
+  rows. In-flight queries hold a version for the time of an answer only.
