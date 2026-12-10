@@ -1,0 +1,11 @@
+# The namespace of dedensd (D228). Pod Security "restricted" is enforced: the pods of deployment.yaml pass it as written,
+# and the API server refuses one that stops passing.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dedensd
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

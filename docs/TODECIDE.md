@@ -66,16 +66,13 @@ Open questions, each with its proposed default. Once answered, record the outcom
   stream for the connection's life with no bound on a frame. Default: none; add the budget to `Dialer`'s HTTP/3
   connections if a deployment dials servers it does not run.
 
-- Service manager and Kubernetes (D122): `dedensd` drops root itself with `user:`, but a unit should not start it as root at
+- Service manager (D122): `dedensd` drops root itself with `user:`, but a unit should not start it as root at
   all. A systemd unit: `DynamicUser=yes` or `User=`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` and
   `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (no `user:` in the file: nothing to drop), `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, `CacheDirectory=dedensd` for the downloads `dir` (D104) and `StateDirectory=dedensd` for
   `state_dir` (D128), `ExecReload=kill -HUP $MAINPID`
   (D55), and a `SystemCallFilter` that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, or the threads
-  serve on `poll`. Kubernetes (a later phase) sets `securityContext` instead (`runAsUser`, `runAsNonRoot`, `capabilities`
-  with `NET_BIND_SERVICE`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem`, `fsGroup` for the key files):
-  `user:` is left out there too. Default: write the unit with the packaging phase, and the manifest with the Kubernetes
-  one. Socket activation (`LISTEN_FDS`) would let the unit bind :53 and start `dedensd` unprivileged, with no `user:`
+  serve on `poll`. Default: write the unit with the packaging phase (Kubernetes' `securityContext` is D228's). Socket activation (`LISTEN_FDS`) would let the unit bind :53 and start `dedensd` unprivileged, with no `user:`
   and no `AmbientCapabilities`; default: with the unit.
 - The Prometheus exporter (D30): the counters go nowhere. TelltaleDNS serves `/metrics` beside its probes on one HTTP
   listener (`crates/telltale/src/http.rs`, axum). Options: `metrics-exporter-prometheus`'s own listener (hyper on
@@ -83,12 +80,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   not the stack), or its recorder rendered as `/metrics` by D222's `health` listener. Default: the second; the
   entries waiting on the exporter follow it. Decided by `cargo tree` and a bench of the recording on the hot path.
   The health endpoints are D222's.
-- SIGTERM and readiness (D222): on SIGTERM `dedensd` stops at once (`stop_on_signal`), closing its listeners, while
-  kube-proxy and the EndpointSlice controller keep routing to the pod for a few seconds more, so those queries fail;
-  CoreDNS answers with `lameduck` (5 s by default), readiness 503 then. A gate never closes (D222), and the image has
-  no shell. Options: a `preStop` sleep action in the pod spec (`lifecycle.preStop.sleep`, Kubernetes 1.30 and later,
-  no shell needed), or a stop gate that closes on SIGTERM and holds the stop for a delay (amends "a gate never
-  closes"). Default: the `preStop` sleep in step 09's manifests; the stop gate if a deployment cannot have it.
 - Conditional forwarding: a domain or reverse zone sent to its own servers (a home's `lan` to its router, a company's
   domain over its VPN); TelltaleDNS picks the upstream group by longest suffix
   (`crates/telltale-upstream/src/router.rs`). D23's router stage would branch by zone, not built. Options: the
@@ -456,6 +447,15 @@ Open questions, each with its proposed default. Once answered, record the outcom
   settled: CoreDNS reads a slice's addresses with `netip.ParseAddr` and keeps those whose `Is4`/`Is6` is the slice's
   `addressType` (`object/endpoint.go:125-133`), which refuses `010.0.0.1` and skips the mapped form in an `IPv4`
   slice, as dedens drops them.
+- Kubernetes: watches per namespace (D226, D228): the client lists and watches the whole cluster (`Api::all`) and
+  `namespaces` filters what the zone holds, so the ClusterRole is cluster-wide and a namespaced Role is refused at
+  the first list. A cluster that grants one team a Role only cannot run `dedensd` for its namespaces. Default: not
+  built; the alternative is `Api::namespaced` per name in `namespaces` (a list and a watch of each resource per
+  namespace) when asked.
+- The image of the Kubernetes manifests (D228): `deploy/kubernetes/deployment.yaml` names `ghcr.io/spnngl/dedensd`
+  with no tag, as the only tag, v0.1.0, predates the `kubernetes` source and the release workflow publishes `vX.Y.Z`
+  tags alone. Default: the first release with the source sets the tag in the manifests and the README; until then
+  `kustomize edit set image`.
 
 ## Later
 
@@ -610,8 +610,8 @@ Open questions, each with its proposed default. Once answered, record the outcom
 - Upstreams through a SOCKS5 proxy (Tor), as TelltaleDNS (`crates/telltale-upstream/src/proxy.rs`). Default: none;
   ODoH (D79) and Anonymized DNSCrypt (D100) hide the client from the resolver without one.
 - Deployment beyond the image (D151, D153: x86_64 and aarch64): TelltaleDNS also ships `linux/arm/v7`, a Helm chart
-  and a compose file. Default: the Helm chart with the Kubernetes phase, a compose example when asked; no 32-bit
-  image, as no 32-bit target is tested.
+  and a compose file. Default: a compose example when asked; no Helm chart (the Kubernetes manifests are examples,
+  D228); no 32-bit image, as no 32-bit target is tested.
 - A fuzz target for `dedensd`'s configuration reader (`apps/dedensd/src/config/`), which needs the reader in a
   library crate. Default: move the reader to `dedens-server` with the next change to the configuration.
 - Cross builds with the lld wrapper (D150): `lld-cc` calls the host `cc`, so a `--target` other than the host's

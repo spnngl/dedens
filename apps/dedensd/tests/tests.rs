@@ -19,6 +19,7 @@ mod kubernetes;
 mod kubernetes_client;
 mod listeners;
 mod lists;
+mod manifests;
 #[cfg(unix)]
 mod notify;
 #[cfg(feature = "odoh")]
