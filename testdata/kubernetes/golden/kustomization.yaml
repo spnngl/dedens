@@ -1,0 +1,22 @@
+# deploy/kubernetes/ as `golden.sh` deploys it on a kind cluster (D229): the image `just image` built, loaded
+# by `kind load`, and the zones of kubeadm's Corefile, so that dedensd is asked what CoreDNS is.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../deploy/kubernetes
+images:
+  - name: ghcr.io/spnngl/dedensd
+    newName: localhost/dedensd
+    newTag: latest
+patches:
+  # Loaded on the node, never pulled.
+  - target: {kind: Deployment, name: dedensd}
+    patch: |
+      - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}
+configMapGenerator:
+  - name: dedensd
+    namespace: dedensd
+    behavior: replace
+    files: [dedensd.yaml]
+    options:
+      disableNameSuffixHash: true

@@ -57,6 +57,11 @@ required-features = ["authoritative"]
 name = "signature_expiry"
 required-features = ["recursion"]
 
+# The comparison of `just kind-golden` (D229).
+[[example]]
+name = "kind_golden"
+required-features = ["kubernetes"]
+
 [[test]]
 name = "tests"
 path = "tests/tests.rs"

@@ -2,10 +2,12 @@
 //! `testdata/kubernetes/<minor>/` (D220): the test data of the Kubernetes names (D221).
 //!
 //! A [`Request`] is one file of `api/`: the bytes of a response beside its request line and status. The `CoreDNS`
-//! answers of `coredns/` are text, read by [`coredns`].
+//! answers of `coredns/` are text, read by [`coredns`]; [`golden`] compares them with `dedensd`'s (D229).
+
+pub mod golden;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -125,8 +127,20 @@ impl Request {
 #[must_use]
 #[track_caller]
 pub fn coredns(minor: &str) -> Vec<(String, String)> {
-    let mut answers: Vec<(String, String)> = fs::read_dir(directory(minor, "coredns"))
-        .expect("the coredns directory")
+    answers(&directory(minor, "coredns"))
+}
+
+/// The answers `dedens` wrote in `dir`, as (file stem, text) by stem: each `.txt` file, as [`coredns`] reads them
+/// and `just kind-golden` writes them.
+///
+/// # Panics
+///
+/// When the directory cannot be read.
+#[must_use]
+#[track_caller]
+pub fn answers(dir: &Path) -> Vec<(String, String)> {
+    let mut answers: Vec<(String, String)> = fs::read_dir(dir)
+        .expect("a directory of answers")
         .filter_map(|entry| {
             let file = entry
                 .expect("an entry")
@@ -134,8 +148,7 @@ pub fn coredns(minor: &str) -> Vec<(String, String)> {
                 .into_string()
                 .expect("a UTF-8 name");
             let stem = file.strip_suffix(".txt")?.to_owned();
-            let text =
-                fs::read_to_string(directory(minor, "coredns").join(&file)).expect("an answer");
+            let text = fs::read_to_string(dir.join(&file)).expect("an answer");
             Some((stem, text))
         })
         .collect();

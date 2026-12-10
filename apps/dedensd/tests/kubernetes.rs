@@ -4,6 +4,7 @@
 //! a watched change served within the debounce, transferred whole and by its changes (RFC 5936 §2.2, RFC 1995 §4)
 //! and notified (RFC 1996 §4.2).
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +18,8 @@ use dedens_net::transfer::stream::Asked;
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Question, Rcode, RecordType, Serial};
 use dedens_testkit::certificates::certificates;
-use dedens_testkit::kubernetes::Request;
+use dedens_testkit::kubernetes::golden::{Answer, Run, compare};
+use dedens_testkit::kubernetes::{MINORS, Request, coredns};
 use dedensd::kubernetes::Resource;
 
 use crate::health::{health, probe};
@@ -571,4 +573,81 @@ fn d227_a_watch_lost_keeps_the_last_version_served() {
     thread::sleep(Duration::from_secs(2));
     assert!(resolves(&server, KUBERNETES), "the last version answers");
     assert!(ready(health).starts_with("HTTP/1.1 200 "), "the gate open");
+}
+
+/// A configuration of `dedensd` serving what `CoreDNS` served on the captured cluster (its Corefile's
+/// `kubernetes cluster.local in-addr.arpa ip6.arpa`) from the kubeconfig at `kubeconfig`.
+fn golden(listen: &str, kubeconfig: &Path) -> String {
+    format!(
+        "listen: ['{listen}']\nkubernetes:\n  kubeconfig: '{}'\n  context: kind-dedens\n\
+         pipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n\
+         \x20     - {{name: cluster.local, \
+         kubernetes: {{ns_service: {{namespace: kube-system, name: kube-dns}}, startup_timeout_ms: 0}}}}\n\
+         \x20     - {{name: in-addr.arpa, kubernetes: {{reverse_of: cluster.local}}}}\n\
+         \x20     - {{name: ip6.arpa, kubernetes: {{reverse_of: cluster.local}}}}\n",
+        kubeconfig.display()
+    )
+}
+
+/// The answers of `server` to the questions of `captured`, by stem.
+fn answered(server: &Server, captured: &BTreeMap<String, Answer>) -> BTreeMap<String, Answer> {
+    (captured.iter())
+        .map(|(stem, theirs)| {
+            let question = &theirs.question;
+            let reply = ask(server, &question.name.to_string(), question.qtype);
+            (stem.clone(), Answer::of(&reply))
+        })
+        .collect()
+}
+
+/// D229, the Kubernetes DNS specification §2 and §3: every query `CoreDNS` was asked on each captured cluster,
+/// asked of `dedensd` listing the same objects, is answered as `CoreDNS` answered, but for the differences `KNOWN`
+/// lists; then the watches' events replayed, past the debounce, the queries `CoreDNS` was asked after them too.
+#[test]
+fn d229_spec_s2_every_query_is_answered_as_coredns_answered() {
+    let mut wrong = Vec::new();
+    for minor in MINORS {
+        let replay = Arc::new(AtomicBool::new(false));
+        let replayed = Arc::clone(&replay);
+        let watches = Watches::default();
+        let cluster = Cluster::start(move |seen| match (seen.watch, seen.resource) {
+            (false, resource) => Reply::Whole(listed(minor, resource)),
+            (true, resource) => match watches.next(resource) {
+                0 => {
+                    waits(&replayed);
+                    let watch = format!("{}-watch", resource.as_str());
+                    Reply::Closed(Request::read(minor, &watch).body)
+                }
+                _ => Reply::Held,
+            },
+        });
+        let kubeconfig = cluster.dir.path().join("kubeconfig");
+        let mut server = Server::configured(|listen| golden(listen, &kubeconfig));
+        server.event("Kubernetes zone built").expect("built");
+        let (after, before): (BTreeMap<_, _>, BTreeMap<_, _>) = (coredns(minor).into_iter())
+            .map(|(stem, text)| (stem, Answer::read(&text)))
+            .partition(|(stem, _)| stem.starts_with("after-"));
+        let mut ours = answered(&server, &before);
+
+        replay.store(true, Ordering::Relaxed);
+        for resource in [
+            Resource::Services,
+            Resource::EndpointSlices,
+            Resource::Namespaces,
+        ] {
+            cluster.api.watched(resource, 1);
+        }
+        let debounce = Debounce::default();
+        thread::sleep(debounce.max + debounce.min_interval);
+        ours.extend(answered(&server, &after));
+
+        let mut theirs = before;
+        theirs.extend(after);
+        wrong.extend(
+            compare(Run::Captured, &theirs, &ours)
+                .into_iter()
+                .map(|line| format!("{minor} {line}")),
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

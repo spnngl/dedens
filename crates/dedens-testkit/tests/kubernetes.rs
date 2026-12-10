@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
+use dedens_testkit::kubernetes::golden::{Answer, Part};
 use dedens_testkit::kubernetes::{self, MINORS, Request};
 use dedens_testkit::path;
 use serde_json::Value;
@@ -232,6 +233,50 @@ fn each_answer_of_coredns_asks_and_is_one() {
             kubernetes::image(minor).starts_with("registry.k8s.io/coredns/coredns:v"),
             "{minor}"
         );
+    }
+}
+
+/// The answer of the capture `stem` of `minor`.
+fn answer(minor: &str, stem: &str) -> Answer {
+    let (_, text) = kubernetes::coredns(minor)
+        .into_iter()
+        .find(|(s, _)| s == stem)
+        .expect("an answer");
+    Answer::read(&text)
+}
+
+/// D229: two minors' answers apart only in the order of the additional section, or in the SOA serial, are the same
+/// answer normalized; addresses apart are not.
+#[test]
+fn d229_answers_apart_in_order_and_serial_alone_are_the_same() {
+    for stem in ["_sql._tcp.db.SRV", "apex.SOA", "nonexistent.A"] {
+        let (old, new) = (answer(MINORS[0], stem), answer(MINORS[1], stem));
+        assert_ne!(old, new, "{stem}: captured apart");
+        assert_eq!(old.differences(&new), [].into(), "{stem}");
+        assert_eq!(old.clone().normalized(), new.clone().normalized(), "{stem}");
+    }
+    let (old, new) = (
+        answer(MINORS[0], "named-ports.A"),
+        answer(MINORS[1], "named-ports.A"),
+    );
+    assert_eq!(old.differences(&new), [Part::Answer].into());
+    let never_ready = answer(MINORS[0], "ptr-never-ready-0");
+    assert!(!never_ready.authoritative && never_ready.authority.is_empty());
+    let srv = answer(MINORS[0], "_sql._tcp.db.SRV");
+    assert_eq!((srv.answer.len(), srv.additional.len()), (2, 4));
+}
+
+/// D229: each answer of `CoreDNS` reads as one, its sections whole.
+#[test]
+fn d229_each_answer_of_coredns_reads() {
+    for minor in MINORS {
+        for (stem, text) in kubernetes::coredns(minor) {
+            let answer = Answer::read(&text);
+            let records = answer.answer.len() + answer.authority.len() + answer.additional.len();
+            let rows = text.lines().filter(|line| line.starts_with("  ")).count();
+            assert_eq!(records, rows, "{minor} {stem}");
+            assert!(answer.ede.is_empty(), "{minor} {stem}");
+        }
     }
 }
 
