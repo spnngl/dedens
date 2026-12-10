@@ -146,7 +146,7 @@
 //!           primaries:               # asked in order; port 53 unless written
 //!             - {address: "192.0.2.53", key: secondary}
 //!       - name: cluster.local        # the cluster domain, built from the API server of `kubernetes` (D227); one a
-//!         kubernetes:                # process, SERVFAIL with EDE 14 until the Services list
+//!         kubernetes:                # process, SERVFAIL with EDE 14 until the 3 lists
 //!           ttl: 30                  # of every record, up to 3600
 //!           namespaces: [default]    # or `namespace_labels: {team: dns}`; default: every namespace
 //!           labels: {app: web}       # of the Services and EndpointSlices mirrored; default: every one

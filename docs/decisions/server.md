@@ -3940,7 +3940,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     change after the list, `Update`: `Applied(T)` (added or modified), `Deleted(T)`, `Refused(Refusal)` (the object
     of the change refused: what was held of its name goes). D227 replaced these types by the mirror's they mapped one
     to one onto (`Watched` is `List(List)` or `Event(Event)`, a change a `Change`), and the selectors' strings by
-    D225's validated `Selector`. The resources are not ordered among themselves.
+    D225's validated `Selector`. The resources are not ordered among themselves. The list buffer is not capped at the
+    mirror's `Bounds` (the step's optional cap, declined in the review of 08): a capped list would refuse a cluster's
+    whole resource, where the mirror, given the whole list, keeps what its bounds allow and counts the rest
+    (`bound_hits_total`, D225); a list is as large as the API server sends, and the read timeout bounds its time.
   - Configuration, top-level `kubernetes:` (`Source`), absent = off, fixed at start (step 08 warns of a change on
     reload, as `health`): `kubeconfig` and `context`, both optional. Neither: kube-rs's `Config::infer()`
     (`KUBECONFIG` or `~/.kube/config`, else in-cluster: `KUBERNETES_SERVICE_HOST`, `_PORT`, the ServiceAccount's
@@ -4042,10 +4045,16 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     never waits behind one: D226's memory bullet), debounces, builds, and wakes the reload thread with the version
     (`Wake::Cluster`: the zones, their IXFR changes, the `Cluster`). The reload thread holds it (`zones.rs`) and builds
     the configuration again from the text last read (`Read::Last`), as for a secondary: one way for a version to
-    reach the queries, NOTIFY (D217) included. A full channel blocks the watches: the API server holds the rest. A
-    settings change at a reload starts a new source (a new mirror, listed anew) under a new generation, whose versions
-    alone the reload thread takes; the last version serves until the new source's first, whose serial goes on from it
-    (`next_serial`); the old threads end once their `Weak` is dropped. Thread `dedensd-kubernetes` holds nothing of
+    reach the queries, NOTIFY (D217) included. The version is not sent: the source leaves it in a `Slot`, replacing
+    the one there, and the wake carries nothing (`Wake::Cluster`), so the memory is the version served and the one
+    pending, however slow a reload is; the reload thread takes the newest and the next wake finds the slot empty or
+    full. A full channel blocks the watches: the API server holds the rest. A change of the mirror's `Settings`
+    (the cluster domain, the reverse zones, `ttl`, `namespaces`, `namespace_labels`, `labels`, `ns_service`, `bounds`) at a reload starts a new source (a new
+    mirror, listed anew) with a `Slot` of its own, so the versions of the old one go nowhere; the last version serves
+    until the new source's first, whose serial goes on from it (`next_serial`); the old threads end once their `Weak`
+    is dropped, their watches' connections closed. `pods`, the IXFR history (the zones with a `transfer` list) and `startup_timeout_ms` change no
+    version's records or their build: they are applied in place at the reload, with no list asked again, `pods` at
+    reading time to the version served (`Generated`), so `pods: disabled` answers the pod names NXDOMAIN at once. Thread `dedensd-kubernetes` holds nothing of
     the API; the watches resolve the connection (`Source::resolve`) themselves, after the drop (D122).
   - D226's types replaced by the mirror's (review of 07): `Watched` is `List(dedens_kubernetes::List)` or
     `Event(dedens_kubernetes::Event)`, a change `dedens_kubernetes::Change`; the selectors D225's validated `Selector`
@@ -4060,35 +4069,48 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     resources have listed, or at the startup timeout (default 5 s, CoreDNS's `startupTimeout`, at most 300 s, `0`
     waits for the lists) from what listed, a `warn!` naming the resources not listed; with the Services not listed
     none is built and the zone stays SERVFAIL, as an empty zone would deny every Service with NXDOMAIN. Without a
-    version kept, the first waits 1 s at least, so that a restart within the second does not reuse a serial. The
+    version kept, the first waits 1 s at least, so that a restart within the second does not reuse a serial (the clock
+    is assumed not behind the last serial: settings changes more than once a second, or a clock stepped back, push
+    the serials ahead of it by more, and a restart within that margin can reuse one). The
     readiness gate `kubernetes` (D222) opens once a version built from the three lists serves; taken before the
     old one goes at a settings change, it stays open.
-  - A lost watch keeps the last version served and the gate open (an API server restart must not take the DNS down);
-    the staleness shows in the metrics (`lag_seconds`, `builds_total`) and D226's failure counters. A failed build
-    keeps the last version.
+  - A lost watch keeps the last version served and the gate open (an API server restart must not take the DNS down).
+    The staleness does not show in `lag_seconds` (set when a version swaps, it keeps its last small value) nor in
+    `builds_total` (it stops in a quiet cluster too): it shows in D226's failure counters, and in
+    `last_list_seconds{resource}`, the age of each resource's last whole list, which a quiet cluster keeps as well,
+    with the failures flat. A build that fails keeps the last version and, if the failure is not a bug, is tried
+    again at the next change. The cluster domain's apex names (`ns.dns`, `hostmaster`, `dns-version`) too long
+    fail at the configuration (`Settings::validate`), not at every build.
   - IXFR history (D214): kept by `Zone::diff` for a zone with a `transfer` list, D207/D214's bound, none without.
     NOTIFY (D217) on each new serial. Replicas each build their own versions, so one serial can name other records
     on another replica: transfers go to one pod (09's chart), and a serial this process did not build gets the zone
     whole (D214's rule for an unknown serial).
   - The swap cost (`docs/benchmarks.md` "The cluster domain's swap"): a change answered 175 ms after its event at
     10 000 Services and 481 ms at 50 000 (debounce 100 ms, build 58 and 318 ms, diff 5 and 26 ms), the swap, built
-    to reloaded, under 2 ms: D225's debounce rate is kept.
+    to reloaded, under 2 ms with a configuration of the two cluster zones alone (a rebuild from the text last read
+    costs what the rest of a configuration costs, which was not measured): D225's debounce rate is kept.
   - Privilege: the token, CA and keys are read by the watches after the drop, by `user` (D122, D226); the deployment
     makes them readable (09). Landlock (`plan/11`): the service-account directory (its `..data` symlink is swapped at
     rotation) or the kubeconfig's files, and TCP to the API server's port.
-  - Metrics: `dedensd_kubernetes_builds_total{result}`, `_build_seconds`, `_objects{resource}`, `_lag_seconds` (the
-    first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
+  - Metrics: `dedensd_kubernetes_builds_total{result}`, `_build_seconds` (the build alone: the diff for the IXFR
+    history, 26 ms at 50 000 Services, is not in it), `_objects{resource}`, `_last_list_seconds{resource}` (Unix
+    time), `_lag_seconds` (the first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
     gauge of what it holds), `_bound_hits_total{resource}` and `_left_out{what}` (D225's bounds, a warning at the
     first); D226's `events_total{resource,kind}` keeps its labels.
   - Tests (`apps/dedensd/tests/kubernetes.rs`, the binary against the loopback API server replaying D220's
     captures): SERVFAIL EDE 14 and `/readyz` 503 naming the gate, then the Services, a PTR, D224's names on the
     generated zone, and 200; an IXFR from a serial never built answered whole; past the startup timeout with the
     Services unlisted still SERVFAIL; a watched change served within the debounce bound, NOTIFY sent, an IXFR of its
-    changes; a `410 Gone` relisted with the zone served meanwhile; a settings change at a reload going on from the
-    last version (serial ahead, IXFR of its changes, gate open); a bound hit warned, no warning otherwise.
-    Configuration errors (`config/authoritative.rs`); the rate limit of relists and the resource asked, the first
+    changes; a `410 Gone` relisted with the zone served meanwhile; a watch lost (connection closed, then 500) keeping the
+    last version served and `/readyz` 200; a settings change at a reload closing the old watches and going on from
+    the last version (the second Services list held: gate open and the old answers served meanwhile, then the
+    serial ahead, IXFR of its changes); `pods: disabled` at a reload answering the pod names NXDOMAIN with no list
+    asked again; a bound hit warned, no warning otherwise. Configuration errors (`config/authoritative.rs`, a
+    cluster domain too long in `dedens-kubernetes`); the rate limit of relists and the resource asked, the first
     version's due time, the pause after a build, the startup timeout without the Services, the metrics described,
-    the generation of each source, the thread ending with its source (`source.rs`).
+    the slot holding the newest version and waking once, only a change of settings starting a source again, the
+    tuning applied in place, the `ns_service` warned of on the transition only, the thread ending with its source
+    while running (`source.rs`); `pods` applied at each reading (`zones.rs`).
     Against kind: the recipe in `source.rs`'s module docs.
   - Rejected: a source per zone entry (the reverse zones are the cluster domain's: one mirror builds them all); a
     version applied to the stage in place (D208's zones are immutable `Arc`s, a rebuild is under 2 ms); the startup

@@ -272,7 +272,11 @@ pub(super) fn authoritative(
                 version
             }
             (None, None, Some(_)) => {
-                if let Some((version, history, cluster)) = store.zones.generated(apex) {
+                // The `pods` apply here, to the version served: a reload changing them restarts nothing (D227).
+                let pods = peers.cluster.as_ref().map(|cluster| cluster.pods);
+                if let Some((version, history, cluster)) =
+                    pods.and_then(|pods| store.zones.generated(apex, pods))
+                {
                     histories.push((apex, history));
                     clusters.extend(cluster.map(|cluster| (apex, cluster)));
                     zones.push((Arc::clone(&version), access));

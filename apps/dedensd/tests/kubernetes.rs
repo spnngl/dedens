@@ -7,7 +7,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use dedens_net::transfer::stream::Asked;
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Question, Rcode, RecordType, Serial};
 use dedens_testkit::certificates::certificates;
+use dedens_testkit::kubernetes::Request;
 use dedensd::kubernetes::Resource;
 
 use crate::health::{health, probe};
@@ -406,33 +407,63 @@ fn d227_rfc1995_4_a_watched_change_is_served_notified_and_transferred() {
     assert!(ready(health).starts_with("HTTP/1.1 200 "));
 }
 
+/// Writes `from` as `to` in the configuration of `server`, which must hold it, and reloads.
+fn rewrite(server: &mut Server, from: &str, to: &str) {
+    let text = std::fs::read_to_string(&server.config).expect("the configuration");
+    let changed = text.replace(from, to);
+    assert_ne!(text, changed, "the setting written");
+    std::fs::write(&server.config, changed).expect("the configuration written");
+    server.hang_up();
+}
+
 /// D227, RFC 1995 §4: a settings change at a reload starts a source listing anew, which goes on from the last
-/// version: its serial ahead, an IXFR from the last serial answered by the changes, the gate open throughout. The
-/// change leaves the records as they are: one changing them all (a TTL) is answered whole, the shorter answer
-/// (`dedens-server` `transfer.rs`).
+/// version: its serial ahead, an IXFR from the last serial answered by the changes. The old source's watches close,
+/// and the old version answers, the gate open, while the new source's Services list is held. The change leaves the
+/// records as they are: one changing them all (a TTL) is answered whole, the shorter answer (`dedens-server`
+/// `transfer.rs`).
 #[test]
 fn d227_rfc1995_4_a_settings_change_goes_on_from_the_last_version() {
-    let cluster = Cluster::start(|seen| {
-        if seen.watch {
-            Reply::Held
-        } else {
-            Reply::Whole(listed(MINOR, seen.resource))
+    let (release, lists) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (released, counted) = (Arc::clone(&release), Arc::clone(&lists));
+    let cluster = Cluster::start(move |seen| match (seen.watch, seen.resource) {
+        (true, _) => Reply::Held,
+        (false, Resource::Services) => {
+            // The first list at once; the next, of the source started again, held.
+            if counted.fetch_add(1, Ordering::Relaxed) > 0 {
+                waits(&released);
+            }
+            Reply::Whole(listed(MINOR, Resource::Services))
         }
+        (false, resource) => Reply::Whole(listed(MINOR, resource)),
     });
     let mut server = cluster.server(0, listener().local_addr().expect("an address"));
     let health = health(&mut server);
     server.event("Kubernetes zone built").expect("built");
     until("the Service answered", || resolves(&server, KUBERNETES));
     let first = serial(&server);
+    assert_eq!(cluster.api.closed(), 0, "the watches held");
 
-    let text = std::fs::read_to_string(&server.config).expect("the configuration");
-    let changed = text.replace("startup_timeout_ms: 0}", "startup_timeout_ms: 1000}");
-    assert_ne!(text, changed, "the setting written");
-    std::fs::write(&server.config, changed).expect("the configuration written");
-    server.hang_up();
+    rewrite(
+        &mut server,
+        "startup_timeout_ms: 0}",
+        "startup_timeout_ms: 0, bounds: {namespaces: 99999}}",
+    );
+    until("the Services listed anew", || {
+        cluster.lists(Resource::Services) == 2
+    });
+    // The old source's three watches close once it is dropped; the new one's Services list is held.
+    until("the old watches closed", || cluster.api.closed() >= 3);
+    assert!(ready(health).starts_with("HTTP/1.1 200 "), "the gate open");
+    assert!(resolves(&server, KUBERNETES), "the old version answers");
+    assert_eq!(serial(&server), first, "no version yet");
+
+    release.store(true, Ordering::Relaxed);
     server.event("Kubernetes zone built").expect("built again");
     until("the next version served", || serial(&server) != first);
-    assert_eq!(cluster.lists(Resource::Services), 2, "listed anew");
+    assert_eq!(cluster.lists(Resource::Services), 2, "listed anew once");
     assert!(ready(health).starts_with("HTTP/1.1 200 "));
     let next = serial(&server);
     assert!(
@@ -451,4 +482,93 @@ fn d227_rfc1995_4_a_settings_change_goes_on_from_the_last_version() {
         (changeset.from_serial(), changeset.to_serial()),
         (Serial::new(first), Serial::new(next))
     );
+}
+
+/// D227, D224: `pods: disabled` written at a reload takes effect at once, on the version served: the pod names are
+/// NXDOMAIN, the Services still answered, with no list asked again and no watch closed: the source is not started
+/// again for it.
+#[test]
+fn d224_pods_disabled_at_a_reload_applies_without_a_relist() {
+    let cluster = Cluster::start(|seen| {
+        if seen.watch {
+            Reply::Held
+        } else {
+            Reply::Whole(listed(MINOR, seen.resource))
+        }
+    });
+    let mut server = cluster.server(0, listener().local_addr().expect("an address"));
+    let health = health(&mut server);
+    server.event("Kubernetes zone built").expect("built");
+    let pod = ("192-0-2-1.default.pod.cluster.local.", "192.0.2.1");
+    until("the pod name answered", || resolves(&server, pod));
+    let lists = [
+        Resource::Services,
+        Resource::EndpointSlices,
+        Resource::Namespaces,
+    ]
+    .map(|resource| cluster.lists(resource));
+    assert_eq!(lists, [1, 1, 1]);
+
+    rewrite(
+        &mut server,
+        "startup_timeout_ms: 0}",
+        "startup_timeout_ms: 0, pods: disabled}",
+    );
+    until("the pod name refused", || {
+        ask(&server, pod.0, RecordType::A).rcode() == Rcode::NXDOMAIN
+    });
+    assert!(resolves(&server, KUBERNETES), "the Services still answer");
+    assert!(ready(health).starts_with("HTTP/1.1 200 "));
+    let after = [
+        Resource::Services,
+        Resource::EndpointSlices,
+        Resource::Namespaces,
+    ]
+    .map(|resource| cluster.lists(resource));
+    assert_eq!(after, lists, "no relist");
+    assert_eq!(cluster.api.closed(), 0, "no watch closed");
+}
+
+/// D227: a watch lost (the connection closed, then 500 to each request) keeps the last version served and the gate
+/// open: the failure is logged and counted by the watch (D226), the zone untouched.
+#[test]
+fn d227_a_watch_lost_keeps_the_last_version_served() {
+    let release = Arc::new(AtomicBool::new(false));
+    let released = Arc::clone(&release);
+    let watches = Watches::default();
+    let failing = || Request {
+        name: "services-watch-failing".to_owned(),
+        request: "GET /api/v1/services?watch=true".to_owned(),
+        status: 500,
+        content_type: "application/json".to_owned(),
+        note: None,
+        body: b"{}".to_vec(),
+    };
+    let cluster = Cluster::start(move |seen| match (seen.watch, seen.resource) {
+        (false, resource) => Reply::Whole(listed(MINOR, resource)),
+        (true, Resource::Services) => match watches.next(Resource::Services) {
+            0 => {
+                waits(&released);
+                Reply::Closed(Vec::new())
+            }
+            _ => Reply::Whole(failing()),
+        },
+        (true, _) => Reply::Held,
+    });
+    let mut server = cluster.server(0, listener().local_addr().expect("an address"));
+    let health = health(&mut server);
+    server.event("Kubernetes zone built").expect("built");
+    until("the Service answered", || resolves(&server, KUBERNETES));
+    until("the gate opened", || {
+        ready(health).starts_with("HTTP/1.1 200 ")
+    });
+
+    release.store(true, Ordering::Relaxed);
+    let failed = server
+        .event("Kubernetes watch failed")
+        .expect("the failure logged, as it is counted");
+    assert_eq!(failed["fields"]["resource"], "services", "{failed}");
+    thread::sleep(Duration::from_secs(2));
+    assert!(resolves(&server, KUBERNETES), "the last version answers");
+    assert!(ready(health).starts_with("HTTP/1.1 200 "), "the gate open");
 }

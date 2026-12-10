@@ -433,8 +433,8 @@ fn woken(
                 store.zones.transferred(apex, zone);
                 (Some(Read::Last), true)
             }
-            Wake::Cluster(built) => {
-                let taken = store.zones.built(*built);
+            Wake::Cluster => {
+                let taken = store.zones.built();
                 (taken.then_some(Read::Last), taken)
             }
             Wake::Update(asked) => {
