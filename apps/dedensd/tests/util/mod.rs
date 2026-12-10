@@ -1,5 +1,6 @@
 //! Shared by the tests running `dedensd`: a running server with its configuration file (`server`), DNS over
-//! UDP and TCP with the standard library, and a loopback HTTP server of files (`http`).
+//! UDP and TCP with the standard library, a loopback HTTP server of files (`http`), and a loopback API server of
+//! Kubernetes (`kubernetes`).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -10,6 +11,7 @@ use dedens_net::tcp::frame;
 use dedens_proto::Message;
 
 mod http;
+pub(crate) mod kubernetes;
 mod server;
 
 /// A reply decoded as a capture is: without a broken rule.
