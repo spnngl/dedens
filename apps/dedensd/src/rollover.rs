@@ -61,6 +61,8 @@ pub(crate) enum Wake {
     Zone(Name<'static>, Option<Arc<Zone>>),
     /// An UPDATE a serving thread asks to make (D216).
     Update(Box<crate::updates::Asked>),
+    /// A new version of the cluster domain, built by the Kubernetes source (D227).
+    Cluster(Box<crate::kubernetes::Built>),
 }
 
 /// When the root's keys are next asked, shared by the serving threads and set by the thread reloading, which the

@@ -1,7 +1,8 @@
 //! An `authoritative` stage, as written and built (D208): the zones it serves, each a name and the file holding it
 //! in the presentation format (RFC 1035 §5), kept across reloads while their files stay (D120), or the primaries
-//! it is transferred from, a secondary zone (D215), and its access lists: who may transfer it, notify the server or
-//! update it, by network and TSIG key (D211).
+//! it is transferred from, a secondary zone (D215), or the cluster domain a Kubernetes source builds and its reverse
+//! zones (D227), and its access lists: who may transfer it, notify the server or update it, by network and TSIG key
+//! (D211).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use dedens_zone::End;
 use serde::Deserialize;
 
 use super::Downloads;
+use super::cluster::{KubernetesFile, cluster};
 use super::tsig::Keys;
 use crate::lists::Store;
 use crate::notify::{Notification, Target};
@@ -46,15 +48,16 @@ impl AuthoritativeFile {
     }
 }
 
-/// A zone, as written: its apex, `name`, and either the `file` it is read from, `$INCLUDE` reading files in the
-/// directory of `file` or below it, or the `secondary` settings it is transferred with. Its access lists permit
-/// nothing unless written (RFC 5936 §5).
+/// A zone, as written: its apex, `name`, and one of the `file` it is read from, `$INCLUDE` reading files in the
+/// directory of `file` or below it, the `secondary` settings it is transferred with, and the `kubernetes` settings it
+/// is built with. Its access lists permit nothing unless written (RFC 5936 §5).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ZoneFile {
     name: Domain,
     file: Option<PathBuf>,
     secondary: Option<SecondaryFile>,
+    kubernetes: Option<KubernetesFile>,
     /// Who may transfer the zone, AXFR or IXFR.
     #[serde(default)]
     transfer: Vec<GrantFile>,
@@ -106,11 +109,13 @@ const MAX_PRIMARIES: usize = 16;
 const MAX_NOTIFY_TARGETS: usize = 16;
 
 /// What the zones of the configuration built ask of other servers: the secondary zones transferred from their
-/// primaries (D215), and the versions to notify targets of (D217).
+/// primaries (D215), the versions to notify targets of (D217), and the cluster domain built from a Kubernetes API
+/// server (D227).
 #[derive(Debug, Default)]
 pub(crate) struct Peers {
     pub(crate) secondaries: Vec<Secondary>,
     pub(crate) notifications: Vec<Notification>,
+    pub(crate) cluster: Option<crate::kubernetes::ClusterDomain>,
 }
 
 /// A server's address: an IP address and port, or an IP address, on port 53; neither the port 0 nor the
@@ -194,12 +199,14 @@ impl TryFrom<String> for Domain {
 /// The `authoritative` stage `name` of `file`, its zones from `store`, its secondary zones' versions too, their
 /// settings added to `peers` with the versions to notify, the keys of its access lists, primaries and targets
 /// from `keys`; a primary zone with an `update` list kept in `downloads.state_dir` (D216). A secondary zone without
-/// a version is answered SERVFAIL (D215), and notifies no one.
+/// a version is answered SERVFAIL (D215), and notifies no one; a `kubernetes` zone too, with EDE 14 (D227), its
+/// settings added to `peers`.
 ///
 /// # Errors
 ///
-/// No zone, or more than [`MAX_ZONES`]; a zone given twice; a zone with both or neither of `file` and `secondary`,
-/// with no primary or more than [`MAX_PRIMARIES`]; a secondary zone with an `update` list; a zone that does not
+/// No zone, or more than [`MAX_ZONES`]; a zone given twice; a zone with not one of `file`, `secondary` and
+/// `kubernetes`, with no primary or more than [`MAX_PRIMARIES`]; a secondary or `kubernetes` zone with an `update`
+/// list; a cluster domain another stage has, or `kubernetes` settings refused ([`cluster`]); a zone that does not
 /// load, at the start or new to the configuration (a zone served keeps its last version, D55); an access list line
 /// without a network or with a key not in `keys`, a list of more than [`MAX_LIST_NETWORKS`] networks; more than
 /// [`MAX_NOTIFY_TARGETS`] targets, or one with a key not in `keys`.
@@ -215,9 +222,12 @@ pub(super) fn authoritative(
         count <= MAX_ZONES,
         "stage `{name}`: `zones` lists {count} zones, over {MAX_ZONES}"
     );
+    add_cluster(name, file, peers)?;
     let mut zones = Vec::with_capacity(count);
     let mut histories = Vec::with_capacity(count);
     let mut unavailable = Vec::new();
+    let mut not_ready = Vec::new();
+    let mut clusters = Vec::new();
     for zone in &file.zones {
         let context = || format!("stage `{name}`, zone `{}`", zone.name.0);
         // Before the lists, whose own errors would hide it.
@@ -226,11 +236,16 @@ pub(super) fn authoritative(
             "{}: a secondary zone takes no `update`, UPDATE is refused (D215)",
             context()
         );
+        ensure!(
+            zone.kubernetes.is_none() || zone.update.is_empty(),
+            "{}: a `kubernetes` zone takes no `update`, UPDATE is refused (D227)",
+            context()
+        );
         let access = access(zone, keys).with_context(context)?;
         let targets = targets(zone, keys).with_context(context)?;
         let apex = &zone.name.0;
-        let version = match (&zone.file, &zone.secondary) {
-            (Some(path), None) => {
+        let version = match (&zone.file, &zone.secondary, &zone.kubernetes) {
+            (Some(path), None, None) => {
                 let dir = secondary::zone_dir(&downloads.state_dir, apex);
                 let state = State {
                     dir,
@@ -243,7 +258,7 @@ pub(super) fn authoritative(
                 zones.push((Arc::clone(&loaded), access));
                 Some(loaded)
             }
-            (None, Some(secondary)) => {
+            (None, Some(secondary), None) => {
                 let primaries = primaries(secondary, keys).with_context(context)?;
                 peers.secondaries.push(Secondary {
                     apex: apex.clone(),
@@ -256,20 +271,59 @@ pub(super) fn authoritative(
                 }
                 version
             }
-            _ => bail!("{}: give one of `file` and `secondary`", context()),
+            (None, None, Some(_)) => {
+                if let Some((version, history, cluster)) = store.zones.generated(apex) {
+                    histories.push((apex, history));
+                    clusters.extend(cluster.map(|cluster| (apex, cluster)));
+                    zones.push((Arc::clone(&version), access));
+                    Some(version)
+                } else {
+                    not_ready.push((apex.clone(), access));
+                    None
+                }
+            }
+            _ => bail!(
+                "{}: give one of `file`, `secondary` and `kubernetes`",
+                context()
+            ),
         };
         if let Some(version) = version.filter(|_| !targets.is_empty()) {
             (peers.notifications).push(Notification::new(&version, targets));
         }
     }
-    let stage = (Authoritative::guarded(zones))
+    let mut stage = (Authoritative::guarded(zones))
         .and_then(|stage| stage.with_unavailable(unavailable))
+        .and_then(|stage| stage.with_not_ready(not_ready))
         .with_context(|| format!("stage `{name}`"))?;
+    for (apex, cluster) in clusters {
+        stage = (stage.with_cluster(apex, cluster))
+            .with_context(|| format!("stage `{name}`, zone `{apex}`"))?;
+    }
     let stage = (histories.into_iter()).fold(stage, |stage, (apex, history)| {
         stage.with_history(apex, history)
     });
     warn_undelegated(&stage);
     Ok(Stage::Authoritative(stage))
+}
+
+/// Adds to `peers` the cluster domain of the stage `name` written in `file`, if any.
+fn add_cluster(name: &str, file: &AuthoritativeFile, peers: &mut Peers) -> anyhow::Result<()> {
+    let generated = (file.zones.iter()).filter_map(|zone| {
+        let kubernetes = zone.kubernetes.as_ref()?;
+        Some((&zone.name.0, kubernetes, !zone.transfer.is_empty()))
+    });
+    let Some(domain) = cluster(name, generated)? else {
+        return Ok(());
+    };
+    if let Some(other) = &peers.cluster {
+        bail!(
+            "stage `{name}`: cluster domain `{}`, after `{}` of another stage: one a process (D227)",
+            domain.settings.zone,
+            other.settings.zone
+        );
+    }
+    peers.cluster = Some(domain);
+    Ok(())
 }
 
 /// The servers `zone` notifies, their keys from `keys`.
@@ -623,13 +677,16 @@ mod tests {
         let cases = [
             (
                 "file: x.zone, secondary: {primaries: [{address: '192.0.2.53'}]}",
-                "give one of `file` and `secondary`",
+                "give one of `file`, `secondary` and `kubernetes`",
             ),
             (
                 "secondary: {primaries: [{address: '192.0.2.53'}]}, update: [{networks: ['192.0.2.0/24']}]",
                 "stage `zones`, zone `example.`: a secondary zone takes no `update`",
             ),
-            ("transfer: []", "give one of `file` and `secondary`"),
+            (
+                "transfer: []",
+                "give one of `file`, `secondary` and `kubernetes`",
+            ),
             ("secondary: {primaries: []}", "`primaries` is empty"),
             (
                 "secondary: {primaries: [{address: primary.example}]}",
@@ -662,6 +719,162 @@ mod tests {
         let many = vec!["{address: '192.0.2.53'}"; MAX_PRIMARIES + 1].join(", ");
         let many = error(&format!("secondary: {{primaries: [{many}]}}"));
         assert!(many.contains(&format!("over {MAX_PRIMARIES}")), "{many}");
+    }
+
+    /// A configuration connected to Kubernetes, of an authoritative stage of `zones`.
+    fn kubernetes_text(zones: &str) -> String {
+        format!(
+            "kubernetes: {{}}\nlisten: ['127.0.0.1:53']\npipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n{zones}"
+        )
+    }
+
+    /// `text` read, its files none.
+    fn read_text(text: &str) -> anyhow::Result<crate::config::Config> {
+        crate::config::read(
+            text,
+            env,
+            (&Pipeline::default(), None),
+            &mut Store::default(),
+        )
+    }
+
+    /// D227: a `kubernetes` zone and its reverse zones make the cluster domain, held without a version until the
+    /// source builds one.
+    #[test]
+    fn kubernetes_zones_are_read() {
+        let written = "      - {name: cluster.local, kubernetes: {ttl: 5, namespaces: [default], labels: {app: web}, ns_service: {namespace: kube-system, name: kube-dns}, pods: disabled, startup_timeout_ms: 0, bounds: {services: 10}}, transfer: [{networks: ['192.0.2.0/24']}]}\n      - {name: 96.10.in-addr.arpa, kubernetes: {reverse_of: cluster.local}}\n";
+        let config = read_text(&kubernetes_text(written)).unwrap();
+        let zone: Name<'static> = "cluster.local".parse().unwrap();
+        let mut settings = dedens_kubernetes::Settings::new(zone.clone());
+        settings.reverse = vec!["96.10.in-addr.arpa".parse().unwrap()];
+        settings.ttl = dedens_kubernetes::ZoneTtl::new(5).unwrap();
+        settings.namespaces =
+            dedens_kubernetes::Namespaces::Listed(["default".parse().unwrap()].into());
+        settings.labels = dedens_kubernetes::Selector::new([("app", "web")]).unwrap();
+        settings.ns_service = Some(dedens_kubernetes::ServiceKey {
+            namespace: "kube-system".parse().unwrap(),
+            name: "kube-dns".parse().unwrap(),
+        });
+        settings.bounds.services = 10;
+        let expected = crate::kubernetes::ClusterDomain {
+            settings,
+            pods: dedens_server::Pods::Disabled,
+            startup_timeout: None,
+            history: [zone].into(),
+        };
+        assert_eq!(config.peers.cluster, Some(expected));
+        assert_eq!(config.zones, ["96.10.in-addr.arpa.", "cluster.local."]);
+        let [Stage::Authoritative(stage)] = config.pipeline.stages() else {
+            panic!("{:?}", config.pipeline.stages());
+        };
+        let Some(Authority::Unavailable(access)) =
+            stage.access(&"www.cluster.local.".parse().unwrap())
+        else {
+            panic!("without a version");
+        };
+        let from = "192.0.2.7".parse().unwrap();
+        assert!(access.permits(Action::Transfer, from, None));
+        // The defaults: every namespace, pods answered, 5 s for the lists.
+        let config = read_text(&kubernetes_text(
+            "      - {name: cluster.local, kubernetes: {}}\n",
+        ))
+        .unwrap();
+        let Some(cluster) = config.peers.cluster else {
+            panic!("no cluster domain");
+        };
+        assert_eq!(
+            cluster.settings,
+            dedens_kubernetes::Settings::new("cluster.local".parse().unwrap())
+        );
+        assert_eq!(cluster.pods, dedens_server::Pods::Insecure);
+        assert_eq!(
+            cluster.startup_timeout,
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert!(cluster.history.is_empty());
+    }
+
+    /// D227: the settings of a `kubernetes` zone and of its reverse zones are checked.
+    #[test]
+    fn kubernetes_zones_are_checked() {
+        let error = |zones: &str| format!("{:#}", read_text(&kubernetes_text(zones)).unwrap_err());
+        let cluster = |settings: &str| {
+            format!("      - {{name: cluster.local, kubernetes: {{{settings}}}}}\n")
+        };
+        let reverse = |apex: &str, settings: &str| {
+            format!("      - {{name: {apex}, kubernetes: {{{settings}}}}}\n")
+        };
+        let cases = [
+            (cluster("ttl: 3601"), "`ttl`: 3601 is over 3600 s"),
+            (
+                cluster("namespaces: [default], namespace_labels: {team: dns}"),
+                "give one of `namespaces` and `namespace_labels`",
+            ),
+            (cluster("namespaces: []"), "`namespaces` is empty"),
+            (cluster("namespaces: [Default]"), "`namespaces`: `Default`"),
+            (cluster("namespace_labels: {'-': x}"), "`namespace_labels`"),
+            (cluster("labels: {'-': x}"), "`labels`"),
+            (
+                cluster("ns_service: {namespace: kube-system, name: Kube}"),
+                "`ns_service`: `Kube`",
+            ),
+            (
+                cluster("bounds: {services: 0}"),
+                "`bounds`: `services` is 0, out of 1 to",
+            ),
+            (
+                cluster("bounds: {records: 100000000}"),
+                "`bounds`: `records` is 100000000, out of 1 to",
+            ),
+            (
+                cluster("startup_timeout_ms: 300001"),
+                "`startup_timeout_ms`: 300001 is over 300000",
+            ),
+            (cluster("pods: verified"), "unknown variant `verified`"),
+            (cluster("debounce: {}"), "unknown field `debounce`"),
+            (
+                format!("{}{}", cluster(""), reverse("10.in-addr.arpa", "reverse_of: cluster.local, ttl: 5")),
+                "zone `10.in-addr.arpa.`: `kubernetes`: a reverse zone takes only `reverse_of`",
+            ),
+            (
+                format!("{}{}", cluster(""), reverse("10.in-addr.arpa", "reverse_of: other.local")),
+                "`reverse_of: other.local.` is no `kubernetes` zone of the stage",
+            ),
+            (
+                reverse("10.in-addr.arpa", "reverse_of: cluster.local"),
+                "`reverse_of: cluster.local.` is no `kubernetes` zone of the stage",
+            ),
+            (
+                format!("{}{}", cluster(""), reverse("example", "reverse_of: cluster.local")),
+                "reverse zone example. is under neither in-addr.arpa nor ip6.arpa",
+            ),
+            (
+                format!("{}{}", cluster(""), reverse("other.local", "")),
+                "two cluster domains, `cluster.local.` and `other.local.`",
+            ),
+            (
+                "      - {name: cluster.local, kubernetes: {}, update: [{networks: ['192.0.2.0/24']}]}\n"
+                    .to_owned(),
+                "zone `cluster.local.`: a `kubernetes` zone takes no `update`",
+            ),
+            (
+                "      - {name: cluster.local, kubernetes: {}, file: x.zone}\n".to_owned(),
+                "give one of `file`, `secondary` and `kubernetes`",
+            ),
+        ];
+        for (zones, expected) in cases {
+            assert!(
+                error(&zones).contains(expected),
+                "{zones}: {}",
+                error(&zones)
+            );
+        }
+        let unconnected = kubernetes_text(&cluster("")).replace("kubernetes: {}\nlisten", "listen");
+        let unconnected = format!("{:#}", read_text(&unconnected).unwrap_err());
+        assert!(
+            unconnected.contains("the `kubernetes` section says where the API server is"),
+            "{unconnected}"
+        );
     }
 
     /// D217: a zone's `notify_to` targets are read with their keys, its version notified to them; a zone without

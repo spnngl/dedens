@@ -145,12 +145,25 @@
 //!         secondary:
 //!           primaries:               # asked in order; port 53 unless written
 //!             - {address: "192.0.2.53", key: secondary}
+//!       - name: cluster.local        # the cluster domain, built from the API server of `kubernetes` (D227); one a
+//!         kubernetes:                # process, SERVFAIL with EDE 14 until the Services list
+//!           ttl: 30                  # of every record, up to 3600
+//!           namespaces: [default]    # or `namespace_labels: {team: dns}`; default: every namespace
+//!           labels: {app: web}       # of the Services and EndpointSlices mirrored; default: every one
+//!           ns_service: {namespace: kube-system, name: kube-dns}  # its cluster IPs answer ns.dns.<zone>
+//!           pods: insecure           # <address>.<namespace>.pod.<zone> answers (D224), or `disabled`
+//!           startup_timeout_ms: 5000 # the first version waits for the three lists up to this; 0: for ever
+//!           bounds: {services: 10000}  # and slices, namespaces, endpoints, records, records_per_service:
+//!                                    # each at most its default (D115)
+//!       - name: 96.10.in-addr.arpa   # a reverse zone of the cluster domain, in its stage: the PTR records of
+//!         kubernetes: {reverse_of: cluster.local}   # its addresses
 //!   cache: {type: cache}
 //!   root: {type: recurse}
 //! ```
 
 mod access;
 mod authoritative;
+mod cluster;
 #[cfg_attr(
     not(feature = "dnscrypt"),
     expect(
@@ -393,6 +406,29 @@ impl File {
     }
 }
 
+/// Refuses `peers` with a secondary zone in two stages, each keeping its files in a directory of its apex (D215), or
+/// with a cluster domain while the file has no `kubernetes` section, `connected` false.
+fn check_peers(peers: &Peers, connected: bool) -> anyhow::Result<()> {
+    let mut apexes: Vec<_> = (peers.secondaries.iter())
+        .map(|secondary| &secondary.apex)
+        .collect();
+    apexes.sort_unstable();
+    if let Some([apex, _]) = apexes
+        .windows(2)
+        .find(|pair| matches!(pair, [a, b] if a == b))
+    {
+        bail!("secondary zone `{apex}` is in two stages");
+    }
+    if let Some(cluster) = &peers.cluster {
+        ensure!(
+            connected,
+            "zone `{}` has `kubernetes` settings: the `kubernetes` section says where the API server is",
+            cluster.settings.zone
+        );
+    }
+    Ok(())
+}
+
 /// [`read`] of `file`, the lists it reads taken from `store`, and put there.
 fn build(
     file: File,
@@ -444,17 +480,7 @@ fn build(
         &mut downloads,
         (store, &mut peers),
     )?;
-    // Each keeps its files in a directory of its apex (D215).
-    let mut apexes: Vec<_> = (peers.secondaries.iter())
-        .map(|secondary| &secondary.apex)
-        .collect();
-    apexes.sort_unstable();
-    if let Some([apex, _]) = apexes
-        .windows(2)
-        .find(|pair| matches!(pair, [a, b] if a == b))
-    {
-        bail!("secondary zone `{apex}` is in two stages");
-    }
+    check_peers(&peers, file.kubernetes.is_some())?;
     // Answers kept across a reload carry the verdict of the validator that made them, AD included: another
     // validator, or none, does not stand behind them (D77).
     flush(&mut built, previous)?;
