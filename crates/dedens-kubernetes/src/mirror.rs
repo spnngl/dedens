@@ -179,8 +179,27 @@ impl Space {
     }
 }
 
-/// What a resource's bound did, and whether a list of it was replaced: what [`Mirror::wants_relist`] and
-/// [`Mirror::synced`] say.
+/// A flag for each of the three resources: which [`Mirror::listed`], which [`Mirror::relists`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Resources {
+    /// The Services'.
+    pub services: bool,
+    /// The `EndpointSlices`'.
+    pub slices: bool,
+    /// The Namespaces'.
+    pub namespaces: bool,
+}
+
+impl Resources {
+    /// Whether the three are set.
+    #[must_use]
+    pub const fn all(self) -> bool {
+        self.services && self.slices && self.namespaces
+    }
+}
+
+/// What a resource's bound did, and whether a list of it was replaced: what [`Mirror::relists`] and
+/// [`Mirror::listed`] say.
 #[derive(Debug, Clone, Copy, Default)]
 struct Room {
     /// Whether a list of the resource was ever replaced.
@@ -284,22 +303,37 @@ impl Mirror {
         self.hits
     }
 
-    /// Whether each of the three lists was replaced ([`replace`](Self::replace)) at least once: the mirror is built
-    /// from the whole cluster, what step 08's readiness waits for.
+    /// The resources whose list was replaced ([`replace`](Self::replace)) at least once.
     #[must_use]
-    pub const fn synced(&self) -> bool {
+    pub const fn listed(&self) -> Resources {
         let rooms = &self.rooms;
-        rooms.services.listed && rooms.slices.listed && rooms.namespaces.listed
+        Resources {
+            services: rooms.services.listed,
+            slices: rooms.slices.listed,
+            namespaces: rooms.namespaces.listed,
+        }
     }
 
-    /// Whether a relist (a list [`replace`](Self::replace)d) would bring back keys a bound left out: a key went while
-    /// one was left out, so that the room it freed may fit it. Sticky: [`replace`](Self::replace) of the resource
-    /// clears it. Otherwise a key left out stays out until it is modified or the watch relists, which kube-rs does
-    /// only on an error: step 08 restarts the watches on it. A relist admits the keys in the API's order, not by age.
+    /// Whether each of the three lists was replaced at least once: the mirror is built from the whole cluster, what
+    /// the readiness of the `kubernetes` source waits for (D227).
     #[must_use]
-    pub const fn wants_relist(&self) -> bool {
+    pub const fn synced(&self) -> bool {
+        self.listed().all()
+    }
+
+    /// The resources a relist (a list [`replace`](Self::replace)d) would bring back keys of that a bound left out: a
+    /// key went while one was left out, so that the room it freed may fit it. Sticky: [`replace`](Self::replace) of
+    /// the resource clears it. Otherwise a key left out stays out until it is modified or the watch relists, which
+    /// kube-rs does only on an error: the `kubernetes` source restarts the watch of each (D227). A relist admits the
+    /// keys in the API's order, not by age.
+    #[must_use]
+    pub const fn relists(&self) -> Resources {
         let rooms = &self.rooms;
-        rooms.services.freed || rooms.slices.freed || rooms.namespaces.freed
+        Resources {
+            services: rooms.services.freed,
+            slices: rooms.slices.freed,
+            namespaces: rooms.namespaces.freed,
+        }
     }
 
     /// The endpoints and ports the slices held dropped (D223, [`EndpointSlice::dropped`]), by check: a gauge, 0

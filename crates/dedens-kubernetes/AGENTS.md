@@ -24,7 +24,7 @@ sans-IO; the kube-rs client over them is `dedensd`'s `kubernetes` module (D226),
   with its captures as seeds in `justfile` and `fuzz/src/smoke.rs`.
 - `Mirror` (D225) is what steps 07 and 08 drive: 07 turns kube-rs `watcher::Event`s into `Event` and `List`, 08
   debounces (`Settings::debounce`, `Debounce::pause` between builds) and calls `Mirror::build` only after `apply` or
-  `replace` returned true, restarting the watches when `wants_relist` is true, at most once a resource a minute, with
+  `replace` returned true, restarting the watch of each resource `relists` names, at most once a resource a minute, with
   backoff (churn at a bound would else relist up to 100 000 objects per removal), and starting its serial from
   max(clock, last served + 1) when it keeps a version across restarts, else waiting 1 s (`next_serial` knows only the
   clock; that covers a restart within the second alone: a clock stepped back with no kept serial is unguarded, unless
