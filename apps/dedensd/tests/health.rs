@@ -14,7 +14,7 @@ fn configured(listen: &str) -> String {
 }
 
 /// The address `server` answers probes on, as it logged it.
-fn health(server: &mut Server) -> SocketAddr {
+pub(crate) fn health(server: &mut Server) -> SocketAddr {
     let bound = server
         .event("answering health probes")
         .expect("the health listener bound");
@@ -23,7 +23,7 @@ fn health(server: &mut Server) -> SocketAddr {
 }
 
 /// The response to `head`, whole: the server closes the connection after it.
-fn probe(health: SocketAddr, head: &[u8]) -> String {
+pub(crate) fn probe(health: SocketAddr, head: &[u8]) -> String {
     let mut stream = TcpStream::connect(health).expect("connected");
     stream.write_all(head).expect("sent");
     let mut response = String::new();
