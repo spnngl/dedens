@@ -1,0 +1,21 @@
+# deploy/kubernetes/config.yaml's, but the reverse zones: kubeadm's Corefile's `in-addr.arpa ip6.arpa`, as in the
+# offline comparison (`apps/dedensd/tests/kubernetes.rs`), so that every PTR question CoreDNS was asked is dedensd's.
+listen: ["0.0.0.0:1053", "[::]:1053"]
+health: "0.0.0.0:8053"
+threads: 2
+access: {allow: ["0.0.0.0/0", "::/0"]}
+kubernetes: {}
+pipeline: [zones]
+stages:
+  zones:
+    type: authoritative
+    zones:
+      - name: cluster.local
+        kubernetes:
+          ns_service: {namespace: dedensd, name: dedensd}
+      - name: in-addr.arpa
+        kubernetes:
+          reverse_of: cluster.local
+      - name: ip6.arpa
+        kubernetes:
+          reverse_of: cluster.local

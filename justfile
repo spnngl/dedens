@@ -728,6 +728,25 @@ kind-capture:
     cargo build -q -p dedens
     KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}" DEDENS=target/debug/dedens bash testdata/kubernetes/capture.sh
 
+# `dedensd` of `just image`, deployed by deploy/kubernetes/ through testdata/kubernetes/golden/, and the static
+# `dedens` of the Containerfile asking from the node; the answers in target/kind/golden/, a cluster asked once.
+# Outside the gate; deep.yml's `kind` job.
+# Ask CoreDNS and dedensd the captures' questions on the cluster `kind-up` made, and compare their answers (D229).
+kind-golden:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export KIND_EXPERIMENTAL_PROVIDER={{ container }} KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}"
+    {{ just_executable() }} image
+    {{ container }} build -f Containerfile --target binaries -t localhost/dedens-binaries .
+    id="$({{ container }} create localhost/dedens-binaries /dedens)"
+    {{ container }} cp "$id:/dedens" target/kind/dedens
+    {{ container }} rm "$id" > /dev/null
+    rm -f target/kind/dedensd.tar
+    {{ container }} save -o target/kind/dedensd.tar localhost/dedensd:latest
+    {{ kind }} load image-archive target/kind/dedensd.tar --name dedens
+    CONTAINER={{ container }} DEDENS=target/kind/dedens bash testdata/kubernetes/golden.sh target/kind/golden
+    cargo run -q -p dedens-testkit --features kubernetes --example kind_golden -- target/kind/golden
+
 # Delete the cluster of `kind-up`.
 kind-down:
     KIND_EXPERIMENTAL_PROVIDER={{ container }} KUBECONFIG="$(pwd)/{{ kind_kubeconfig }}" {{ kind }} delete cluster --name dedens

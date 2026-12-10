@@ -536,3 +536,42 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   raw status); `kubectl proxy` or a port-forward (no UDP); a client pod asking CoreDNS from inside (a workload of ours
   in the cluster, and `dedens` in an image); one Corefile for both minors (kubeadm's changes with the version); a
   cluster of several nodes (nothing the server reads changes).
+
+- D229 (builds on D103, D220, D221, D224, D225, D227) `dedensd` answers each question CoreDNS was asked as CoreDNS
+  answered it, but for the differences listed below, each with its reason: checked offline in the gate and on kind
+  clusters outside it. `dedens-testkit::kubernetes::golden` reads an answer from `dedens`'s text (a capture) or a
+  `Message` into an `Answer` (question, code, AA, Extended DNS Errors, the three sections without OPT) and compares
+  two after normalizing: each section's records in the order of their text (RFC 2181 §5: an RRset has no order) and
+  the SOA serial 0 (each server's own, D225); ID, other flags, EDNS size, padding and cookies are not compared. TTLs
+  are (30 s both sides, D221). A difference is by part (code, answer, authority, additional); `KNOWN` lists the parts
+  each differing capture shows, per run, and a listed part that no longer differs fails as an unlisted one does.
+  - Offline (`apps/dedensd/tests/kubernetes.rs`, in `just check`): for each captured minor, `dedensd` beside the
+    replayed API server of D227's tests on the minor's lists, configured as kubeadm's Corefile (`cluster.local`,
+    `in-addr.arpa`, `ip6.arpa`, `ns_service` kube-dns), is asked every question of `coredns/`; then each resource's
+    captured watch is replayed and, past the debounce bound (D225), the `after-` questions asked.
+  - Live (deep.yml's `kind`, informational as D103): on a pull request changing the Kubernetes code, manifests, test
+    data or comparison, and weekly (the scheduled run has no other job), a cluster of each minor by `just kind-up`;
+    `just kind-golden` builds `just image` and the Containerfile's static `dedens`, loads the image (`kind load
+    image-archive`, docker or podman), applies `objects.yaml` and `deploy/kubernetes/` by the kustomization
+    `testdata/kubernetes/golden/` (the image built, `imagePullPolicy: Never`, the ConfigMap's reverse zones those of
+    kubeadm's Corefile, as offline), and asks both servers' Services from the node, back to back, the same questions and
+    changes as `capture.sh` (both source `testdata/kubernetes/cluster.sh`); the example `kind_golden` compares.
+    Every `kubectl` call names the context `kind-dedens`.
+  - The differences (both runs unless said):
+    - `_tcp.<svc>` SRV: NOERROR, an empty non-terminal (RFC 8020 §2); CoreDNS NXDOMAIN.
+    - The apex NS: `ns.dns.<zone>`, the SOA's MNAME (D221); CoreDNS names its own Service. Live only, `ns.dns.<zone>`
+      A: `dedensd`'s own Service's addresses; CoreDNS's, kube-dns's.
+    - ExternalName A and AAAA: the CNAME alone, an authority not chasing a target outside its zones (RFC 1034
+      §4.3.2); CoreDNS asks its upstream for the target.
+    - A Service with an FQDN EndpointSlice: its addresses alone (D221); CoreDNS adds the CNAME beside them, which RFC
+      1034 §3.6.2 forbids.
+    - SOA at `<ns>.svc` of no namespace: NXDOMAIN whatever the type (D224); CoreDNS NODATA.
+    - A name outside the cluster's zones: REFUSED, `dedensd` serving those zones alone; CoreDNS forwards.
+    - Pod names (D224): a name below `<addr>.<ns>.pod` NXDOMAIN (CoreDNS answers its second label's address); ANY the
+      address (RFC 8482 §4.2; CoreDNS NODATA); SRV NODATA (CoreDNS answers one, port 0).
+    - PTR of a pod address with no record in a reverse zone served: the zone's NXDOMAIN, AA and SOA (RFC 2308 §2.1);
+      CoreDNS falls through to its upstream (kubeadm's `fallthrough in-addr.arpa ip6.arpa`), no AA.
+  - Rejected: comparing in shell (`dig +short` loses the code, sections and flags); a golden file of `dedensd`'s own
+    answers (it would agree with itself, not with CoreDNS); `dedens` on the host through NodePorts (a port mapping per
+    server in `kind.yaml`, and the manifests' Service patched); a client pod (a workload of ours in the cluster, and
+    `dedens` in an image); the live job in the gate (minutes of image build and cluster, a network to pull from).

@@ -7,14 +7,18 @@ name: deep
 # the runner, and fails over one (`just sim-time`, D164, D172); `careful` runs the tests on a checked standard
 # library under AddressSanitizer, a job per package (`just careful address`, D144); `kani` runs the Kani proofs of
 # under a minute each (`just kani-fast`, D145), the rest weekly in `kani.yml`; `verus` runs Verus's proofs of
-# dedens-proto and dedens-dnssec (`just verus`, D180).
+# dedens-proto and dedens-dnssec (`just verus`, D180); `kind` asks CoreDNS and dedensd the same questions on a kind
+# cluster of each Kubernetes minor of testdata/kubernetes/ and compares their answers (`just kind-golden`, D229), on a
+# pull request changing what it checks and weekly, the only job of the scheduled run.
 on:
   pull_request:
+  schedule:
+    - cron: "0 5 * * 3"
 
-# A new push cancels the running check.
+# A new push to a pull request cancels its running check; a scheduled run finishes.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Each job grants only what it needs.
 permissions: {}
@@ -26,6 +30,7 @@ env:
 
 jobs:
   loom:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -44,6 +49,7 @@ jobs:
           workspaces: . -> target/loom
       - run: just loom
   kani:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -63,6 +69,7 @@ jobs:
       - run: just kani-install
       - run: just kani-fast
   verus:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -80,6 +87,7 @@ jobs:
   # One sim job per family, a module of crates/dedens-sim/tests/tests.rs: all of them in one job outlast 30 minutes on a
   # slow runner.
   scenarios:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -129,6 +137,7 @@ jobs:
         env:
           TEST: ${{ matrix.test }}
   sim-time:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -149,6 +158,7 @@ jobs:
           DEDENS_SIM_TIME_SCALE: "7"
   # One careful job per package: the workspace's tests under AddressSanitizer outlast any one job.
   packages:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -194,3 +204,73 @@ jobs:
       - run: just careful address "$PACKAGE"
         env:
           PACKAGE: ${{ matrix.package }}
+  # Whether the pull request changes what `kind` checks: the Kubernetes code, manifests, test data and comparison.
+  kubernetes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.changed.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # The diff starts where the branch left its base.
+          fetch-depth: 0
+      - id: changed
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [[ "$EVENT" != pull_request ]] || ! git diff --quiet "origin/$BASE_REF...HEAD" -- \
+              crates/dedens-kubernetes apps/dedensd/src/kubernetes deploy/kubernetes testdata/kubernetes \
+              crates/dedens-testkit/src/kubernetes crates/dedens-testkit/examples/kind_golden.rs \
+              .github/workflows/deep.yml; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+  kind:
+    needs: kubernetes
+    if: needs.kubernetes.outputs.changed == 'true'
+    runs-on: ubuntu-26.04
+    # `just image` builds the release binaries, uncached: most of it.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        minor: ["1.35", "1.37"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          # renovate: datasource=github-releases depName=casey/just
+          just-version: "1.59.0"
+      # The stable toolchain alone: the comparison is an example of dedens-testkit.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kind
+          save-if: ${{ strategy.job-index == 0 }}
+      # The justfile's kind release, checked against its published digest; `kind-up` checks the version.
+      - shell: bash
+        run: |
+          version="$(just --evaluate kind_version)"
+          cd "$RUNNER_TEMP"
+          url="https://github.com/kubernetes-sigs/kind/releases/download/$version/kind-linux-amd64"
+          curl -fsSLO "$url"
+          curl -fsSLO "$url.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          chmod +x kind-linux-amd64
+          echo "DEDENS_KIND=$RUNNER_TEMP/kind-linux-amd64" >> "$GITHUB_ENV"
+      - run: just kind-up "$MINOR"
+        env:
+          MINOR: ${{ matrix.minor }}
+      - run: just kind-golden

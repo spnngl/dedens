@@ -11,6 +11,9 @@ and the cluster, once captured, is deleted. `dedens_testkit::kubernetes` reads t
 | [`kind.yaml`](kind.yaml) | the cluster: one control-plane node, dual-stack, the node's port 30053 published on the host's loopback |
 | [`objects.yaml`](objects.yaml) | the namespaces, workloads, Services and EndpointSlices, a comment each saying what it shows |
 | [`capture.sh`](capture.sh) | the capture, from the cluster `kind-up` made; the header says what it writes |
+| [`cluster.sh`](cluster.sh) | what `capture.sh` and `golden.sh` both do to the cluster and ask of it, sourced by both |
+| [`golden.sh`](golden.sh) | `just kind-golden`'s questions to CoreDNS and `dedensd` on one cluster, compared by D229 |
+| [`golden/`](golden/) | `deploy/kubernetes/` as `golden.sh` applies it: the image built, kubeadm's reverse zones |
 | `<minor>/api/` | the API server's responses, bytes beside their request |
 | `<minor>/coredns/` | CoreDNS's answers, its Corefile and its image |
 
@@ -71,3 +74,11 @@ ready: NXDOMAIN on docker, NODATA in one capture on podman, from the same CoreDN
 the pod-name forms of D224 (`pod-name-mapped`, `pod-name-unknown.{ANY,SRV}`, `pod-name-endpoint`,
 `pod-name-no-address`, `pod`, `pod-namespace`, `nothing.svc.SOA`), podman's. A
 changed shape is a change of kind, of Kubernetes or of CoreDNS, and the reason for a new decision (D220).
+
+## Golden answers
+
+`dedensd` is asked every question of `coredns/` and compared with CoreDNS's answer (D229): offline in
+`apps/dedensd/tests/kubernetes.rs`, on the captures; live by `just kind-golden` after `just kind-up`, which deploys
+`dedensd` by `deploy/kubernetes/` beside CoreDNS and asks both the questions of `cluster.sh` from the node, into
+`target/kind/golden/{coredns,dedensd}/` (deep.yml's `kind` job). `KNOWN` in `dedens_testkit::kubernetes::golden` lists
+the answers that differ, by part, each with its reason.
