@@ -3824,9 +3824,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     holds what the records read alone (ready endpoints' first address and hostname, named ports), so a slice change
     that keeps them is plain equality; the Service of `ns_service` is held whatever the namespace filter (its
     addresses are the NS's), published only where the filter admits it. `Mirror::synced` is true once the three lists
-    came (step 08's Readiness). A bound that left keys out keeps them out until a relist: `Mirror::wants_relist` is
-    true, sticky, once a key is removed while a mirror bound left keys out since the resource's last `replace`, which
-    clears it; step 08 restarts the watch on it, the relist bringing back what the freed room fits (in API order, not
+    came (step 08's Readiness), `Mirror::listed` says which did. A bound that left keys out keeps them out until a
+    relist: `Mirror::relists` names the resource, sticky, once a key of it is removed while a mirror bound left keys
+    out since the resource's last `replace`, which clears it; step 08 restarts the watch of each it names, the relist bringing back what the freed room fits (in API order, not
     by age), and rate-limits those restarts: at most one a resource a minute, with backoff, so that churn at a bound
     does not become a LIST of up to 100 000 objects per removal.
     `Mirror::dropped` sums the slices' `EndpointSlice::dropped` held, by `Invalid`: a gauge, as D223 asks.
@@ -3894,7 +3894,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (D224), a name outside the zone, the apex NS, an empty non-terminal (NOERROR by RFC 8020, NXDOMAIN from CoreDNS), and CoreDNS's FQDN CNAME;
     the watch events applied one by one against their result listed at once, and the answers after them, each event's
     `apply` true exactly when the records changed; each bound; each filter; `ns_service` whatever the filter; the PTR
-    of an address two Services' endpoints share, and the bound of an address's PTR targets; `wants_relist`; the
+    of an address two Services' endpoints share, and the bound of an address's PTR targets; `relists`; the
     debounce pause; the reverse zones and the pause validated; the TTLs; the serial. Not done: D224's `Cluster` on the
     generated zone (step 08).
   - Rejected: incremental versions (`Zone::apply`, above); the mirror applying `labels` itself (the API selects, and

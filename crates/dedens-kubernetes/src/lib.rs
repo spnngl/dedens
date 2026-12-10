@@ -13,7 +13,7 @@ mod object;
 mod settings;
 
 pub use build::{BuildError, LeftOut, Version, next_serial};
-pub use mirror::{Change, Counts, Event, Hits, List, Mirror};
+pub use mirror::{Change, Counts, Event, Hits, List, Mirror, Resources};
 pub use object::{
     Endpoint, EndpointPort, EndpointSlice, Endpoints, Invalid, Items, Label, LabelError, Namespace,
     Protocol, Refusal, Service, ServiceKind, ServicePort,

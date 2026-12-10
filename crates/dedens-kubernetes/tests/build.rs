@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dedens_kubernetes::{
     Bounds, Change, Debounce, EndpointSlice, Event, Invalid, List, Mirror, Namespace, Namespaces,
-    Selector, Service, ServiceKey, Settings, SettingsError, Version, next_serial,
+    Resources, Selector, Service, ServiceKey, Settings, SettingsError, Version, next_serial,
 };
 use dedens_proto::{Name, Question, Rcode, Record, RecordType, Serial};
 use dedens_testkit::kubernetes::coredns;
@@ -1109,9 +1109,16 @@ fn d225_a_key_gone_where_a_bound_left_keys_out_wants_a_relist() {
     mirror.replace(List::Services(items("services")));
     mirror.replace(List::Slices(items("endpointslices")));
     assert!(!mirror.synced());
+    let two = Resources {
+        services: true,
+        slices: true,
+        namespaces: false,
+    };
+    assert_eq!(mirror.listed(), two);
     mirror.replace(List::Namespaces(items("namespaces")));
     assert!(mirror.synced());
-    assert!(!mirror.wants_relist());
+    let none = Resources::default();
+    assert_eq!(mirror.relists(), none);
 
     let services: Vec<Service> = items("services");
     let slices: Vec<EndpointSlice> = items("endpointslices");
@@ -1119,32 +1126,45 @@ fn d225_a_key_gone_where_a_bound_left_keys_out_wants_a_relist() {
     // A key left out going frees no room.
     let last = services.last().expect("Services").clone();
     mirror.apply(Event::Service(Change::Deleted(last)));
-    assert!(!mirror.wants_relist());
+    assert_eq!(mirror.relists(), none);
     // One held does, sticky, until the resource's list is replaced.
     mirror.apply(Event::Service(Change::Deleted(services[0].clone())));
-    assert!(mirror.wants_relist());
+    let services_only = Resources {
+        services: true,
+        ..Resources::default()
+    };
+    assert_eq!(mirror.relists(), services_only);
     mirror.apply(Event::Service(Change::Applied(services[0].clone())));
-    assert!(mirror.wants_relist());
+    assert_eq!(mirror.relists(), services_only);
     // A second one held keeps it so.
     mirror.apply(Event::Service(Change::Deleted(services[1].clone())));
-    assert!(mirror.wants_relist());
+    assert_eq!(mirror.relists(), services_only);
     mirror.replace(List::Services(services.clone()));
-    assert!(!mirror.wants_relist());
+    assert_eq!(mirror.relists(), none);
 
     mirror.apply(Event::Slice(Change::Deleted(slices[0].clone())));
-    assert!(mirror.wants_relist());
+    let slices_only = Resources {
+        slices: true,
+        ..Resources::default()
+    };
+    assert_eq!(mirror.relists(), slices_only);
     mirror.replace(List::Slices(slices));
-    assert!(!mirror.wants_relist());
+    assert_eq!(mirror.relists(), none);
 
     mirror.apply(Event::Namespace(Change::Deleted(namespaces[0].clone())));
-    assert!(mirror.wants_relist());
+    let namespaces_only = Resources {
+        namespaces: true,
+        ..Resources::default()
+    };
+    assert_eq!(mirror.relists(), namespaces_only);
+    assert!(!namespaces_only.all());
     mirror.replace(List::Namespaces(namespaces));
-    assert!(!mirror.wants_relist());
+    assert_eq!(mirror.relists(), none);
 
     // No bound hit, no room to want.
     let mut mirror = listed(self::settings());
     mirror.apply(Event::Service(Change::Deleted(services[0].clone())));
-    assert!(!mirror.wants_relist());
+    assert_eq!(mirror.relists(), none);
 }
 
 /// Builds wait a second, or as long as the last took, after each other: they never queue.
