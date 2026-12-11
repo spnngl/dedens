@@ -77,13 +77,32 @@ struct Part {
     pointers: Vec<(IpAddr, Name<'static>, bool)>,
 }
 
-/// The PTR targets of an address.
+/// The PTR targets of an address, each set a sorted `Vec`: an address has one target or a few (the API gives each
+/// Service its own addresses), and a `BTreeSet` of one takes a node of eleven, 30 MB more at 50 000 Services. A full
+/// build adds the endpoints in the order of their Services, at the end.
 #[derive(Debug, Clone, Default)]
 struct Claims {
     /// Of a Service: its key and name.
-    services: BTreeSet<(Label, Label, Name<'static>)>,
+    services: Vec<(Label, Label, Name<'static>)>,
     /// Of an endpoint: its Service's place in the order of the bounds, and its name.
-    endpoints: BTreeSet<(u64, Name<'static>)>,
+    endpoints: Vec<(u64, Name<'static>)>,
+}
+
+/// `item` added to the sorted `set` unless there; the first in room for one, where a `Vec` takes four.
+fn insert<T: Ord>(set: &mut Vec<T>, item: T) {
+    if let Err(at) = set.binary_search(&item) {
+        if set.is_empty() {
+            set.reserve_exact(1);
+        }
+        set.insert(at, item);
+    }
+}
+
+/// `item` taken from the sorted `set`.
+fn remove<T: Ord>(set: &mut Vec<T>, item: &T) {
+    if let Ok(at) = set.binary_search(item) {
+        set.remove(at);
+    }
 }
 
 impl Claims {
@@ -136,7 +155,7 @@ impl Index {
         let cost = built.cost();
         let Built {
             records,
-            pointers,
+            mut pointers,
             endpoints,
             names,
             ..
@@ -148,12 +167,15 @@ impl Index {
             self.unsettle(*address, bound, affected);
             let claims = self.claims.entry(*address).or_default();
             if *of_endpoint {
-                claims.endpoints.insert((seq, target.clone()));
+                insert(&mut claims.endpoints, (seq, target.clone()));
             } else {
                 let (namespace, name) = &key;
-                (claims.services).insert((namespace.clone(), name.clone(), target.clone()));
+                let service = (namespace.clone(), name.clone(), target.clone());
+                insert(&mut claims.services, service);
             }
         }
+        // Kept for the next version: one address takes a `Vec` of four.
+        pointers.shrink_to_fit();
         let part = Part {
             seq,
             cost,
@@ -182,11 +204,11 @@ impl Index {
             self.unsettle(address, bound, affected);
             if let Entry::Occupied(mut claims) = self.claims.entry(address) {
                 if of_endpoint {
-                    claims.get_mut().endpoints.remove(&(part.seq, target));
+                    remove(&mut claims.get_mut().endpoints, &(part.seq, target));
                 } else {
                     let (namespace, name) = key;
                     let service = (namespace.clone(), name.clone(), target);
-                    claims.get_mut().services.remove(&service);
+                    remove(&mut claims.get_mut().services, &service);
                 }
                 if claims.get().is_empty() {
                     claims.remove();
