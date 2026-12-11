@@ -61,9 +61,18 @@ pub(crate) struct Index {
 }
 
 /// What a Service of a version made.
-#[derive(Debug, Clone, Default)]
-struct Part {
-    /// Its key's place in the order of the bounds.
+#[derive(Debug, Clone)]
+enum Part {
+    /// Left out by `bounds.records_per_service`.
+    Oversized,
+    /// Its records.
+    Made(Made),
+}
+
+/// What a Service a version holds made.
+#[derive(Debug, Clone)]
+struct Made {
+    /// Its key's place in the order of the bounds, which its endpoints' claims hold.
     seq: u64,
     /// Its records and PTR targets.
     cost: usize,
@@ -71,8 +80,6 @@ struct Part {
     endpoints: usize,
     /// Its names too long.
     names: usize,
-    /// Whether it was left out by `bounds.records_per_service`.
-    oversized: bool,
     /// Its addresses, each with its PTR target and whether it is an endpoint's.
     pointers: Vec<(IpAddr, Name<'static>, bool)>,
 }
@@ -144,12 +151,7 @@ impl Index {
     ) -> Vec<Record<'static>> {
         if built.oversized {
             self.left_out.oversized += 1;
-            let part = Part {
-                seq,
-                oversized: true,
-                ..Part::default()
-            };
-            self.parts.insert(key, part);
+            self.parts.insert(key, Part::Oversized);
             return Vec::new();
         }
         let cost = built.cost();
@@ -176,27 +178,27 @@ impl Index {
         }
         // Kept for the next version: one address takes a `Vec` of four.
         pointers.shrink_to_fit();
-        let part = Part {
+        let made = Made {
             seq,
             cost,
             endpoints,
             names,
-            oversized: false,
             pointers,
         };
-        self.parts.insert(key, part);
+        self.parts.insert(key, Part::Made(made));
         records
     }
 
     /// The Service `key` taken out, its addresses added to `affected`.
     fn remove(&mut self, key: &Key, bound: usize, affected: &mut BTreeSet<IpAddr>) {
-        let Some(part) = self.parts.remove(key) else {
-            return;
+        let part = match self.parts.remove(key) {
+            None => return,
+            Some(Part::Oversized) => {
+                self.left_out.oversized -= 1;
+                return;
+            }
+            Some(Part::Made(part)) => part,
         };
-        if part.oversized {
-            self.left_out.oversized -= 1;
-            return;
-        }
         self.records -= part.cost;
         self.left_out.endpoints -= part.endpoints;
         self.left_out.names -= part.names;

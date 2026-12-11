@@ -15,7 +15,7 @@ use k8s_openapi::api::discovery::v1 as discovery;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-use crate::build::{BEFORE, api, events, items, selected_namespaces, settings};
+use crate::build::{BEFORE, api, apex, events, items, selected_namespaces, settings};
 use crate::util::Mapped;
 
 /// A mirror of `settings` holding the three lists, its Namespaces those `namespaces` gives.
@@ -62,19 +62,27 @@ fn checked(mirror: &mut Mirror, last: &mut Option<Next>, serial: Serial) -> bool
 }
 
 /// Every event of the watch captures, each applied and the next version built, is spliced from the last into the
-/// version a full build gives; the first version is built in full.
+/// version a full build gives; the first version is built in full. So again under a cluster domain long enough that
+/// the names of the SRV records are too long, counted out and in.
 #[test]
 fn d231_each_watch_event_splices_the_version_a_full_build_gives() {
-    let mut mirror = listed(settings(), items("namespaces"));
-    let mut last = None;
-    assert!(!checked(&mut mirror, &mut last, BEFORE));
-    let mut spliced = 0;
-    for (n, event) in (1..).zip(events()) {
-        mirror.apply(event);
-        let serial = Serial::new(BEFORE.get() + n);
-        spliced += usize::from(checked(&mut mirror, &mut last, serial));
+    let mut long_zone = settings();
+    // `_https._tcp.kubernetes.default.svc.` adds 35 bytes (`tests/build.rs`).
+    long_zone.zone = apex(225);
+    for (settings, long) in [(settings(), false), (long_zone, true)] {
+        let mut mirror = listed(settings, items("namespaces"));
+        let mut last = None;
+        assert!(!checked(&mut mirror, &mut last, BEFORE));
+        let mut spliced = 0;
+        for (n, event) in (1..).zip(events()) {
+            mirror.apply(event);
+            let serial = Serial::new(BEFORE.get() + n);
+            spliced += usize::from(checked(&mut mirror, &mut last, serial));
+        }
+        assert!(spliced > 5, "{spliced} versions spliced");
+        let names = last.map(|next| next.version.left_out.names);
+        assert_eq!(names.is_some_and(|names| names > 0), long, "{names:?}");
     }
-    assert!(spliced > 5, "{spliced} versions spliced");
 }
 
 /// A list replaced builds the next version in full, as a key left out by a bound may come back with it; so does a
@@ -100,6 +108,34 @@ fn d231_a_relist_or_a_service_left_out_builds_in_full() {
     for (n, event) in (2..).zip(events().into_iter().take(3)) {
         mirror.apply(event);
         assert!(!checked(&mut mirror, &mut last, Serial::new(n)));
+    }
+}
+
+/// At the least `bounds.records` that leaves no Service out, a slice's address changed and changed back is spliced
+/// each time: a splice counts out what a Service made before it counts what it makes.
+#[test]
+fn d231_a_version_at_the_records_bound_is_spliced() {
+    let bounded = |records: usize| {
+        let mut settings = settings();
+        settings.bounds.records = records;
+        settings
+    };
+    let fits = |records: usize| {
+        let version = listed(bounded(records), items("namespaces")).build(BEFORE);
+        version.expect("a version").left_out.services == 0
+    };
+    let bound = (1..).find(|&records| fits(records)).expect("a bound");
+    let mut mirror = listed(bounded(bound), items("namespaces"));
+    let mut last = None;
+    assert!(!checked(&mut mirror, &mut last, Serial::new(1)));
+    let api: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
+    let moved = edited::<EndpointSlice>(&api, |json| {
+        json["endpoints"][0]["addresses"][0] = "10.244.250.250".into();
+    });
+    let back = EndpointSlice::try_from(&api).expect("mapped");
+    for (n, slice) in (2..).zip([moved, back].into_iter().cycle().take(4)) {
+        mirror.apply(Event::Slice(Change::Applied(slice)));
+        assert!(checked(&mut mirror, &mut last, Serial::new(n)), "version {n}");
     }
 }
 
@@ -190,7 +226,8 @@ impl Pool {
     }
 }
 
-/// Settings of the captured cluster, its namespace filter, NS Service, reverse zones and bounds varied.
+/// Settings of the captured cluster, its namespace filter, NS Service, reverse zones and bounds varied, and its
+/// cluster domain long enough that the names of an SRV record of `kubernetes` are too long, or not.
 fn varied() -> impl Strategy<Value = Settings> {
     let bound = |small: std::ops::RangeInclusive<usize>, default: usize| {
         prop_oneof![small.prop_map(|n| n), Just(default)]
@@ -200,13 +237,18 @@ fn varied() -> impl Strategy<Value = Settings> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
         bound(1..=3, defaults.endpoints),
         bound(10..=80, defaults.records),
         bound(2..=12, defaults.records_per_service),
     )
         .prop_map(
-            |(labelled, ns_service, reverse, endpoints, records, per_service)| {
+            |(labelled, ns_service, reverse, long, endpoints, records, per_service)| {
                 let mut settings = settings();
+                if long {
+                    // `_https._tcp.kubernetes.default.svc.` adds 35 bytes (`tests/build.rs`).
+                    settings.zone = apex(225);
+                }
                 if labelled {
                     let selector = Selector::new([("team", "platform")]).expect("a selector");
                     settings.namespaces = Namespaces::Labelled(selector);
