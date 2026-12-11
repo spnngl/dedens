@@ -8,10 +8,11 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use dedens_proto::rdata::RData;
 use dedens_proto::{Class, Name, Record, Serial};
-use dedens_zone::{Changeset, Unit};
+use dedens_zone::{Changeset, Limits, Unit, Zone};
 
 use crate::build::{Apex, Built, apex_names, child, limits};
 use crate::{BuildError, Label, LeftOut, Mirror, Settings, Version};
@@ -35,6 +36,29 @@ pub struct Changes {
     pub zone: Changeset,
     /// Each reverse zone's, in [`Settings::reverse`](crate::Settings::reverse)'s order.
     pub reverse: Vec<Changeset>,
+}
+
+impl Changes {
+    /// Whether each zone's changes are the difference of the zone in `old` and the one in `new`, and `old`'s zone
+    /// with them applied under `limits` is `new`'s: what a version spliced is held to, which
+    /// [`Mirror::build_next`] checks in a debug build.
+    #[must_use]
+    pub fn between(&self, old: &Version, new: &Version, limits: &Limits) -> bool {
+        fn zones(version: &Version) -> Vec<&Arc<Zone>> {
+            std::iter::once(&version.zone)
+                .chain(&version.reverse)
+                .collect()
+        }
+        let changesets: Vec<&Changeset> =
+            std::iter::once(&self.zone).chain(&self.reverse).collect();
+        let (old, new) = (zones(old), zones(new));
+        old.len() == changesets.len()
+            && new.len() == changesets.len()
+            && (old.iter().zip(&new).zip(changesets)).all(|((old, new), changeset)| {
+                Zone::diff(old, new).is_ok_and(|diff| diff == *changeset)
+                    && (old.apply(changeset, limits)).is_ok_and(|applied| applied.zone == ***new)
+            })
+    }
 }
 
 /// The last version built, and what the next is spliced from.
@@ -93,6 +117,13 @@ struct Claims {
     services: Vec<(Label, Label, Name<'static>)>,
     /// Of an endpoint: its Service's place in the order of the bounds, and its name.
     endpoints: Vec<(u64, Name<'static>)>,
+}
+
+/// `by` taken from `count`, which the Services of a version made: it never holds less than they made, and if it did, a
+/// metric of zero is better than a wrapped one, and a debug build says so.
+fn take(count: &mut usize, by: usize) {
+    debug_assert!(by <= *count, "{by} taken from a count of {count}");
+    *count = count.saturating_sub(by);
 }
 
 /// `item` added to the sorted `set` unless there; the first in room for one, where a `Vec` takes four.
@@ -194,14 +225,14 @@ impl Index {
         let part = match self.parts.remove(key) {
             None => return,
             Some(Part::Oversized) => {
-                self.left_out.oversized -= 1;
+                take(&mut self.left_out.oversized, 1);
                 return;
             }
             Some(Part::Made(part)) => part,
         };
-        self.records -= part.cost;
-        self.left_out.endpoints -= part.endpoints;
-        self.left_out.names -= part.names;
+        take(&mut self.records, part.cost);
+        take(&mut self.left_out.endpoints, part.endpoints);
+        take(&mut self.left_out.names, part.names);
         for (address, target, of_endpoint) in part.pointers {
             self.unsettle(address, bound, affected);
             if let Entry::Occupied(mut claims) = self.claims.entry(address) {
@@ -224,7 +255,7 @@ impl Index {
     fn unsettle(&mut self, address: IpAddr, bound: usize, affected: &mut BTreeSet<IpAddr>) {
         if affected.insert(address) {
             let left = (self.claims.get(&address)).map_or(0, |claims| claims.left(bound));
-            self.left_out.pointers -= left;
+            take(&mut self.left_out.pointers, left);
         }
     }
 
@@ -272,21 +303,27 @@ impl Mirror {
     ///
     /// # Panics
     ///
-    /// In a debug build, when the version spliced is not the one built in full.
+    /// In a debug build, when the version spliced is not the one built in full, or a zone's changes are not the
+    /// difference of its versions.
     pub fn build_next(&mut self, serial: Serial) -> Result<Next, BuildError> {
         let dirty = std::mem::take(&mut self.dirty);
         let relisted = std::mem::take(&mut self.relisted);
         let last =
             (self.last.take()).filter(|last| !relisted && last.version.left_out.services == 0);
-        let spliced = (last
-            .map(|last| self.splice(last, dirty, serial))
-            .transpose()?)
-        .flatten();
-        let (version, index, changes) = if let Some((version, index, changes)) = spliced {
+        let (version, index, changes) = if let Some(Last {
+            version: old,
+            index,
+        }) = last
+            && let Some((version, index, changes)) = self.splice(&old, index, dirty, serial)?
+        {
             debug_assert!(
                 (self.build(serial))
                     .is_ok_and(|full| format!("{full:?}") == format!("{version:?}")),
                 "the version spliced is not the one built in full, hosts and order of RDATA included (D231)"
+            );
+            debug_assert!(
+                changes.between(&old, &version, &limits(&self.settings)),
+                "the changes of the version spliced are not the difference of the versions (D231)"
             );
             (version, index, Some(changes))
         } else {
@@ -300,22 +337,20 @@ impl Mirror {
         Ok(Next { version, changes })
     }
 
-    /// The version spliced from `last`, the Services of `dirty` built again; `None` when it is to be built in full.
+    /// The version spliced from `old`, whose Services made `index`, the Services of `dirty` built again; `None` when
+    /// it is to be built in full.
     fn splice(
         &self,
-        last: Last,
+        old: &Version,
+        mut index: Index,
         dirty: BTreeSet<Key>,
         serial: Serial,
     ) -> Result<Option<(Version, Index, Changes)>, BuildError> {
         let settings = &self.settings;
         let bound = settings.bounds.endpoints;
-        let Last {
-            version: old,
-            mut index,
-        } = last;
         let Apex {
             zone: mut records,
-            reverse: mut reverse_records,
+            reverse: reverse_records,
             ns_addressed,
         } = self.apex(serial)?;
         let apex = records.len() + reverse_records.iter().map(Vec::len).sum::<usize>();
@@ -326,8 +361,10 @@ impl Mirror {
             Unit::Name(ns),
             Unit::Name(spec),
         ];
-        let mut reverse_units: Vec<Vec<Unit>> = (settings.reverse.iter())
-            .map(|apex| vec![Unit::Name(apex.clone())])
+        // Each reverse zone's units and the records of them.
+        let mut reverse: Vec<(Vec<Unit>, Vec<Record<'static>>)> = (settings.reverse.iter())
+            .zip(reverse_records)
+            .map(|(apex, records)| (vec![Unit::Name(apex.clone())], records))
             .collect();
         let mut affected = BTreeSet::new();
         for key in dirty {
@@ -356,27 +393,29 @@ impl Mirror {
         index.settle(&affected, bound);
         for &address in &affected {
             if let Some((n, owner, pointers)) = index.pointers(settings, address) {
-                reverse_units[n].push(Unit::Name(owner));
-                reverse_records[n].extend(pointers);
+                let Some((units, records)) = reverse.get_mut(n) else {
+                    return Ok(None);
+                };
+                units.push(Unit::Name(owner));
+                records.extend(pointers);
             }
         }
         let limits = limits(settings);
         let Some(zone) = old.zone.replace(&units, records, &limits) else {
             return Ok(None);
         };
-        let mut reverse = Vec::with_capacity(old.reverse.len());
+        let mut zones = Vec::with_capacity(old.reverse.len());
         let mut changes = Vec::with_capacity(old.reverse.len());
-        let zones = (old.reverse.iter()).zip(reverse_units).zip(reverse_records);
-        for ((old, units), records) in zones {
+        for (old, (units, records)) in old.reverse.iter().zip(reverse) {
             let Some(updated) = old.replace(&units, records, &limits) else {
                 return Ok(None);
             };
-            reverse.push(updated.loaded.zone.into());
+            zones.push(updated.loaded.zone.into());
             changes.push(updated.changeset);
         }
         let version = Version {
             zone: zone.loaded.zone.into(),
-            reverse,
+            reverse: zones,
             namespaces: self.namespaces.clone(),
             serial,
             left_out: index.left_out(),
