@@ -691,7 +691,7 @@ fn d115_a_headless_name_holds_as_many_addresses_as_the_bound() {
 }
 
 /// A cluster domain of `wire` bytes, labels of `a`.
-fn apex(wire: usize) -> Name<'static> {
+pub(crate) fn apex(wire: usize) -> Name<'static> {
     let mut labels = Vec::new();
     let mut rest = wire - 1;
     while rest > 0 {

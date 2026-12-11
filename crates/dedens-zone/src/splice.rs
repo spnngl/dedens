@@ -204,7 +204,7 @@ impl Zone {
             if old.is_some_and(holds) {
                 replaced.push(at);
             }
-            if addressed(&node) && !old.is_some_and(addressed) {
+            if gains_address(&node, old) {
                 gained.push(name.key(&mut buf).to_vec());
             }
             placed.push((at, name, node));
@@ -266,10 +266,11 @@ impl Zone {
     }
 
     /// Whether a new node of `name`, going at `at` of the nodes, in the place of `old` if it is there, is at or
-    /// below a cut, which a splice leaves to [`Zone::apply`]: the cut is the old node before, or that node's cut.
+    /// below a cut, which a splice leaves to [`Zone::apply`]: the cut is the old node before, or that node's cut. An
+    /// old node holding a DNAME is refused as a node replaced is, not being [`spliceable`].
     fn below_cut(&self, name: &Name<'_>, at: usize, old: Option<&Node>) -> bool {
         if let Some(old) = old {
-            return !matches!(old.kind, Kind::Authoritative | Kind::EmptyNonTerminal) || old.dname;
+            return !matches!(old.kind, Kind::Authoritative | Kind::EmptyNonTerminal);
         }
         let Some((before, node)) = at.checked_sub(1).and_then(|at| self.nodes.get(at)) else {
             // Before the apex: outside the zone, which a build refuses.
@@ -346,13 +347,11 @@ impl Zone {
             if node.rrset(RecordType::NSEC3).is_some() {
                 return None;
             }
-            let same = match (last, last_old) {
-                (Last::Start, None) => true,
-                (Last::Old { old, .. }, Some(before)) => old == before,
-                _ => false,
-            };
-            let from = if same {
-                last_old.map_or(at, |before| before + 1)
+            // After the old node before it, a node comes after the same empty non-terminals, copied with it.
+            let from = if let (Last::Old { old, .. }, Some(before)) = (last, last_old)
+                && old == before
+            {
+                before + 1
             } else {
                 let previous = last
                     .position()
@@ -461,6 +460,11 @@ fn holds(node: &Node) -> bool {
 /// Whether `node` has an address an answer may carry for a host.
 fn addressed(node: &Node) -> bool {
     node.rrset(RecordType::A).is_some() || node.rrset(RecordType::AAAA).is_some()
+}
+
+/// Whether `node`, in the place of `old`, gives its name an address it had not: a host with none may now have one.
+fn gains_address(node: &Node, old: Option<&Node>) -> bool {
+    addressed(node) && !old.is_some_and(addressed)
 }
 
 /// Whether a splice may touch `node`: no signature, no type of [`UNSPLICED`].
