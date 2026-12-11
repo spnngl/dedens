@@ -13,6 +13,7 @@ mod marks;
 mod reference;
 mod rfc_zones;
 mod signed;
+mod splice;
 mod transfer;
 mod update;
 mod util;

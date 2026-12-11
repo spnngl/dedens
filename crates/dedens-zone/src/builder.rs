@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use dedens_proto::rdata::RData;
+use dedens_proto::rdata::{RData, Soa};
 use dedens_proto::{
     Class, DecodedRecord, Name, Nsec3HashAlgorithm, Record, RecordType, Ttl, WireRdata,
 };
 
 use crate::denial::{Chain, Denial, Links, Params, owner_hash_of};
 use crate::keys::Keys;
-use crate::node::{Host, host_of};
+use crate::node::{Host, Hosts, host_of};
 use crate::zone::find;
 use crate::{
     Bound, ErrorKind, Kind, Limits, Node, Place, Report, RrSet, Warning, WarningKind, Zone,
@@ -68,6 +68,16 @@ struct Delegation {
     targets: Vec<Name<'static>>,
 }
 
+/// The names of a [`Builder::finish_names`], made nodes, and what they hold.
+pub(crate) struct Names {
+    /// In canonical order, each holding a record.
+    pub(crate) nodes: Vec<(Name<'static>, Node)>,
+    pub(crate) records: usize,
+    pub(crate) rdata_bytes: usize,
+    /// The warnings; no errors.
+    pub(crate) report: Report,
+}
+
 /// Gathers the records of a zone, one by one, and checks them (RFC 1035 §5.2, RFC 2181, RFC 6672).
 pub(crate) struct Builder<'l> {
     apex: Name<'static>,
@@ -120,6 +130,23 @@ impl<'l> Builder<'l> {
     /// The zone's nodes are taken apart and put together again by [`Builder::finish`], so every check runs on the
     /// changed zone, and the empty non-terminals and kinds are found again (D207).
     pub(crate) fn from_zone(zone: &Zone, file: String, limits: &'l Limits) -> Self {
+        let mut builder = Self::for_zone(zone, file, limits);
+        for (name, node) in &zone.nodes {
+            builder.seed(name, node);
+        }
+        builder
+    }
+
+    /// A builder of `zone`'s apex and class, holding no record yet.
+    pub(crate) fn for_zone(zone: &Zone, file: String, limits: &'l Limits) -> Self {
+        let mut builder = Self::new(zone.apex.clone(), file, limits);
+        builder.class = Some(zone.class);
+        builder
+    }
+
+    /// Holds the records of `node` as those of `name`, each at the zone's place, line 0: a zone's records, checked
+    /// when it was built, are not checked again one by one.
+    pub(crate) fn seed(&mut self, name: &Name<'static>, node: &Node) {
         let at = Place {
             file: 0,
             line: 0,
@@ -131,30 +158,21 @@ impl<'l> Builder<'l> {
             mixed_ttls: false,
             rdatas: set.rdatas.clone(),
         };
-        let mut builder = Self::new(zone.apex.clone(), file, limits);
-        builder.class = Some(zone.class);
-        builder.records = zone.records;
-        for (name, node) in &zone.nodes {
-            let pending = Pending {
-                sets: node.rrsets.iter().map(|(t, s)| (*t, building(s))).collect(),
-                signatures: node
-                    .signatures
-                    .iter()
-                    .map(|(t, s)| (*t, building(s)))
-                    .collect(),
-            };
-            builder.rdata_bytes += pending
-                .sets
-                .values()
-                .chain(pending.signatures.values())
-                .flat_map(|b| &b.rdatas)
-                .map(|r| r.wire().len())
-                .sum::<usize>();
-            if pending.types() > 0 {
-                builder.names.insert(name.clone(), pending);
-            }
+        let pending = Pending {
+            sets: node.rrsets.iter().map(|(t, s)| (*t, building(s))).collect(),
+            signatures: node
+                .signatures
+                .iter()
+                .map(|(t, s)| (*t, building(s)))
+                .collect(),
+        };
+        for b in pending.sets.values().chain(pending.signatures.values()) {
+            self.records += b.rdatas.len();
+            self.rdata_bytes += b.rdatas.iter().map(|r| r.wire().len()).sum::<usize>();
         }
-        builder
+        if pending.types() > 0 {
+            self.names.insert(name.clone(), pending);
+        }
     }
 
     /// Removes the record of `record`'s owner, type and RDATA; its TTL and class are not compared (RFC 1995 §4
@@ -385,14 +403,7 @@ impl<'l> Builder<'l> {
         let keys = Keys::new(nodes.iter().map(|(name, _)| name));
         self.check_glue(&nodes, &keys, delegations);
         let denial = Denial::new(chain, &mut nodes, self.apex.label_count());
-        let soa = find(&nodes, &keys, &self.apex).and_then(|(_, apex)| {
-            let set = apex.rrset(RecordType::SOA)?;
-            let rdata = set.rdatas().first()?;
-            match rdata.data() {
-                RData::Soa(soa) => Some((soa.into_owned(), set.ttl(), rdata.clone())),
-                _ => None,
-            }
-        });
+        let soa = find(&nodes, &keys, &self.apex).and_then(|(_, apex)| soa_of(apex));
         let apex = &self.apex;
         let has_ns =
             find(&nodes, &keys, apex).is_some_and(|(_, n)| n.rrset(RecordType::NS).is_some());
@@ -427,10 +438,39 @@ impl<'l> Builder<'l> {
                 nodes,
                 keys,
                 records: self.records,
+                rdata_bytes: self.rdata_bytes,
                 denial,
             },
             self.report,
         ))
+    }
+
+    /// The names gathered as nodes, each checked alone as [`Builder::finish`] checks it, and authoritative: the
+    /// names a splice puts in a zone, which checks the rest (D231).
+    ///
+    /// # Errors
+    ///
+    /// The [`Report`] of every error, if any.
+    pub(crate) fn finish_names(mut self) -> Result<Names, Report> {
+        self.check_names();
+        if !self.report.errors.is_empty() {
+            return Err(self.report);
+        }
+        let names = std::mem::take(&mut self.names);
+        let nodes = names
+            .into_iter()
+            .map(|(name, pending)| {
+                let node = self.node(&name, Kind::Authoritative, pending);
+                (name, node)
+            })
+            .collect();
+        self.report.warnings = self.warnings;
+        Ok(Names {
+            nodes,
+            records: self.records,
+            rdata_bytes: self.rdata_bytes,
+            report: self.report,
+        })
     }
 
     /// The chain that proves names and types absent, named by the apex: NSEC3 with an NSEC3PARAM of flags 0
@@ -620,17 +660,14 @@ impl<'l> Builder<'l> {
         let mut cut: Option<Cut> = None;
         let apex_labels = self.apex.label_count();
         for (name, pending) in names {
-            let shared = nodes
+            let previous = nodes
                 .last()
-                .map_or(apex_labels, |(previous, _): &(Name<'static>, Node)| {
-                    previous.shared_labels(&name)
-                });
-            for depth in shared + 1..name.label_count() {
+                .map(|(previous, _): &(Name<'static>, Node)| previous);
+            for ent in empty_non_terminals(previous, &name, apex_labels) {
                 total += 1;
                 if total > self.limits.names_bound() {
                     self.limit(None, Bound::Names);
                 }
-                let ent = name.ancestor(depth);
                 self.place(
                     &mut nodes,
                     &mut delegations,
@@ -713,7 +750,7 @@ impl<'l> Builder<'l> {
     }
 
     fn node(&mut self, name: &Name<'_>, kind: Kind, pending: Pending) -> Node {
-        let wildcard = name.labels().next() == Some(b"*".as_slice());
+        let wildcard = is_wildcard(name);
         let dname = pending.sets.contains_key(&RecordType::DNAME);
         if let Some(b) = pending.sets.get(&RecordType::NSEC3)
             && name.label_count() != self.apex.label_count().saturating_add(1)
@@ -794,28 +831,68 @@ impl<'l> Builder<'l> {
 /// which its referral is made from (its other types are DS and glue). No answer comes from an occluded name.
 fn resolve_hosts(nodes: &mut [(Name<'static>, Node)], keys: &Keys) {
     // Found apart, as the nodes are read to find them; few nodes have any, so the temporary stays small.
-    let found: Vec<(usize, Box<[Host]>)> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(at, (owner, node))| {
-            let types: &[RecordType] = match node.kind() {
-                Kind::Authoritative => &[RecordType::NS, RecordType::MX, RecordType::SRV],
-                Kind::Delegation => &[RecordType::NS],
-                Kind::Occluded { .. } | Kind::EmptyNonTerminal => &[],
-            };
-            let hosts: Box<[Host]> = node
-                .rrsets()
-                .filter(|(rtype, _)| types.contains(rtype))
-                .flat_map(|(rtype, set)| distinct_hosts(nodes, keys, owner, rtype, set))
-                .collect();
-            (!hosts.is_empty()).then_some((at, hosts))
-        })
+    let found: Vec<(usize, Hosts)> = (0..nodes.len())
+        .filter_map(|at| hosts_of(nodes, keys, at).map(|hosts| (at, Some(hosts))))
         .collect();
+    set_hosts(nodes, found);
+}
+
+/// Gives each node at a position of `found` its hosts.
+pub(crate) fn set_hosts(nodes: &mut [(Name<'static>, Node)], found: Vec<(usize, Hosts)>) {
     for (at, hosts) in found {
         if let Some((_, node)) = nodes.get_mut(at) {
-            node.hosts = Some(Box::new(hosts));
+            node.hosts = hosts;
         }
     }
+}
+
+/// The types of the `RRset`s of a node of `kind` whose hosts an answer gives addresses of.
+pub(crate) const fn host_types(kind: Kind) -> &'static [RecordType] {
+    match kind {
+        Kind::Authoritative => &[RecordType::NS, RecordType::MX, RecordType::SRV],
+        Kind::Delegation => &[RecordType::NS],
+        Kind::Occluded { .. } | Kind::EmptyNonTerminal => &[],
+    }
+}
+
+/// The hosts of the node at `at` ([`Node::hosts`]), none when it has none.
+pub(crate) fn hosts_of(nodes: &[(Name<'static>, Node)], keys: &Keys, at: usize) -> Hosts {
+    let (owner, node) = nodes.get(at)?;
+    let types = host_types(node.kind());
+    let hosts: Box<[Host]> = node
+        .rrsets()
+        .filter(|(rtype, _)| types.contains(rtype))
+        .flat_map(|(rtype, set)| distinct_hosts(nodes, keys, owner, rtype, set))
+        .collect();
+    (!hosts.is_empty()).then(|| Box::new(hosts))
+}
+
+/// The SOA of the apex's node: its data, its TTL, its RDATA as the node holds it.
+pub(crate) fn soa_of(apex: &Node) -> Option<(Soa<'static>, Ttl, WireRdata<'static>)> {
+    let set = apex.rrset(RecordType::SOA)?;
+    let rdata = set.rdatas().first()?;
+    match rdata.data() {
+        RData::Soa(soa) => Some((soa.into_owned(), set.ttl(), rdata.clone())),
+        _ => None,
+    }
+}
+
+/// The empty non-terminals the node of `name` comes after, in canonical order, when the name with a record before it
+/// is `previous`, none for the first name, the apex, of `apex_labels` labels: its ancestors deeper than what it
+/// shares with that name, for an ancestor there would sort after the previous name and before this one. So the
+/// empty non-terminals are found with no lookup.
+pub(crate) fn empty_non_terminals<'n, 'a>(
+    previous: Option<&Name<'_>>,
+    name: &'n Name<'a>,
+    apex_labels: usize,
+) -> impl Iterator<Item = Name<'static>> + use<'n, 'a> {
+    let shared = previous.map_or(apex_labels, |previous| previous.shared_labels(name));
+    (shared + 1..name.label_count()).map(|depth| name.ancestor(depth))
+}
+
+/// Whether `name` is a wildcard: its first label is `*` (RFC 4592 §2.1.1).
+pub(crate) fn is_wildcard(name: &Name<'_>) -> bool {
+    name.labels().next() == Some(b"*".as_slice())
 }
 
 /// The distinct hosts of `set`, of type `rtype` and owned by `owner`, that have addresses to give, in the order of
