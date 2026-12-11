@@ -2,14 +2,12 @@
 //! the `Debug` of the versions compares, and its changes are each zone's difference (RFC 1995 §4): the watches'
 //! captured events in order, and sequences of the captured objects, changed in one place, applied and deleted.
 
-use std::sync::Arc;
-
 use dedens_kubernetes::{
     Bounds, Change, EndpointSlice, Event, List, Mirror, Namespace, Namespaces, Next, Selector,
     Service, Settings,
 };
 use dedens_proto::Serial;
-use dedens_zone::{Limits, Zone};
+use dedens_zone::Limits;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1 as discovery;
 use proptest::collection::vec;
@@ -36,29 +34,52 @@ fn checked(mirror: &mut Mirror, last: &mut Option<Next>, serial: Serial) -> bool
     assert_eq!(format!("{:?}", next.version), format!("{full:?}"));
     let spliced = next.changes.is_some();
     if let (Some(old), Some(changes)) = (last.as_ref(), next.changes.as_ref()) {
-        // A headless name holds as many addresses as `bounds.endpoints`, past a zone file's limit of a set.
-        let limits = Limits {
-            records_per_rrset: usize::MAX,
-            ..Limits::default()
-        };
-        let zones = |version: &dedens_kubernetes::Version| {
-            std::iter::once(Arc::clone(&version.zone))
-                .chain(version.reverse.iter().cloned())
-                .collect::<Vec<_>>()
-        };
-        let changesets = std::iter::once(&changes.zone).chain(&changes.reverse);
-        for ((old, new), changeset) in zones(&old.version)
-            .iter()
-            .zip(zones(&next.version))
-            .zip(changesets)
-        {
-            assert_eq!(*changeset, Zone::diff(old, &new).expect("ahead"));
-            let applied = old.apply(changeset, &limits).expect("applies").zone;
-            assert_eq!(applied, *new);
-        }
+        assert!(changes.between(&old.version, &next.version, &limits()));
     }
     *last = Some(next);
     spliced
+}
+
+/// The limits the changes are applied under: a headless name holds as many addresses as `bounds.endpoints`, past a
+/// zone file's limit of a set.
+fn limits() -> Limits {
+    Limits {
+        records_per_rrset: usize::MAX,
+        ..Limits::default()
+    }
+}
+
+/// The changes of a version are those between it and the last, as the versions say, and no other pair's: the zones of
+/// the pair taken the other way, or of the pair after, are not what they hold.
+#[test]
+fn d231_changes_are_between_their_versions_only() {
+    let mut mirror = listed(settings(), items("namespaces"));
+    let mut last = None;
+    checked(&mut mirror, &mut last, Serial::new(1));
+    let mut pairs = Vec::new();
+    for (n, event) in (2..).zip(events()) {
+        let before = last.clone().expect("a version");
+        mirror.apply(event);
+        if checked(&mut mirror, &mut last, Serial::new(n)) {
+            pairs.push((before, last.clone().expect("a version")));
+        }
+        if pairs.len() == 2 {
+            break;
+        }
+    }
+    let [(first, second), (_, third)] = &pairs[..] else {
+        panic!("{} versions spliced", pairs.len());
+    };
+    let changes = second.changes.as_ref().expect("spliced");
+    assert!(changes.between(&first.version, &second.version, &limits()));
+    assert!(!changes.between(&second.version, &first.version, &limits()));
+    let tight = Limits {
+        records: 1,
+        ..limits()
+    };
+    assert!(!changes.between(&first.version, &second.version, &tight));
+    assert!(!changes.between(&first.version, &third.version, &limits()));
+    assert!(!changes.between(&third.version, &second.version, &limits()));
 }
 
 /// Every event of the watch captures, each applied and the next version built, is spliced from the last into the
@@ -311,12 +332,16 @@ proptest! {
             Namespaces::Labelled(_) => selected_namespaces("team", "platform"),
             Namespaces::All | Namespaces::Listed(_) => items("namespaces"),
         };
+        // Under the default bound of records no Service is left out, and a version is spliced from the last.
+        let fits = settings.bounds.records == Bounds::default().records;
         let mut mirror = listed(settings, namespaces);
         let mut last = None;
         checked(&mut mirror, &mut last, Serial::new(1));
-        for (n, op) in (2..).zip(ops) {
-            mirror.apply(pool.event(op));
-            checked(&mut mirror, &mut last, Serial::new(n));
+        let mut spliced = 0;
+        for (n, op) in (2..).zip(&ops) {
+            mirror.apply(pool.event(*op));
+            spliced += usize::from(checked(&mut mirror, &mut last, Serial::new(n)));
         }
+        prop_assert!(!fits || spliced == ops.len(), "{spliced} of {} versions spliced", ops.len());
     }
 }
