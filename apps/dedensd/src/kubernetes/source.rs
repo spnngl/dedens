@@ -1058,7 +1058,7 @@ mod tests {
         let after = Instant::now();
         builder.received(Watched::List(List::Namespaces(namespaces())), after, 1000);
         let due = builder.due().unwrap();
-        // The pause is a second at least; the quiet, 100 ms.
+        // The pause is a second at least; the quiet, 30 ms.
         assert!(
             due >= after + Duration::from_millis(500),
             "{:?}",

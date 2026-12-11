@@ -319,9 +319,11 @@ pub struct Debounce {
 }
 
 impl Debounce {
-    /// The quiet period: the controller writes a dual-stack Service's two slices in the same sync, and a
-    /// rollout's changes come in bursts (step 01's churn capture: up to 22 a second).
-    pub const QUIET: Duration = Duration::from_millis(100);
+    /// The quiet period: the controller writes a dual-stack Service's two slices in the same sync, 4 ms apart at the
+    /// median and 23 ms at most (40 syncs on kind, D231), which one version holds, as the second of two would wait
+    /// the pause; a rollout's changes come in bursts (step 01's churn capture: up to 22 a second), which `MAX` bounds.
+    /// The change-to-answer lag holds it whole (D231).
+    pub const QUIET: Duration = Duration::from_millis(30);
     /// The longest wait: under a rollout's stream of changes (6.5 a second over 12 s in the churn capture) a build
     /// waits one second at most.
     pub const MAX: Duration = Duration::from_secs(1);

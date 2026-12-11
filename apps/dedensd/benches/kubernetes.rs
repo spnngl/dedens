@@ -1,9 +1,10 @@
 //! The swap of a cluster domain's version (D227): a `dedensd` serving 10 000 and 50 000 Services from a loopback API
 //! server (`tests/util/kubernetes.rs`), each sample a watched change of one Service's cluster IP, timed from the
-//! event released to the new address answered over UDP: the debounce's quiet 100 ms, the build (`dedens-bench`'s
-//! `kubernetes` bench), the diff kept for IXFR (D214) and the swap, the reload thread's wake (D227: the pipeline built
-//! again from the text last read). The swap alone, from the "Kubernetes zone built" event to the "reloaded" one, and
-//! the resident set after the lists and after the changes, are printed after the samples.
+//! event released to the new address answered over UDP: the debounce's quiet (30 ms, D231), the version spliced from
+//! the last with its changes, kept for IXFR (D231, `dedens-bench`'s `kubernetes` bench `build_next`), and the swap,
+//! the reload thread's wake (D227: the pipeline built again from the text last read). The swap alone, from the
+//! "Kubernetes zone built" event to the "reloaded" one, and the resident set after the lists and after the changes,
+//! are printed after the samples.
 //!
 //! The objects are step 01's captures renamed, as `dedens-bench`'s `kubernetes` bench makes them: a `ClusterIP`
 //! Service with two named ports (`labelled/named-ports`), one in ten headless (`labelled/db`), each with a slice of 3
