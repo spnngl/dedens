@@ -563,7 +563,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - The differences (both runs unless said):
     - `_tcp.<svc>` SRV: NOERROR, an empty non-terminal (RFC 8020 §2); CoreDNS NXDOMAIN.
     - The apex NS: `ns.dns.<zone>`, the SOA's MNAME (D221); CoreDNS names its own Service. Live only, `ns.dns.<zone>`
-      A: `dedensd`'s own Service's addresses; CoreDNS's, kube-dns's.
+      A and AAAA: `dedensd`'s own Service's addresses, dual-stack (`PreferDualStack`) on kind's dual-stack cluster;
+      CoreDNS's, kube-dns's, `SingleStack` IPv4 (kubeadm's, as captured), so its AAAA is NODATA
+      (`plugin/kubernetes/ns.go`, `nsAddrs`).
     - ExternalName A and AAAA: the CNAME alone, an authority not chasing a target outside its zones (RFC 1034
       §4.3.2); CoreDNS asks its upstream for the target.
     - A Service with an FQDN EndpointSlice: its addresses alone (D221); CoreDNS adds the CNAME beside them, which RFC
