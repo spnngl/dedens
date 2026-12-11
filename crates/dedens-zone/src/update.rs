@@ -86,10 +86,11 @@ impl Zone {
     /// `RRset` or of its last NS record. A deletion of every `RRset` at the apex keeps the SOA and the NS. An added
     /// record already present is not added twice; every added record sets its `RRset`'s TTL, the one TTL of a set
     /// (RFC 2181 §5.2), as Knot's `solve_add_different_ttl` (`src/knot/updates/zone-update.c`) does. The serial goes
-    /// up by one unless the update raised it (§3.6). The result is the changeset applied by [`Zone::apply`], so
-    /// every check of a load runs on the new version.
+    /// up by one unless the update raised it (§3.6). The result is the changeset spliced by [`Zone::splice`],
+    /// which gives what [`Zone::apply`] gives: every check of a load runs on the names the update touches (D231).
     ///
-    /// The cost is the update's names copied once, and the cost of [`Zone::apply`]: a copy of the zone.
+    /// The cost is the update's names copied once, and the cost of [`Zone::splice`]: the touched names built again
+    /// and the others copied.
     ///
     /// # Errors
     ///
@@ -143,7 +144,7 @@ impl Zone {
         let Some(changeset) = self.changeset(&touched).map_err(Rejection::Changeset)? else {
             return Ok(None);
         };
-        let loaded = self.apply(&changeset, limits).map_err(Rejection::Checks)?;
+        let loaded = self.splice(&changeset, limits).map_err(Rejection::Checks)?;
         Ok(Some(Updated { changeset, loaded }))
     }
 
