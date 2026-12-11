@@ -2896,7 +2896,29 @@ The noise of the A/B, the same build twice (A/A, 6 rounds): CPU 74.6 against 71.
 
 The two cuts take 0.9% of the user instructions and 6.7% of the kernel's; the CPU a query, 71.8 against 72.6 µs,
 is within the A/B's noise. An allocation is 0.2% of a miss's user time here (mimalloc's 15% over 76), and user time
-a quarter of the miss: what is left is the kernel's (`docs/TODECIDE.md`).
+a quarter of the miss: what is left is the kernel's (below).
+
+### The recurse transport on plain syscalls (D233)
+
+The same machine, mode, rate and A/B, 2026-12-11, `main` at `76297574`, 10 rounds a pair. A UDP query of the
+recurse transport (D190) gets its socket from compio, which creates and binds it on the ring (`IORING_OP_SOCKET`,
+`IORING_OP_BIND`) and sends on it there; `connect`, `recv` after a poll on the ring and `close` are plain syscalls
+already. Two prototypes behind `Io::udp_bind`: the socket made by `socket` and `bind` (`std::net::UdpSocket::bind`,
+then compio's `from_std`), and that with the query sent by `send` with `MSG_DONTWAIT`, the ring on `EAGAIN`.
+
+| Build | CPU a query | user | system | instructions, user | kernel |
+|---|---|---|---|---|---|
+| `main` | 71.1 | 17.9 | 53.2 | 89 579 | 107 917 |
+| socket, bind and send by syscalls | 72.9 | 16.6 | 56.2 | 80 607 | 108 632 |
+| `main` | 70.9 | 18.0 | 52.6 | 89 200 | 107 134 |
+| socket and bind by syscalls | 70.4 | 17.2 | 53.7 | 83 721 | 107 202 |
+
+- The kernel's instructions do not move, +0.7% and +0.1% where the bar was 10% fewer: the cost is the socket's
+  own (its allocation, the bind to a random port, SELinux's check of it), not the way it is asked for.
+- The user instructions fall 10% and 6%, compio's submission and completion of each operation, but each plain
+  syscall is a kernel entry the ring shared with others: the system time grows as much, and the CPU a query moves
+  +2.5% and -0.6%, within the A/B's 4%. Both at 9 266 queries a second without a loss, average latency 0.29 and
+  0.32 ms against 0.34 and 0.35.
 
 ## Authoritative service against Knot and NSD (D213)
 

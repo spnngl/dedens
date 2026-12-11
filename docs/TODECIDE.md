@@ -294,17 +294,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   asks for a minimal answer instead: one RRset of the name (§4.1) or a synthesized HINFO (§4.2). Over UDP it is
   truncated, as the forward stage's. Default: the cached RRsets of the name if any, else resolve its A and answer
   that, as §4.1 allows.
-- The CPU of a miss (D201): on the bench machine (`docs/benchmarks.md` "On the bench machine" and "The cuts of
-  2026-12-05"), `recurse` at the common rate costs `dedensd` 67.5 µs a query against Unbound's 45.1 at 1 core (the
-  A/A run: +27% to +48%), half of the gap user time (19.5 against 8.3 µs), half system (48.1 against 36.8). The
-  allocator is 15% of the user samples, ~76 allocations a miss with none above 7% of them, and `memcpy` 8%: an
-  allocation cut is under the A/B's noise (1% of user instructions, 4% of the CPU), and two of the three cuts tried
-  were kept. Left, in the kernel: a fresh socket a query through `io_uring` (`socket`, `bind`, 3.1% of the samples
-  SELinux's check of the random port, `connect`, `getsockname`, `close`: about 13 µs) and the `io_uring_enter` of
-  each send (24 µs with the sends and receives); in user space, nothing above 6% of a miss: `Resolution::take` 3.8
-  µs, `begin` 2.1, the cache stage's store of the reply 1.4 (its encode, the slab growing by an eighth), the timers
-  and the executor's polls 1.3. Default: as is; next, the UDP sockets of the recurse transport on plain syscalls,
-  measured against `io_uring` by the same A/B.
 - `recurse-dnssec` of `dedensd` has no valid saturation run (D201, D77): the resolver now reaches the validation
   allowance before the loader's rate, and SERVFAIL past it voids the run (3 400 to 27 300 of a run's answers at 1
   core on the VPS; on the bench machine, 2026-12-05, every run at 1 and 2 cores; Unbound's runs are valid). Default: report the common-rate row, as now; the harness could ramp up the rate
