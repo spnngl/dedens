@@ -431,7 +431,7 @@ impl Builder {
                     .map_or_else(History::default, |(old, history)| {
                         changes(&apex, old, &zone, history.clone())
                     });
-                (Arc::new(zone), history)
+                (zone, history)
             })
             .collect();
         self.zones.clone_from(&zones);

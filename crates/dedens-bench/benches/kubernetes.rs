@@ -201,7 +201,7 @@ fn versions(count: usize) -> (Version, Version) {
 
 /// The zones of a version: the cluster domain's, then the reverse zones'.
 fn zones(version: &Version) -> impl Iterator<Item = &Zone> {
-    std::iter::once(&version.zone).chain(&version.reverse)
+    (std::iter::once(&version.zone).chain(&version.reverse)).map(AsRef::as_ref)
 }
 
 /// The limits of the versions built (`records_per_rrset` raised to `bounds.endpoints`).

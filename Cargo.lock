@@ -1098,6 +1098,7 @@ dependencies = [
  "dedens-testkit",
  "dedens-zone",
  "k8s-openapi",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",

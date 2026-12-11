@@ -1,22 +1,22 @@
 //! [`Mirror::build`]: a [`Version`] of the cluster domain, its zone and reverse zones, from what the mirror holds
-//! (D221, D225). Each version is whole and immutable (D204, D208): a change builds the next from the mirror, as the
-//! bench found a change applied to the last version (`Zone::apply`) as costly as a full build, the changes given
-//! (`docs/benchmarks.md` "Kubernetes zone build (D225)").
+//! (D221, D225), in full. Each version is whole and immutable (D204, D208); the next is spliced from the last when it
+//! can (`next.rs`, D231), the version this module builds being the one it must give.
 //!
 //! The records are those of the Kubernetes DNS specification (`kubernetes/dns` `docs/specification.md`) §2.2 to §2.5
 //! as D221 lists them, each made once per name and data: the API does not keep a Service's or a slice's ports, nor a
 //! slice's addresses, unique (D223).
 
 use std::cmp::Ordering;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use dedens_proto::rdata::{RData, Soa, Srv, Txt};
 use dedens_proto::{Class, Name, Record, Serial, Ttl};
 use dedens_zone::{Limits, Report, Zone};
 
 use crate::mirror::{Held, Mirror, Slices, Stored};
+use crate::next::Index;
 use crate::{Label, Protocol, Service, ServiceKind, Settings};
 
 /// The SOA's refresh, retry and expire, `CoreDNS`'s (`plugin/backend_lookup.go`, `SOA`).
@@ -38,9 +38,9 @@ const WEIGHTS: u16 = 100;
 #[derive(Debug, Clone)]
 pub struct Version {
     /// The cluster domain's zone.
-    pub zone: Zone,
+    pub zone: Arc<Zone>,
     /// The reverse zones, in [`Settings::reverse`](crate::Settings::reverse)'s order.
-    pub reverse: Vec<Zone>,
+    pub reverse: Vec<Arc<Zone>>,
     /// The Namespaces held: whose pod names D224 answers.
     pub namespaces: BTreeSet<Label>,
     /// The serial of every zone of the version.
@@ -105,18 +105,22 @@ pub fn next_serial(now: u64, last: Option<Serial>) -> Serial {
     }
 }
 
-/// The Service an address is of, and the name its PTR points to: of two Services, the first by namespace and name
-/// (D225).
-type Owner<'m> = (&'m Label, &'m Label, Name<'static>);
-
 /// The records every version has: the apex's of the zone, and of each reverse zone.
-struct Apex {
+pub(crate) struct Apex {
     /// The zone's.
-    zone: Vec<Record<'static>>,
+    pub(crate) zone: Vec<Record<'static>>,
     /// Each reverse zone's, in [`Settings::reverse`](crate::Settings::reverse)'s order.
-    reverse: Vec<Vec<Record<'static>>>,
+    pub(crate) reverse: Vec<Vec<Record<'static>>>,
     /// Whether `ns.dns.<zone>` has an address.
-    ns_addressed: bool,
+    pub(crate) ns_addressed: bool,
+}
+
+/// The limits of a version's zones: a headless Service's name holds an address per ready endpoint.
+pub(crate) fn limits(settings: &Settings) -> Limits {
+    Limits {
+        records_per_rrset: (Limits::default().records_per_rrset).max(settings.bounds.endpoints),
+        ..Limits::default()
+    }
 }
 
 impl Mirror {
@@ -126,8 +130,13 @@ impl Mirror {
     ///
     /// [`BuildError`] when the cluster domain is too long for its apex's names, or a zone is refused.
     pub fn build(&self, serial: Serial) -> Result<Version, BuildError> {
+        self.build_full(serial).map(|(version, _)| version)
+    }
+
+    /// The version of what the mirror holds, built in full, and what each of its Services made, which the next is
+    /// spliced from (D231).
+    pub(crate) fn build_full(&self, serial: Serial) -> Result<(Version, Index), BuildError> {
         let settings = &self.settings;
-        let ttl = settings.ttl.get();
         let Apex {
             zone: mut records,
             mut reverse,
@@ -135,105 +144,62 @@ impl Mirror {
         } = self.apex(serial)?;
         let mut budget = (settings.bounds.records)
             .saturating_sub(records.len() + reverse.iter().map(Vec::len).sum::<usize>());
-        let mut left_out = LeftOut::default();
-        // The addresses of Services, each with its Service; the (address, Service's rank by age, name) of endpoints.
-        let mut services: BTreeMap<IpAddr, Owner<'_>> = BTreeMap::new();
-        let mut endpoints: BTreeSet<(IpAddr, usize, Name<'static>)> = BTreeSet::new();
         let bound = settings.bounds.endpoints;
-        for (rank, (namespace, held, slices)) in self.by_age().into_iter().enumerate() {
+        let mut index = Index::default();
+        // The addresses with a PTR target.
+        let mut addresses = BTreeSet::new();
+        let mut services = 0;
+        for (namespace, held, slices) in self.by_age() {
             let service = &held.object;
             let built = Built::of(settings, service, slices);
-            if built.oversized {
-                left_out.oversized += 1;
-                continue;
-            }
             // The PTR records are counted as made, so a Service over the version's remaining records is left out
             // whole; those of an address another Service has, or outside every reverse zone, are counted without
             // being written.
-            let cost = built.records.len() + built.pointers.len();
-            if cost > budget {
-                left_out.services += 1;
-                continue;
-            }
-            budget -= cost;
-            left_out.endpoints += built.endpoints;
-            left_out.names += built.names;
-            records.extend(built.records);
-            for (address, target, of_endpoint) in built.pointers {
-                if of_endpoint {
-                    endpoints.insert((address, rank, target));
+            if !built.oversized {
+                let cost = built.cost();
+                if cost > budget {
+                    services += 1;
                     continue;
                 }
-                let owner = (namespace, service.name(), target);
-                match services.entry(address) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(owner);
-                    }
-                    Entry::Occupied(mut entry) => {
-                        if owner < *entry.get() {
-                            entry.insert(owner);
-                        }
-                    }
-                }
+                budget -= cost;
+            }
+            let key = (namespace.clone(), service.name().clone());
+            records.extend(index.add(key, held.seq, built, bound, &mut addresses));
+        }
+        index.settle(&addresses, bound);
+        for &address in &addresses {
+            if let Some((n, _, pointers)) = index.pointers(settings, address) {
+                reverse[n].extend(pointers);
             }
         }
-        // `CoreDNS` `serviceRecordForIP` (`reverse.go`): the Service whose address it is, else each endpoint's name.
-        // An address keeps `bound` endpoint targets, the first by the age of their Service, then by name, as the set
-        // orders them.
-        let mut kept: (Option<IpAddr>, usize) = (None, 0);
-        let endpoint_targets = (endpoints.iter())
-            .filter(|(address, ..)| !services.contains_key(address))
-            .filter(|(address, ..)| {
-                kept = match kept {
-                    (Some(last), n) if last == *address => (Some(last), n + 1),
-                    _ => (Some(*address), 1),
-                };
-                let keep = kept.1 <= bound;
-                left_out.pointers += usize::from(!keep);
-                keep
-            })
-            .map(|(address, _, target)| (*address, target));
-        let targets = (services.iter())
-            .map(|(&address, (_, _, target))| (address, target))
-            .chain(endpoint_targets);
-        for (address, target) in targets {
-            let owner = Name::reverse(address);
-            let within = (settings.reverse.iter().enumerate())
-                .filter(|(_, apex)| owner.is_within(apex))
-                .max_by_key(|(_, apex)| apex.label_count());
-            if let Some((n, _)) = within {
-                let ptr = RData::Ptr(target.clone());
-                reverse[n].push(Record::new(owner, Class::IN, ttl, &ptr));
-            }
-        }
-        let limits = Limits {
-            // A headless Service's name holds an address per ready endpoint.
-            records_per_rrset: Limits::default().records_per_rrset.max(bound),
-            ..Limits::default()
-        };
+        let limits = limits(settings);
         let load = |apex: &Name<'static>, records: Vec<Record<'static>>| {
             Zone::from_records(apex.clone(), records, &limits)
-                .map(|loaded| loaded.zone)
+                .map(|loaded| Arc::new(loaded.zone))
                 .map_err(|report| BuildError::Zone {
                     apex: apex.clone(),
                     report,
                 })
         };
-        Ok(Version {
+        let version = Version {
             zone: load(&settings.zone, records)?,
             reverse: (settings.reverse.iter().zip(reverse))
                 .map(|(apex, records)| load(apex, records))
                 .collect::<Result<_, _>>()?,
             namespaces: self.namespaces.clone(),
             serial,
-            left_out,
+            left_out: LeftOut {
+                services,
+                ..index.left_out()
+            },
             ns_addressed,
-        })
+        };
+        Ok((version, index))
     }
 
     /// The apex's records (D221): the SOA and NS of the zone and of each reverse zone, `ns.dns.<zone>`'s addresses,
     /// `dns-version.<zone>`'s TXT.
-    fn apex(&self, serial: Serial) -> Result<Apex, BuildError> {
+    pub(crate) fn apex(&self, serial: Serial) -> Result<Apex, BuildError> {
         let settings = &self.settings;
         let zone = &settings.zone;
         let ttl = settings.ttl.get();
@@ -296,27 +262,27 @@ struct SrvSet {
 
 /// The records of a Service, and the PTR targets of its addresses.
 #[derive(Default)]
-struct Built {
+pub(crate) struct Built {
     /// The records.
-    records: Vec<Record<'static>>,
+    pub(crate) records: Vec<Record<'static>>,
     /// Each address, the name it is of, and whether it is an endpoint's.
-    pointers: Vec<(IpAddr, Name<'static>, bool)>,
+    pub(crate) pointers: Vec<(IpAddr, Name<'static>, bool)>,
     /// Endpoints left out by the bound.
-    endpoints: usize,
+    pub(crate) endpoints: usize,
     /// Records left out by a name too long.
-    names: usize,
+    pub(crate) names: usize,
     /// The SRV records of `srv` sets so far, which become records at the end.
     srv_records: usize,
     /// Whether the Service's records and PTR targets pass `bounds.records_per_service`: the work stopped there, the
     /// rest of the fields are partial.
-    oversized: bool,
+    pub(crate) oversized: bool,
 }
 
 impl Built {
     /// The records of `service` (D221), its endpoints those of `slices`, and its addresses' PTR targets when there
     /// is a reverse zone. Stops, [`oversized`](Self::oversized), once its records and PTR targets pass
     /// `bounds.records_per_service`: the bound applies to the work, not to its result alone.
-    fn of(settings: &Settings, service: &Service, slices: Option<&Slices>) -> Self {
+    pub(crate) fn of(settings: &Settings, service: &Service, slices: Option<&Slices>) -> Self {
         let (zone, ttl) = (&settings.zone, settings.ttl.get());
         let pointers = !settings.reverse.is_empty();
         let mut built = Self::default();
@@ -442,6 +408,11 @@ impl Built {
         }
     }
 
+    /// The records and PTR targets: what `bounds.records` counts.
+    pub(crate) fn cost(&self) -> usize {
+        self.records.len() + self.pointers.len()
+    }
+
     /// Whether the records, the PTR targets and the SRV records so far pass `bounds.records_per_service`.
     fn is_over(&self, settings: &Settings) -> bool {
         self.records.len() + self.pointers.len() + self.srv_records
@@ -486,7 +457,7 @@ pub(crate) fn apex_names(zone: &Name<'_>) -> Option<(Name<'static>, Name<'static
 }
 
 /// `labels` prepended to `parent`; `None` when a label or the name is too long.
-fn child(labels: &[&[u8]], parent: &Name<'_>) -> Option<Name<'static>> {
+pub(crate) fn child(labels: &[&[u8]], parent: &Name<'_>) -> Option<Name<'static>> {
     Name::from_labels(labels.iter().copied().chain(parent.labels())).ok()
 }
 

@@ -1,0 +1,249 @@
+//! A version spliced from the last (D231) is the version a full build gives, hosts and order of RDATA included, which
+//! the `Debug` of the versions compares, and its changes are each zone's difference (RFC 1995 §4): the watches'
+//! captured events in order, and sequences of the captured objects, changed in one place, applied and deleted.
+
+use std::sync::Arc;
+
+use dedens_kubernetes::{
+    Bounds, Change, EndpointSlice, Event, List, Mirror, Namespace, Namespaces, Next, Selector,
+    Service, Settings,
+};
+use dedens_proto::Serial;
+use dedens_zone::{Limits, Zone};
+use k8s_openapi::api::core::v1 as core;
+use k8s_openapi::api::discovery::v1 as discovery;
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+use crate::build::{BEFORE, api, events, items, selected_namespaces, settings};
+use crate::util::Mapped;
+
+/// A mirror of `settings` holding the three lists, its Namespaces those `namespaces` gives.
+fn listed(settings: Settings, namespaces: Vec<Namespace>) -> Mirror {
+    let mut mirror = Mirror::new(settings);
+    mirror.replace(List::Services(items("services")));
+    mirror.replace(List::Slices(items("endpointslices")));
+    mirror.replace(List::Namespaces(namespaces));
+    mirror
+}
+
+/// The next version of `mirror`, of `serial`, checked against a full build and against the last version `last`:
+/// whether it was spliced.
+#[track_caller]
+fn checked(mirror: &mut Mirror, last: &mut Option<Next>, serial: Serial) -> bool {
+    let next = mirror.build_next(serial).expect("a version");
+    let full = mirror.build(serial).expect("a version");
+    assert_eq!(format!("{:?}", next.version), format!("{full:?}"));
+    let spliced = next.changes.is_some();
+    if let (Some(old), Some(changes)) = (last.as_ref(), next.changes.as_ref()) {
+        // A headless name holds as many addresses as `bounds.endpoints`, past a zone file's limit of a set.
+        let limits = Limits {
+            records_per_rrset: usize::MAX,
+            ..Limits::default()
+        };
+        let zones = |version: &dedens_kubernetes::Version| {
+            std::iter::once(Arc::clone(&version.zone))
+                .chain(version.reverse.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let changesets = std::iter::once(&changes.zone).chain(&changes.reverse);
+        for ((old, new), changeset) in zones(&old.version)
+            .iter()
+            .zip(zones(&next.version))
+            .zip(changesets)
+        {
+            assert_eq!(*changeset, Zone::diff(old, &new).expect("ahead"));
+            let applied = old.apply(changeset, &limits).expect("applies").zone;
+            assert_eq!(applied, *new);
+        }
+    }
+    *last = Some(next);
+    spliced
+}
+
+/// Every event of the watch captures, each applied and the next version built, is spliced from the last into the
+/// version a full build gives; the first version is built in full.
+#[test]
+fn d231_each_watch_event_splices_the_version_a_full_build_gives() {
+    let mut mirror = listed(settings(), items("namespaces"));
+    let mut last = None;
+    assert!(!checked(&mut mirror, &mut last, BEFORE));
+    let mut spliced = 0;
+    for (n, event) in (1..).zip(events()) {
+        mirror.apply(event);
+        let serial = Serial::new(BEFORE.get() + n);
+        spliced += usize::from(checked(&mut mirror, &mut last, serial));
+    }
+    assert!(spliced > 5, "{spliced} versions spliced");
+}
+
+/// A list replaced builds the next version in full, as a key left out by a bound may come back with it; so does a
+/// version that `bounds.records` leaves a Service out of, and the one after it.
+#[test]
+fn d231_a_relist_or_a_service_left_out_builds_in_full() {
+    let mut mirror = listed(settings(), items("namespaces"));
+    let mut last = None;
+    assert!(!checked(&mut mirror, &mut last, Serial::new(1)));
+    mirror.replace(List::Services(items("services")));
+    assert!(!checked(&mut mirror, &mut last, Serial::new(2)));
+    let event = events().into_iter().next().expect("an event");
+    mirror.apply(event);
+    assert!(checked(&mut mirror, &mut last, Serial::new(3)));
+
+    let mut bounded = settings();
+    bounded.bounds.records = 40;
+    let mut mirror = listed(bounded, items("namespaces"));
+    let mut last = None;
+    assert!(!checked(&mut mirror, &mut last, Serial::new(1)));
+    let left_out = last.as_ref().map(|next| next.version.left_out.services);
+    assert!(left_out > Some(0), "{left_out:?}");
+    for (n, event) in (2..).zip(events().into_iter().take(3)) {
+        mirror.apply(event);
+        assert!(!checked(&mut mirror, &mut last, Serial::new(n)));
+    }
+}
+
+/// The object `T` mapped from `api` edited as JSON by `edit`.
+#[track_caller]
+fn edited<T: Mapped>(api: &T::Api, edit: impl FnOnce(&mut serde_json::Value)) -> T
+where
+    T::Api: serde::Serialize,
+{
+    let mut json = serde_json::to_value(api).expect("JSON");
+    edit(&mut json);
+    let api: T::Api = serde_json::from_value(json).expect("an object");
+    T::try_from(&api).expect("mapped")
+}
+
+/// The objects the sequences take from: the lists, every object of the watches, and the lists' changed in one place:
+/// a Service of the addresses of another named first, slices moved to another Service, a copy of a slice of another
+/// Service sharing its addresses.
+struct Pool {
+    services: Vec<Service>,
+    slices: Vec<EndpointSlice>,
+    namespaces: Vec<Namespace>,
+}
+
+impl Pool {
+    fn new() -> Self {
+        let (mut services, mut slices, mut namespaces) = (
+            items("services"),
+            items("endpointslices"),
+            items("namespaces"),
+        );
+        for event in events() {
+            match event {
+                Event::Service(Change::Applied(object) | Change::Deleted(object)) => {
+                    services.push(object);
+                }
+                Event::Slice(Change::Applied(object) | Change::Deleted(object)) => {
+                    slices.push(object);
+                }
+                Event::Namespace(Change::Applied(object) | Change::Deleted(object)) => {
+                    namespaces.push(object);
+                }
+                Event::Service(Change::Refused(_))
+                | Event::Slice(Change::Refused(_))
+                | Event::Namespace(Change::Refused(_)) => {}
+            }
+        }
+        let named_ports: core::Service = api("services", "named-ports");
+        services.push(edited(&named_ports, |json| {
+            json["metadata"]["name"] = "aa-twin".into();
+        }));
+        let label = |slice: &str, service: &str| {
+            let api: discovery::EndpointSlice = api("endpointslices", slice);
+            let service = service.to_owned();
+            edited::<EndpointSlice>(&api, move |json| {
+                json["metadata"]["labels"]["kubernetes.io/service-name"] = service.into();
+            })
+        };
+        slices.push(label("db-gkh2p", "manual"));
+        slices.push(label("manual-ipv4", "db"));
+        let db: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
+        slices.push(edited(&db, |json| {
+            json["metadata"]["name"] = "db-copy".into();
+            json["metadata"]["labels"]["kubernetes.io/service-name"] = "not-ready".into();
+        }));
+        Self {
+            services,
+            slices,
+            namespaces,
+        }
+    }
+
+    /// The event of `op`: the kind of object, its position, whether it goes.
+    fn event(&self, (kind, at, gone): (u8, usize, bool)) -> Event {
+        fn change<T: Clone>(objects: &[T], at: usize, gone: bool) -> Change<T> {
+            let object = objects[at % objects.len()].clone();
+            if gone {
+                Change::Deleted(object)
+            } else {
+                Change::Applied(object)
+            }
+        }
+        match kind {
+            0 => Event::Service(change(&self.services, at, gone)),
+            1 => Event::Slice(change(&self.slices, at, gone)),
+            _ => Event::Namespace(change(&self.namespaces, at, gone)),
+        }
+    }
+}
+
+/// Settings of the captured cluster, its namespace filter, NS Service, reverse zones and bounds varied.
+fn varied() -> impl Strategy<Value = Settings> {
+    let bound = |small: std::ops::RangeInclusive<usize>, default: usize| {
+        prop_oneof![small.prop_map(|n| n), Just(default)]
+    };
+    let defaults = Bounds::default();
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        bound(1..=3, defaults.endpoints),
+        bound(10..=80, defaults.records),
+        bound(2..=12, defaults.records_per_service),
+    )
+        .prop_map(
+            |(labelled, ns_service, reverse, endpoints, records, per_service)| {
+                let mut settings = settings();
+                if labelled {
+                    let selector = Selector::new([("team", "platform")]).expect("a selector");
+                    settings.namespaces = Namespaces::Labelled(selector);
+                }
+                if !ns_service {
+                    settings.ns_service = None;
+                }
+                if !reverse {
+                    settings.reverse.clear();
+                }
+                settings.bounds.endpoints = endpoints;
+                settings.bounds.records = records;
+                settings.bounds.records_per_service = per_service;
+                settings
+            },
+        )
+}
+
+proptest! {
+    /// Any sequence of the pool's objects applied and deleted, under any filter and bounds, each change followed by
+    /// a version: each version spliced is the one a full build gives.
+    #[test]
+    fn d231_any_sequence_of_changes_splices_the_version_a_full_build_gives(
+        settings in varied(),
+        ops in vec((0..3_u8, any::<usize>(), any::<bool>()), 1..24),
+    ) {
+        let pool = Pool::new();
+        let namespaces = match settings.namespaces {
+            Namespaces::Labelled(_) => selected_namespaces("team", "platform"),
+            Namespaces::All | Namespaces::Listed(_) => items("namespaces"),
+        };
+        let mut mirror = listed(settings, namespaces);
+        let mut last = None;
+        checked(&mut mirror, &mut last, Serial::new(1));
+        for (n, op) in (2..).zip(ops) {
+            mirror.apply(pool.event(op));
+            checked(&mut mirror, &mut last, Serial::new(n));
+        }
+    }
+}

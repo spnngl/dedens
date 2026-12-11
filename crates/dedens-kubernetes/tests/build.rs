@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use dedens_kubernetes::{
@@ -23,7 +24,7 @@ use k8s_openapi::{ListableResource, Metadata};
 use crate::util::{List as Parsed, Mapped, body, replace};
 
 /// The serial `CoreDNS` answered with before the watches' changes, and after.
-const BEFORE: Serial = Serial::new(1_796_548_949);
+pub(crate) const BEFORE: Serial = Serial::new(1_796_548_949);
 /// See [`BEFORE`].
 const AFTER: Serial = Serial::new(1_796_548_974);
 
@@ -47,7 +48,7 @@ const NOT_COMPARED: [(&str, &str); 5] = [
 
 /// The settings of the captured cluster: `CoreDNS`'s Corefile (`kubernetes cluster.local in-addr.arpa ip6.arpa`,
 /// `ttl 30`), the NS addresses kube-dns's.
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     let mut settings = Settings::new(name("cluster.local."));
     settings.reverse = vec![name("in-addr.arpa."), name("ip6.arpa.")];
     settings.ns_service = Some(ServiceKey {
@@ -58,13 +59,13 @@ fn settings() -> Settings {
 }
 
 #[track_caller]
-fn name(text: &str) -> Name<'static> {
+pub(crate) fn name(text: &str) -> Name<'static> {
     text.parse().expect("a name")
 }
 
 /// The objects of the list capture `capture`, none refused.
 #[track_caller]
-fn items<T: Mapped>(capture: &str) -> Vec<T> {
+pub(crate) fn items<T: Mapped>(capture: &str) -> Vec<T> {
     let list = Parsed::<T>::parse(&body(capture)).expect("a list");
     assert_eq!(list.refused(), [], "{capture}");
     list.items().to_vec()
@@ -72,7 +73,7 @@ fn items<T: Mapped>(capture: &str) -> Vec<T> {
 
 /// The item `name` of the list capture `capture`, as the API wrote it.
 #[track_caller]
-fn api<T>(capture: &str, name: &str) -> T
+pub(crate) fn api<T>(capture: &str, name: &str) -> T
 where
     T: ListableResource + Metadata<Ty = ObjectMeta> + DeserializeOwned,
 {
@@ -136,7 +137,7 @@ fn changes<T: Mapped>(capture: &str) -> Vec<Change<T>> {
 }
 
 /// Every event of the three watch captures, each resource's in order.
-fn events() -> Vec<Event> {
+pub(crate) fn events() -> Vec<Event> {
     let services = changes::<Service>("services-watch")
         .into_iter()
         .map(Event::Service);
@@ -163,6 +164,7 @@ fn records(zone: &Zone) -> Vec<String> {
 fn all_records(version: &Version) -> Vec<String> {
     std::iter::once(&version.zone)
         .chain(&version.reverse)
+        .map(Arc::as_ref)
         .flat_map(records)
         .collect()
 }
@@ -250,6 +252,7 @@ fn answered(answer: &dedens_zone::Answer<'_>) -> Vec<String> {
 fn zone_of<'v>(version: &'v Version, name: &Name<'_>) -> Option<&'v Zone> {
     std::iter::once(&version.zone)
         .chain(&version.reverse)
+        .map(Arc::as_ref)
         .filter(|zone| name.is_within(zone.apex()))
         .max_by_key(|zone| zone.apex().label_count())
 }
@@ -603,6 +606,7 @@ fn d115_each_bound_of_a_version_leaves_the_newest_out_and_counts_it() {
     assert!(version.left_out.services > 0, "{:?}", version.left_out);
     let kept: usize = std::iter::once(&version.zone)
         .chain(&version.reverse)
+        .map(Arc::as_ref)
         .map(Zone::record_count)
         .sum();
     assert!(kept <= 40, "{kept} records");
@@ -621,6 +625,7 @@ fn d115_the_records_bound_is_reached_exactly() {
         let version = build(&listed(settings.clone()), BEFORE);
         let records: usize = std::iter::once(&version.zone)
             .chain(&version.reverse)
+            .map(Arc::as_ref)
             .map(Zone::record_count)
             .sum();
         (records, version.left_out.services)
@@ -819,7 +824,7 @@ fn d225_the_default_bounds() {
 }
 
 /// The Namespaces of the list capture carrying the label `key` of `value`.
-fn selected_namespaces(key: &str, value: &str) -> Vec<Namespace> {
+pub(crate) fn selected_namespaces(key: &str, value: &str) -> Vec<Namespace> {
     let list: k8s_openapi::List<core::Namespace> =
         serde_json::from_slice(&body("namespaces")).expect("a list");
     (list.items.iter())
