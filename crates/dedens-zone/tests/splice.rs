@@ -212,6 +212,51 @@ fn a_splice_warns_of_the_touched_names_only() {
     assert_eq!(format!("{:?}", spliced.zone), format!("{:?}", applied.zone));
 }
 
+/// RFC 6672 §2.4: a DNAME taken from a name that keeps other records frees the names below it, which a splice leaves to
+/// a build.
+#[test]
+fn a_dname_taken_out_frees_the_names_below() {
+    let dname = "q DNAME \\# 11 0178076578616d706c6500";
+    let kept = ["q TXT \"q\"", "w.q A 192.0.2.9", "x MX 10 w.q"];
+    let old = zone(&text(1, kept.into_iter().chain([dname]))).expect("a zone");
+    let new = zone(&text(2, kept.into_iter())).expect("a zone");
+    let diff = Zone::diff(&old, &new).expect("ahead");
+    let spliced = old.splice(&diff, &Limits::default()).expect("splices").zone;
+    assert_eq!(format!("{spliced:?}"), format!("{new:?}"));
+}
+
+/// A splice is held to the limits a build is held to: a version at its records, RDATA bytes and names splices, its
+/// report free of the warning of a name it did not touch; one over each is refused, as `Zone::apply` refuses it.
+#[test]
+fn a_splice_is_held_to_the_limits() {
+    let old = zone(&text(1, ["d NS ns.d", "a A 192.0.2.1"].into_iter())).expect("a zone");
+    let lines = ["d NS ns.d", "a A 192.0.2.1", "a A 192.0.2.2", "c.b.a TXT \"c\""];
+    let new = zone(&text(2, lines.into_iter())).expect("a zone");
+    let diff = Zone::diff(&old, &new).expect("ahead");
+    let rdata_bytes = (new.nodes())
+        .flat_map(|(_, node)| node.rrsets())
+        .flat_map(|(_, set)| set.rdatas())
+        .map(|rdata| rdata.wire().len())
+        .sum();
+    let at = Limits {
+        records: new.record_count(),
+        rdata_bytes,
+        names: new.nodes().len(),
+        ..Limits::default()
+    };
+    let spliced = old.splice(&diff, &at).expect("splices");
+    assert_eq!(spliced.zone, new);
+    assert_eq!(spliced.report.warnings, [], "no warning of the delegation");
+    let over = [
+        Limits { records: at.records - 1, ..at.clone() },
+        Limits { rdata_bytes: at.rdata_bytes - 1, ..at.clone() },
+        Limits { names: at.names - 1, ..at.clone() },
+    ];
+    for limits in over {
+        assert!(old.splice(&diff, &limits).is_err(), "{limits:?}");
+    }
+}
+
 /// A record outside the units is not the units' to replace.
 #[test]
 fn a_replace_with_a_record_outside_its_units_is_refused() {

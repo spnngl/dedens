@@ -310,6 +310,21 @@ exclude_re = [
   'updates\.rs:\d+:\d+: replace (match guard error\.kind\(\) != std::io::ErrorKind::NotFound with (true|false)|!= with ==) in (discard|save)$',
   # Two equal owners of the PTR of a Service's address (D225) are the same target: `<=` keeps the same record `<` does.
   'build\.rs:\d+:\d+: replace < with <= in Mirror::build$',
+  # The Services marked to build again (D231) before the first version, after a relist or under every namespace:
+  # the next version is built in full, or the Services built again give the records they gave, so the version is
+  # the same and only the work differs.
+  'mirror\.rs:\d+:\d+: replace (Mirror::tracks -> bool with true|&& with \|\|) in Mirror::tracks$',
+  'mirror\.rs:\d+:\d+: replace \|\| with && in Mirror::touch_namespace$',
+  # An address's claims kept once empty (D231) give no PTR and leave nothing out, as no claims do: memory only.
+  'next\.rs:\d+:\d+: replace Claims::is_empty -> bool with false$',
+  # The capacities of a splice's keys and nodes (D231), and the names gaining an address that it looks for among
+  # the hosts with none: `||` adds names that had one or have none, which resolve no host; `!gained.is_empty()` and
+  # `unresolved` only spare finding again the hosts of a node, which finds what it found. The work differs, not the
+  # zone.
+  'keys\.rs:\d+:\d+: replace Keys::byte_len -> usize with (0|1)$',
+  'splice\.rs:\d+:\d+: replace \+ with \* in Zone::merge$',
+  'splice\.rs:\d+:\d+: replace (gains_address -> bool with true|&& with \|\| in gains_address)$',
+  'splice\.rs:\d+:\d+: replace (&& with \|\| in (renumber|unresolved)|< with <= in unresolved|unresolved -> bool with true)$',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never
