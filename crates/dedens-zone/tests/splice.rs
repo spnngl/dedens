@@ -4,7 +4,7 @@
 //! compares: the example zones of RFC 1034 and RFC 1995, and zones of names with empty non-terminals between them,
 //! hosts, a wildcard, a delegation and a DNAME, each version a choice of lines.
 
-use dedens_proto::{Class, Record, Ttl};
+use dedens_proto::{Class, Name, Record, Ttl};
 use dedens_testkit::dns;
 use dedens_zone::{Changeset, Kind, Limits, Loaded, Node, Unit, WarningKind, Zone};
 use proptest::collection::vec;
@@ -120,6 +120,58 @@ fn records_of(zone: &Zone, units: &[Unit]) -> Vec<Record<'static>> {
             })
         })
         .collect()
+}
+
+/// Whether `spliced` has the `RRset`s of every name with a record `diff` leaves alone at the address they have in
+/// `old`: those nodes were copied, not built again as a fallback to [`Zone::apply`] does, which gives the same zone.
+fn shares(old: &Zone, spliced: &Zone, diff: &Changeset) -> bool {
+    let touched: Vec<&Name<'static>> = [diff.from_soa()]
+        .into_iter()
+        .chain(diff.removed())
+        .chain(diff.added())
+        .map(|record| &record.name)
+        .collect();
+    old.nodes()
+        .filter(|(name, node)| node.rrsets().len() > 0 && !touched.contains(name))
+        .all(|(name, node)| {
+            spliced.node(name).is_some_and(|copy| {
+                node.rrsets().len() == copy.rrsets().len()
+                    && node
+                        .rrsets()
+                        .zip(copy.rrsets())
+                        .all(|((_, old), (_, new))| {
+                            std::ptr::eq(old.rdatas().as_ptr(), new.rdatas().as_ptr())
+                        })
+            })
+        })
+}
+
+/// A splice copies the names a change leaves alone, and builds a name an empty non-terminal stood for: a record added
+/// at `b.a`, which only `c.b.a` made a name, is a splice, not a fallback to a build.
+#[test]
+fn a_splice_copies_the_names_a_change_leaves_alone() {
+    let kept = ["c.b.a TXT \"c\"", "x MX 10 y.x", "y.x A 192.0.2.5"];
+    let old = zone(&text(1, kept.into_iter().chain(["a A 192.0.2.1"]))).expect("a zone");
+    let new = zone(&text(2, kept.into_iter().chain(["a A 192.0.2.2"]))).expect("a zone");
+    let diff = Zone::diff(&old, &new).expect("ahead");
+    let spliced = old.splice(&diff, &Limits::default()).expect("splices").zone;
+    assert!(shares(&old, &spliced, &diff));
+    let applied = old.apply(&diff, &Limits::default()).expect("applies").zone;
+    assert!(!shares(&old, &applied, &diff), "a build copies nothing");
+
+    let new = zone(&text(
+        3,
+        kept.into_iter().chain(["a A 192.0.2.1", "b.a A 192.0.2.3"]),
+    ))
+    .expect("a zone");
+    let old = zone(&text(2, kept.into_iter().chain(["a A 192.0.2.1"]))).expect("a zone");
+    let diff = Zone::diff(&old, &new).expect("ahead");
+    let spliced = old.splice(&diff, &Limits::default()).expect("splices").zone;
+    assert!(
+        shares(&old, &spliced, &diff),
+        "a record at an empty non-terminal"
+    );
+    assert_eq!(format!("{spliced:?}"), format!("{new:?}"));
 }
 
 /// RFC 1995 §7: the example's first version spliced into its third is the third, as the changeset applied gives it.
@@ -301,12 +353,19 @@ proptest! {
         prop_assume!(old.is_some());
         let old = old.expect("a zone");
         let limits = Limits::default();
+        let cut = |mask: &[bool]| {
+            chosen(mask).any(|line| line.starts_with("d NS") || line.starts_with("q DNAME"))
+        };
         if let Some(new) = zone(&text(2, chosen(&new_lines))) {
             let diff = Zone::diff(&old, &new).expect("ahead");
             let spliced = old.splice(&diff, &limits).expect("splices").zone;
             let applied = old.apply(&diff, &limits).expect("applies").zone;
             prop_assert_eq!(format!("{spliced:?}"), format!("{applied:?}"));
             prop_assert_eq!(&spliced, &new);
+            // Without a cut or a DNAME in either version the splice is made, not left to a build.
+            if !cut(&old_lines) && !cut(&new_lines) {
+                prop_assert!(shares(&old, &spliced, &diff), "a splice falls back to a build");
+            }
         }
 
         let mut units: Vec<Unit> = units()
@@ -325,9 +384,6 @@ proptest! {
         let expected = zone(&text(2, lines));
         let records = expected.as_ref().map(|zone| records_of(zone, &units)).unwrap_or_default();
         let replaced = old.replace(&units, records, &limits);
-        let cut = |mask: &[bool]| {
-            chosen(mask).any(|line| line.starts_with("d NS") || line.starts_with("q DNAME"))
-        };
         let near_cut = CUT.iter().any(|name| units.iter().any(|unit| holds(unit, name)));
         match (replaced, expected) {
             (Some(replaced), Some(expected)) => {
