@@ -461,7 +461,7 @@ impl<'l> Builder<'l> {
             .into_iter()
             .map(|(name, pending)| {
                 let node = self.node(&name, Kind::Authoritative, pending);
-                (name, node)
+                (name.into_shared(), node)
             })
             .collect();
         self.report.warnings = self.warnings;
@@ -746,7 +746,7 @@ impl<'l> Builder<'l> {
             }
         }
         let node = self.node(&name, kind, pending);
-        nodes.push((name, node));
+        nodes.push((name.into_shared(), node));
     }
 
     fn node(&mut self, name: &Name<'_>, kind: Kind, pending: Pending) -> Node {
@@ -859,12 +859,12 @@ pub(crate) const fn host_types(kind: Kind) -> &'static [RecordType] {
 pub(crate) fn hosts_of(nodes: &[(Name<'static>, Node)], keys: &Keys, at: usize) -> Hosts {
     let (owner, node) = nodes.get(at)?;
     let types = host_types(node.kind());
-    let hosts: Box<[Host]> = node
+    let hosts: Vec<Host> = node
         .rrsets()
         .filter(|(rtype, _)| types.contains(rtype))
         .flat_map(|(rtype, set)| distinct_hosts(nodes, keys, owner, rtype, set))
         .collect();
-    (!hosts.is_empty()).then(|| Box::new(hosts))
+    (!hosts.is_empty()).then(|| hosts.into())
 }
 
 /// The SOA of the apex's node: its data, its TTL, its RDATA as the node holds it.
@@ -887,7 +887,7 @@ pub(crate) fn empty_non_terminals<'n, 'a>(
     apex_labels: usize,
 ) -> impl Iterator<Item = Name<'static>> + use<'n, 'a> {
     let shared = previous.map_or(apex_labels, |previous| previous.shared_labels(name));
-    (shared + 1..name.label_count()).map(|depth| name.ancestor(depth))
+    (shared + 1..name.label_count()).map(|depth| name.ancestor(depth).into_shared())
 }
 
 /// Whether `name` is a wildcard: its first label is `*` (RFC 4592 §2.1.1).
