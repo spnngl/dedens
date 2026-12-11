@@ -91,6 +91,13 @@ pub const KNOWN: &[Known] = &[
         reason: "`ns.dns.<zone>` has the addresses of dedensd's own Service (D221); CoreDNS's, kube-dns's",
     },
     Known {
+        stems: &["ns.dns.AAAA"],
+        parts: &[Part::Answer, Part::Authority],
+        runs: &[Run::Live],
+        reason: "`ns.dns.<zone>` has the IPv6 address of dedensd's own Service, dual-stack (D228) on kind's \
+                 dual-stack cluster (D221); CoreDNS's, kube-dns's, IPv4 alone, so NODATA",
+    },
+    Known {
         stems: &["external-name.A", "external-name.AAAA"],
         parts: &[Part::Answer],
         runs: BOTH,
