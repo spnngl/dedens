@@ -449,6 +449,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "kubernetes_splice"
+path = "fuzz_targets/kubernetes_splice.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 # The workspace's lint tables, copied: this crate is a workspace of its own.

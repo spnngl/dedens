@@ -19,9 +19,10 @@ use crate::{Entry, TARGETS};
 const FLIPS: usize = 512;
 /// Truncation points tried per seed.
 const CUTS: usize = 200;
-/// Targets that run a whole resolution on an input (30 s for all the variants), which try every
-/// n-th variant only, so that the test stays under ten seconds: the fuzz run does the rest.
-const THINNED: &[(&str, usize)] = &[("resolve_replay", 4)];
+/// Targets that run a whole resolution (30 s for all the variants) or builds of the captured cluster's zones (90 s)
+/// on an input, which try every n-th variant only, so that the test stays under ten seconds: the fuzz run does the
+/// rest.
+const THINNED: &[(&str, usize)] = &[("resolve_replay", 4), ("kubernetes_splice", 12)];
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,6 +99,10 @@ fn kubernetes() -> Vec<(String, Vec<u8>)> {
             "endpointslices-db",
             "namespaces",
             "services",
+            "services-watch",
+            "endpointslices-watch",
+            "namespaces-watch",
+            "churn-endpointslices-watch",
         ] {
             let path = dir.join(format!("{name}.json"));
             let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
