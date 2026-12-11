@@ -120,6 +120,10 @@ pub struct Node {
     pub(crate) hosts: Hosts,
 }
 
+// A field added to `Node` is paid by every node of every version (D231): its size is held.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Node>() == 88);
+
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
         // Every field is named, so one added later fails to compile until it is decided whether it counts.

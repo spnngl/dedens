@@ -69,6 +69,10 @@ enum Repr<'a> {
     Packed { msg: &'a [u8], start: u16, len: u8 },
 }
 
+// A shared name keeps the size the owned one had (D231): the `Arc<[u8]>` is a fat pointer like the `Box<[u8]>`.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Name<'static>>() == 24);
+
 impl<'a> Name<'a> {
     /// The root, `.`.
     #[must_use]
