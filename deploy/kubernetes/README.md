@@ -140,5 +140,7 @@ whatever they say. Namespaced Roles cannot do it (`docs/TODECIDE.md`, "Kubernete
 - Stop: `preStop` sleeps 5 s (CoreDNS's `lameduck`), as kube-proxy and the EndpointSlices still send queries while
   the pod ends, and SIGTERM closes the listeners at once (D222). `maxUnavailable: 0` and the PodDisruptionBudget keep
   one pod up through a rollout or a drain. A rolling restart under 250 queries in 25 s lost none on kind.
-- Resources are kubeadm's CoreDNS values, until `docs/benchmarks.md` has `dedensd`'s memory per 10 000 Services.
+- Resources from `docs/benchmarks.md` "Kubernetes against CoreDNS" (D230): `dedensd` holds 8 MiB and 7.7 MiB a
+  thousand Services once it answers (CoreDNS 7.3), 400 MiB at its peak at 50 000. The request fits 10 000 Services and the limit 50 000:
+  scale both with your cluster. The CPU request is kubeadm's CoreDNS value; `dedensd` spends 9 to 14 µs a query.
   `threads: 2`: without it a pod with no CPU limit starts a thread per core of the node.

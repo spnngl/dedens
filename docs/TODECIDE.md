@@ -456,6 +456,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   with no tag, as the only tag, v0.1.0, predates the `kubernetes` source and the release workflow publishes `vX.Y.Z`
   tags alone. Default: the first release with the source sets the tag in the manifests and the README; until then
   `kustomize edit set image`.
+- Kubernetes change lag (D225, D230): a change reaches `dedensd`'s answers in 0.36 s at 10 000 Services and 1.5 s at
+  50 000 on the bench machine, CoreDNS's in 19 ms, as each version is a full build of the zone. Default: keep the
+  full build (D225's debounce bounds the rate); an incremental build when a cluster's churn asks for it, with a
+  `just bench-kubernetes` row to show it.
 
 ## Later
 
