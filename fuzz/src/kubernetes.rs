@@ -1,8 +1,15 @@
-//! Target of dedens-kubernetes: an object of the API server as k8s-openapi reads it, mapped (D223).
+//! Targets of dedens-kubernetes: an object of the API server as k8s-openapi reads it, mapped (D223); a version
+//! spliced from the last after each watch event, against a full build (D231).
 
-use dedens_kubernetes::{EndpointSlice, Endpoints, Invalid, Items, Namespace, Refusal, Service};
+use dedens_kubernetes::{
+    Change, EndpointSlice, Endpoints, Event, Invalid, Items, List as Listed, Mirror, Namespace,
+    Namespaces, Next, Refusal, Selector, Service, ServiceKey, Settings,
+};
+use dedens_proto::{Name, Serial};
+use dedens_zone::Limits;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1 as discovery;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::WatchEvent;
 use k8s_openapi::{List, ListableResource};
 use serde::de::DeserializeOwned;
 
@@ -84,4 +91,140 @@ fn shown(refusal: &Refusal) {
     assert!(!text.chars().any(char::is_control), "{refusal:?}");
     let bound = 2 * SHOWN + "/: ".len() + refusal.reason().to_string().len();
     assert!(text.len() <= bound, "{} bytes: {refusal:?}", text.len());
+}
+
+/// The captured cluster's lists (D220), what `kubernetes_splice` starts from.
+const SERVICES: &[u8] = include_bytes!("../../testdata/kubernetes/1.37/api/services.json");
+/// See [`SERVICES`].
+const SLICES: &[u8] = include_bytes!("../../testdata/kubernetes/1.37/api/endpointslices.json");
+/// See [`SERVICES`].
+const NAMESPACES: &[u8] = include_bytes!("../../testdata/kubernetes/1.37/api/namespaces.json");
+
+/// The events a run applies at most, each followed by a version: the cost of a run stays bounded.
+const EVENTS: usize = 64;
+
+/// The captured cluster's lists in a mirror, then arbitrary bytes read as the watches' lines, as kube-rs reads them:
+/// each line an event of a Service, an `EndpointSlice` or a Namespace, applied, and the next version built. The last
+/// byte sets the namespace filter, the NS Service and small bounds, so the full builds are reached too.
+///
+/// # Panics
+///
+/// When a version [`Mirror::build_next`] gives is not the one [`Mirror::build`] gives, hosts and order of RDATA
+/// included, when only one of them fails, or when the changes it gives are not those between the last version and it.
+/// The changes are held apart from the version here, as a debug build of the crate holds them only if this one is
+/// built with its assertions.
+pub fn kubernetes_splice(data: &[u8]) {
+    let events: Vec<Event> = (data.split(|&b| b == b'\n'))
+        .filter_map(event)
+        .take(EVENTS)
+        .collect();
+    if events.is_empty() {
+        return;
+    }
+    let mut mirror = Mirror::new(settings(data.last().copied().unwrap_or_default()));
+    mirror.replace(Listed::Services(listed(SERVICES)));
+    mirror.replace(Listed::Slices(listed(SLICES)));
+    mirror.replace(Listed::Namespaces(listed(NAMESPACES)));
+    // A headless name holds as many addresses as `bounds.endpoints`, past a zone file's limit of a set.
+    let limits = Limits {
+        records_per_rrset: usize::MAX,
+        ..Limits::default()
+    };
+    let mut last: Option<Next> = None;
+    for (n, event) in (1..).zip(std::iter::once(None).chain(events.into_iter().map(Some))) {
+        if let Some(event) = event {
+            mirror.apply(event);
+        }
+        let serial = Serial::new(n);
+        let next = mirror.build_next(serial);
+        let full = mirror.build(serial);
+        match (next, full) {
+            (Ok(next), Ok(full)) => {
+                assert!(
+                    format!("{:?}", next.version) == format!("{full:?}"),
+                    "the version spliced is not the one built in full"
+                );
+                if let (Some(old), Some(changes)) = (&last, &next.changes) {
+                    assert!(
+                        changes.between(&old.version, &next.version, &limits),
+                        "the changes are not those between the versions"
+                    );
+                }
+                last = Some(next);
+            }
+            (Err(_), Err(_)) => last = None,
+            (next, full) => panic!("{:?} against {:?}", next.err(), full.err()),
+        }
+    }
+}
+
+/// The settings of the captured cluster (`cluster.local`, both reverse trees, kube-dns the NS Service), `bits`
+/// choosing the namespace filter by the label `team=platform`, no NS Service, and small bounds of endpoints, of
+/// records and of a Service's records.
+fn settings(bits: u8) -> Settings {
+    let name = |text: &str| text.parse::<Name<'static>>().expect("a name");
+    let mut settings = Settings::new(name("cluster.local."));
+    settings.reverse = vec![name("in-addr.arpa."), name("ip6.arpa.")];
+    if bits & 1 != 0 {
+        let selector = Selector::new([("team", "platform")]).expect("a selector");
+        settings.namespaces = Namespaces::Labelled(selector);
+    }
+    if bits & 2 == 0 {
+        settings.ns_service = Some(ServiceKey {
+            namespace: "kube-system".parse().expect("a label"),
+            name: "kube-dns".parse().expect("a label"),
+        });
+    }
+    if bits & 4 != 0 {
+        settings.bounds.endpoints = 2;
+    }
+    if bits & 8 != 0 {
+        settings.bounds.records = 60;
+    }
+    if bits & 16 != 0 {
+        settings.bounds.records_per_service = 6;
+    }
+    settings
+}
+
+/// The objects of the list `body` that map.
+fn listed<T, O>(body: &[u8]) -> Vec<O>
+where
+    T: ListableResource + DeserializeOwned,
+    O: for<'a> TryFrom<&'a T>,
+{
+    let list: List<T> = serde_json::from_slice(body).expect("a captured list");
+    list.items
+        .iter()
+        .filter_map(|item| O::try_from(item).ok())
+        .collect()
+}
+
+/// The event of a watch's line, whichever resource's it is.
+fn event(line: &[u8]) -> Option<Event> {
+    changed::<core::Service, Service>(line)
+        .map(Event::Service)
+        .or_else(|| changed::<discovery::EndpointSlice, EndpointSlice>(line).map(Event::Slice))
+        .or_else(|| changed::<core::Namespace, Namespace>(line).map(Event::Namespace))
+}
+
+/// The change of a line read as a watch event of `T`, mapped: a refused object is [`Change::Refused`].
+fn changed<T, O>(line: &[u8]) -> Option<Change<O>>
+where
+    T: DeserializeOwned,
+    O: for<'a> TryFrom<&'a T, Error = Refusal>,
+{
+    let mapped = |object: &T, change: fn(O) -> Change<O>| match O::try_from(object) {
+        Ok(object) => change(object),
+        Err(refusal) => Change::Refused(refusal),
+    };
+    match serde_json::from_slice::<WatchEvent<T>>(line).ok()? {
+        WatchEvent::Added(object) | WatchEvent::Modified(object) => {
+            Some(mapped(&object, Change::Applied))
+        }
+        WatchEvent::Deleted(object) => Some(mapped(&object, Change::Deleted)),
+        WatchEvent::Bookmark { .. } | WatchEvent::ErrorStatus(_) | WatchEvent::ErrorOther(_) => {
+            None
+        }
+    }
 }

@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use std::{io, iter, thread};
 
 use dedens_kubernetes::{
-    BuildError, Hits, Label, LeftOut, List, Mirror, Namespaces, Resources, Selector, Settings,
-    next_serial,
+    BuildError, Hits, Label, LeftOut, List, Mirror, Namespaces, Next, Resources, Selector,
+    Settings, next_serial,
 };
 use dedens_proto::{Name, Serial};
 use dedens_server::{History, Pods};
@@ -76,7 +76,7 @@ const LEFT_OUT: &str = "dedensd_kubernetes_left_out";
 pub(crate) fn describe() {
     metrics::describe_counter!(
         BUILDS,
-        "Kubernetes zone versions built, by result: ok, or error (the last stays served) (D227)"
+        "Kubernetes zone versions built, by result: spliced from the last, full, or error (the last stays served) (D227, D231)"
     );
     metrics::describe_gauge!(
         BUILD_SECONDS,
@@ -382,13 +382,16 @@ impl Builder {
         let serial = next_serial(unix, last);
         let since = self.pending.take().map_or(now, |(first, _)| first);
         let start = Instant::now();
-        let built = self.mirror.build(serial);
+        let built = self.mirror.build_next(serial);
         let took = start.elapsed();
         let first = self.last.replace((Instant::now(), took)).is_none();
         metrics::gauge!(BUILD_SECONDS).set(took.as_secs_f64());
         self.report();
-        let version = match built {
-            Ok(version) => version,
+        let Next {
+            version,
+            changes: spliced,
+        } = match built {
+            Ok(next) => next,
             // `Settings::validate` refuses a cluster domain whose apex names do not fit, so these are a bug of the
             // zone's build: they would come again, the mirror unchanged, so `pending` is not restored (D227).
             Err(error @ (BuildError::TooLong(_) | BuildError::Zone { .. })) => {
@@ -397,7 +400,8 @@ impl Builder {
                 return None;
             }
         };
-        metrics::counter!(BUILDS, "result" => "ok").increment(1);
+        let result = if spliced.is_some() { "spliced" } else { "full" };
+        metrics::counter!(BUILDS, "result" => result).increment(1);
         let synced = self.mirror.synced();
         if first && !synced {
             let listed = self.mirror.listed();
@@ -422,16 +426,21 @@ impl Builder {
             );
         }
         self.ns_unaddressed = unaddressed;
+        // A version spliced brings each zone's changes; one built in full is compared with the last (D231).
+        let mut changesets = (spliced.into_iter())
+            .flat_map(|changes| iter::once(changes.zone).chain(changes.reverse));
         let zones: Vec<(Arc<Zone>, History)> = (iter::once(version.zone).chain(version.reverse))
             .map(|zone| {
                 let apex = zone.apex().clone();
+                let changeset = changesets.next();
                 let history = (self.zones.iter())
                     .find(|(old, _)| old.apex() == &apex)
                     .filter(|_| self.tuning.history.contains(&apex))
-                    .map_or_else(History::default, |(old, history)| {
-                        changes(&apex, old, &zone, history.clone())
+                    .map_or_else(History::default, |(old, history)| match changeset {
+                        Some(changeset) => (history.clone()).with(changeset, zone.record_count()),
+                        None => changes(&apex, old, &zone, history.clone()),
                     });
-                (Arc::new(zone), history)
+                (zone, history)
             })
             .collect();
         self.zones.clone_from(&zones);
@@ -1049,7 +1058,7 @@ mod tests {
         let after = Instant::now();
         builder.received(Watched::List(List::Namespaces(namespaces())), after, 1000);
         let due = builder.due().unwrap();
-        // The pause is a second at least; the quiet, 100 ms.
+        // The pause is a second at least; the quiet, 30 ms.
         assert!(
             due >= after + Duration::from_millis(500),
             "{:?}",
@@ -1121,6 +1130,61 @@ mod tests {
         (api.items.iter())
             .map(|namespace| namespace.try_into().unwrap())
             .collect()
+    }
+
+    /// D231: the first version and the one after a relist are built in full, a version after a watch's change is
+    /// spliced from the last; the IXFR history holds each version's changes either way.
+    #[test]
+    fn a_relist_builds_in_full() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let start = Instant::now();
+        let mut domain = domain(None);
+        domain.history = [domain.settings.zone.clone()].into();
+        let mut builder = Builder::new(domain, Vec::new(), start);
+        let lists = || {
+            [
+                List::Services(Vec::new()),
+                List::Slices(Vec::new()),
+                List::Namespaces(namespaces()),
+            ]
+        };
+        let mut tips = Vec::new();
+        metrics::with_local_recorder(&recorder, || {
+            for (n, relist) in [(1000, true), (1001, false), (1002, true)] {
+                if relist {
+                    for list in lists() {
+                        builder.received(Watched::List(list), start, n);
+                    }
+                } else {
+                    let gone = namespaces().pop().unwrap();
+                    let gone = dedens_kubernetes::Event::Namespace(
+                        dedens_kubernetes::Change::Deleted(gone),
+                    );
+                    builder.received(Watched::Event(gone), start, n);
+                }
+                let built = builder.build(start + FIRST_WAIT, n).unwrap();
+                tips.push(built.zones[0].1.tip().map(Serial::get));
+            }
+        });
+        let mut results: Vec<_> = (snapshotter.snapshot().into_vec().into_iter())
+            .filter(|(key, ..)| key.key().name() == BUILDS)
+            .flat_map(|(key, .., value)| {
+                let labels: Vec<_> = key.key().labels().map(|l| l.value().to_owned()).collect();
+                labels
+                    .into_iter()
+                    .map(move |label| (label, format!("{value:?}")))
+            })
+            .collect();
+        results.sort();
+        assert_eq!(
+            results,
+            [
+                ("full".to_owned(), "Counter(2)".to_owned()),
+                ("spliced".to_owned(), "Counter(1)".to_owned()),
+            ]
+        );
+        assert_eq!(tips, [None, Some(1001), Some(1002)]);
     }
 
     /// D227: a build exports its metrics, each described: what the mirror holds, and what its bound left out.

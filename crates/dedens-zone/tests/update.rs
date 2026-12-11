@@ -73,7 +73,12 @@ fn made(zone: &Zone, request: Message<'static>) -> (Rcode, Zone) {
         Err(error) => return (error.rcode(), zone.clone()),
     };
     match zone.update(&update, &Limits::default()) {
-        Ok(Some(Updated { loaded, .. })) => (Rcode::NOERROR, loaded.zone),
+        Ok(Some(Updated { changeset, loaded })) => {
+            // The update's version is spliced: what an apply of its changeset gives, hosts included (D231).
+            let applied = zone.apply(&changeset, &Limits::default()).expect("applies");
+            assert_eq!(format!("{:?}", loaded.zone), format!("{:?}", applied.zone));
+            (Rcode::NOERROR, loaded.zone)
+        }
         Ok(None) => (Rcode::NOERROR, zone.clone()),
         Err(rejection) => (rejection.rcode(), zone.clone()),
     }

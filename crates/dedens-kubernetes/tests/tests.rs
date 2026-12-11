@@ -3,5 +3,6 @@
 //! a capture changed, the change written beside.
 
 mod build;
+mod next;
 mod objects;
 mod util;

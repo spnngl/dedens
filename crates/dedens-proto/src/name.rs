@@ -5,6 +5,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::net::IpAddr;
 use core::str::FromStr;
+use std::sync::Arc;
 
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -60,10 +61,17 @@ enum Repr<'a> {
     Slice(&'a [u8]),
     /// The uncompressed wire form, built or copied.
     Owned(Box<[u8]>),
+    /// The uncompressed wire form, shared by the clones: those of the names of a zone, copied with no allocation
+    /// when a version is made from the last (D231).
+    Shared(Arc<[u8]>),
     /// A name with compression pointers starting at `start` in `msg`, checked when it was decoded; `len` is the
     /// length of its uncompressed wire form.
     Packed { msg: &'a [u8], start: u16, len: u8 },
 }
+
+// A shared name keeps the size the owned one had (D231): the `Arc<[u8]>` is a fat pointer like the `Box<[u8]>`.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Name<'static>>() == 24);
 
 impl<'a> Name<'a> {
     /// The root, `.`.
@@ -107,6 +115,7 @@ impl<'a> Name<'a> {
         let (msg, start) = match &self.0 {
             Repr::Slice(wire) => return wire,
             Repr::Owned(wire) => return wire,
+            Repr::Shared(wire) => return wire,
             Repr::Packed { msg, start, .. } => (*msg, usize::from(*start)),
         };
         unpack(msg, start, buf)
@@ -119,6 +128,7 @@ impl<'a> Name<'a> {
         match &self.0 {
             Repr::Slice(flat) => wire.copy_from_slice(flat),
             Repr::Owned(flat) => wire.copy_from_slice(flat),
+            Repr::Shared(flat) => wire.copy_from_slice(flat),
             Repr::Packed { msg, start, .. } => {
                 wire.copy_from_slice(unpack(msg, usize::from(*start), &mut [0; MAX_NAME_LEN]));
             }
@@ -131,6 +141,7 @@ impl<'a> Name<'a> {
         match &self.0 {
             Repr::Slice(wire) => Some(wire),
             Repr::Owned(wire) => Some(wire),
+            Repr::Shared(wire) => Some(wire),
             Repr::Packed { .. } => None,
         }
     }
@@ -165,6 +176,7 @@ impl<'a> Name<'a> {
         match &self.0 {
             Repr::Slice(wire) => wire.len(),
             Repr::Owned(wire) => wire.len(),
+            Repr::Shared(wire) => wire.len(),
             Repr::Packed { len, .. } => usize::from(*len),
         }
     }
@@ -181,6 +193,7 @@ impl<'a> Name<'a> {
         match &self.0 {
             Repr::Slice(wire) => Labels::new(wire, 0),
             Repr::Owned(wire) => Labels::new(wire, 0),
+            Repr::Shared(wire) => Labels::new(wire, 0),
             Repr::Packed { msg, start, .. } => Labels::new(msg, usize::from(*start)),
         }
     }
@@ -310,8 +323,22 @@ impl<'a> Name<'a> {
     pub fn into_owned(self) -> Name<'static> {
         match self.0 {
             Repr::Owned(wire) => Name(Repr::Owned(wire)),
+            Repr::Shared(wire) => Name(Repr::Shared(wire)),
             _ if self.is_root() => Name::root(),
             _ => Name(Repr::Owned(Box::from(self.to_wire(&mut [0; MAX_NAME_LEN])))),
+        }
+    }
+
+    /// The same name, its bytes shared by its clones, which then allocate nothing: as a zone holds its names, so
+    /// that a version made from the last copies them for a count (D231).
+    #[must_use]
+    pub fn into_shared(self) -> Name<'static> {
+        match self.0 {
+            Repr::Shared(wire) => Name(Repr::Shared(wire)),
+            _ if self.is_root() => Name::root(),
+            _ => Name(Repr::Shared(Arc::from(
+                self.to_wire(&mut [0; MAX_NAME_LEN]),
+            ))),
         }
     }
 
@@ -321,6 +348,7 @@ impl<'a> Name<'a> {
         Name(match &self.0 {
             Repr::Slice(wire) => Repr::Slice(wire),
             Repr::Owned(wire) => Repr::Slice(wire),
+            Repr::Shared(wire) => Repr::Slice(wire),
             Repr::Packed { msg, start, len } => Repr::Packed {
                 msg,
                 start: *start,
@@ -1145,6 +1173,31 @@ mod tests {
         let packed = Name::decode(&mut Reader::range(&msg, 12 + 13, msg.len())).unwrap();
         assert_eq!(packed.reborrow(), packed);
         assert_eq!(packed.reborrow().to_string(), "example.");
+    }
+
+    /// A shared name is the name, case kept, whatever it was made from, and its clones hold the same bytes.
+    #[test]
+    fn a_shared_name_is_the_name_and_its_clones_share_its_bytes() {
+        let msg = [&[0; 12][..], b"\x03Www\x07Example\x00", &[0xC0, 16]].concat();
+        let packed = Name::decode(&mut Reader::range(&msg, 12 + 13, msg.len())).unwrap();
+        for name in [parse("Www.Example."), packed, Name::root()] {
+            let shared = name.clone().into_shared();
+            let mut buf = ([0; MAX_NAME_LEN], [0; MAX_NAME_LEN]);
+            assert_eq!(shared.to_wire(&mut buf.0), name.to_wire(&mut buf.1));
+            assert!(shared.same_wire(&name), "{name}");
+            assert_eq!(shared.to_string(), name.to_string());
+            assert_eq!(shared.wire_len(), name.wire_len());
+            assert_eq!(shared.labels().count(), name.label_count());
+            assert_eq!(shared.copy_wire(&mut buf.0), name.to_wire(&mut buf.1));
+            assert_eq!(shared.reborrow(), name);
+            assert_eq!(shared.clone().into_owned(), name);
+            for clone in [shared.clone().into_shared(), shared.clone().into_owned()] {
+                assert!(
+                    core::ptr::eq(clone.flat().unwrap(), shared.flat().unwrap()),
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// `sorted`, in canonical order, whose names `Name::cmp` and the byte order of `Name::key` both put as listed.

@@ -147,7 +147,7 @@ impl Disk {
             let mut newer = None::<Zone>;
             for changeset in changes {
                 let from = newer.as_ref().unwrap_or(&zone);
-                newer = Some(from.apply(changeset, &Limits::default())?.zone);
+                newer = Some(from.splice(changeset, &Limits::default())?.zone);
             }
             Ok::<_, Report>(newer)
         });

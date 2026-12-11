@@ -1,5 +1,7 @@
 //! The names of a zone and the `RRset`s at them (D204).
 
+use std::sync::Arc;
+
 use dedens_proto::rdata::RData;
 use dedens_proto::{Name, RecordType, Ttl, WireRdata};
 
@@ -91,9 +93,9 @@ pub(crate) struct Host {
 }
 
 /// The hosts of a node, by the type of the `RRset` that names them (NS, MX or SRV) and then in the order of its
-/// records: those that have addresses to give. None, with nothing allocated, for a node without such hosts; a box
-/// of a box, as the pointer is one word and a node is read for every query.
-pub(crate) type Hosts = Option<Box<Box<[Host]>>>;
+/// records: those that have addresses to give. None, with nothing allocated, for a node without such hosts; shared
+/// by the copies of the node, as its `RRset`s are (D231).
+pub(crate) type Hosts = Option<Arc<[Host]>>;
 
 /// A name of the zone: its `RRset`s, and what the name is to answers.
 ///
@@ -110,12 +112,17 @@ pub struct Node {
     pub(crate) proof_only: bool,
     /// The NSEC3 records of the name and of its wildcard, found at load (D209).
     pub(crate) nsec3: Links,
-    /// By type.
-    pub(crate) rrsets: Vec<(RecordType, RrSet)>,
+    /// By type; shared by the copies of the node, so that a version made from the last copies a node for a count
+    /// (D231).
+    pub(crate) rrsets: Arc<[(RecordType, RrSet)]>,
     /// By the type covered.
     pub(crate) signatures: Vec<(RecordType, RrSet)>,
     pub(crate) hosts: Hosts,
 }
+
+// A field added to `Node` is paid by every node of every version (D231): its size is held.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Node>() == 88);
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
@@ -184,7 +191,7 @@ impl Node {
     /// A slice, as the hosts of one type are together (`Builder::finish` writes them `RRset` by `RRset`), so that the
     /// answer walks plain memory.
     pub(crate) fn hosts(&self, rtype: RecordType) -> &[Host] {
-        let all: &[Host] = self.hosts.as_deref().map_or(&[], |hosts| hosts);
+        let all: &[Host] = self.hosts.as_deref().unwrap_or_default();
         let Some(start) = all.iter().position(|host| host.rtype == rtype) else {
             return &[];
         };

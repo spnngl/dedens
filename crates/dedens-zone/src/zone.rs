@@ -25,6 +25,8 @@ pub struct Zone {
     /// The key of each node's name, in the same order.
     pub(crate) keys: Keys,
     pub(crate) records: usize,
+    /// The bytes of every record's RDATA, which [`Limits::rdata_bytes`](crate::Limits::rdata_bytes) bounds.
+    pub(crate) rdata_bytes: usize,
     /// The NSEC or NSEC3 chain the proofs come from (D209).
     pub(crate) denial: Denial,
 }

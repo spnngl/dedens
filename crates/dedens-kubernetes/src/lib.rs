@@ -9,11 +9,13 @@
 
 mod build;
 mod mirror;
+mod next;
 mod object;
 mod settings;
 
 pub use build::{BuildError, LeftOut, Version, next_serial};
 pub use mirror::{Change, Counts, Event, Hits, List, Mirror, Resources};
+pub use next::{Changes, Next};
 pub use object::{
     Endpoint, EndpointPort, EndpointSlice, Endpoints, Invalid, Items, Label, LabelError, Namespace,
     Protocol, Refusal, Service, ServiceKind, ServicePort,

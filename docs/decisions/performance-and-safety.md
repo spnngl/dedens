@@ -582,7 +582,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     answers (it would agree with itself, not with CoreDNS); `dedens` on the host through NodePorts (a port mapping per
     server in `kind.yaml`, and the manifests' Service patched); a client pod (a workload of ours in the cluster, and
     `dedens` in an image); the live job in the gate (minutes of image build and cluster, a network to pull from).
-- D230 (builds on D183, D213, D225, D227, D228, D229) `dedensd` serving a cluster domain is measured against CoreDNS's
+- D230 (builds on D183, D213, D225, D227, D228, D229; amended by D231) `dedensd` serving a cluster domain is measured against CoreDNS's
   `kubernetes` plugin on the same API server: `just bench-kubernetes` (`compare.sh kubernetes`, its measuring half
   `crates/dedens-bench/dnsperf/kubernetes/bench.py` on `compare.py`), results in `docs/benchmarks.md` "Kubernetes
   against CoreDNS (D230)". A regression is recorded, not a gate, as D213's.
@@ -615,7 +615,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     every 10 ms until the new address is answered and waits 1 s, 100 changes, p50 and p99.
   - Outcome (2026-12-11, D213's bench machine): `dedensd` answers 1.9 times lean CoreDNS's rate and 2.8 to 3 times
     the shipped one's, at a third of its CPU a query; idle memory alike (7.7 MiB a thousand Services, CoreDNS 7.3);
-    its lag 0.36 s at 10 000 Services and 1.5 s at 50 000, CoreDNS's 19 ms, a full build per version (D225).
+    its lag 0.36 s at 10 000 Services and 1.5 s at 50 000, CoreDNS's 19 ms, a full build per version (D225); with
+    D231's spliced versions 71 and 139 ms.
     `deploy/kubernetes/deployment.yaml`'s memory request (100 MiB, 10 000 Services) and limit (512 MiB, 50 000) are
     set from them.
   - Rejected: the servers as pods, measured through the cluster (above); `dnsperf` in a pod (the same); a fake API

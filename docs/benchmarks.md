@@ -3336,12 +3336,45 @@ an Apple M5 shared with other builds:
 | memory of a mirror (`alloc` - `dealloc` of `mirror`: Services whole, slices as `Ready`) | 18.1 MB | 90.9 MB |
 | memory of a version (`alloc` - `dealloc` + `grow` - `shrink` of `build`) | 23.0 MB | 116.5 MB |
 | peak of `build` (`max alloc`, the mirror apart) | 38.4 MB | 192.3 MB |
+| `splice`: `Zone::splice` of `apply`'s changes (D231) | 2.42 ms | 14.0 ms |
+| `first`: the first `Mirror::build_next`, a full build and the index (D231) | 58.5 ms | 324 ms |
+| `build_next`: the version after `apply`'s slice change, spliced from the last (D231) | 2.0 ms | 10.7 ms |
+| memory of the index (`first`'s `alloc` - `dealloc` less `build`'s, D231) | 5.1 MB | 24.5 MB |
+| peak of `build_next` (`max alloc`, D231) | 10.5 MB | 53.0 MB |
 
-- Strategy: a full build per version. `Zone::apply` copies and walks the zone (D207), 86-96 % of a build, and it
-  needs the records the old objects made, which the mirror would have to keep; a version costs 460 bytes a record.
+The D231 rows are from 2026-12-11, names, RRsets and hosts shared by versions, when the others measured: `build`
+59.7 and 329 ms (peak 42.3 and 210.2 MB), `apply` 48.6 and 265 ms, `diff` 4.9 and 24.6 ms, `mirror` 6.2 and
+35.2 ms. Before the sharing, each copied node a deep copy: `splice` 2.42 and 14.0 ms, `build_next` 2.0 and 10.7 ms
+(peak 17.7 and 89.7 MB), and 17 and 55 ms under the image's musl and mimalloc (a Linux VM on the M5, `dedensd`'s
+bench timing its builds), 5 and 22 ms with the sharing. The index held a `BTreeSet` of PTR targets an address at
+first: 62 MB at 50 000 Services, 24.5 MB in sorted vectors.
+
+The sharing changes the storage of every authoritative zone; its answer path, `main` then the change on D213's
+machine (`just bench-compare <mode> 1`, 3 rounds, load 0.9 to 3.0, a k3s active; thousands of queries a second,
+medians and ranges, and CPU µs a query at the common rate; `2026-12-11T143803Z-authoritative.json` to
+`152026Z-authoritative.json` in [`comparison/results/`](comparison/results/)):
+
+| Run | Knot | NSD | `dedensd` | `dedensd` / Knot | CPU µs, `dedensd` |
+|---|---|---|---|---|---|
+| `authoritative`, `main` | 96.6 (92.4-102.3) | 89.8 | 87.8 (86.9-90.7) | 0.91 | 12.0 |
+| `authoritative`, `main` again | 103.1 (91.5-108.6) | 90.7 | 85.8 (80.4-87.6) | 0.83 | 11.5 |
+| `authoritative`, D231 | 97.9 (97.8-99.2) | 91.9 | 82.9 (81.9-90.3) | 0.85 | 11.1 |
+| `authoritative`, D231 again | 102.1 (94.1-106.5) | 93.7 | 83.3 (82.2-87.3) | 0.82 | 11.7 |
+| `authoritative-dnssec`, `main` | 97.5 (87.4-97.7) | 94.4 | 82.2 (77.9-82.3) | 0.84 | 12.8 |
+| `authoritative-dnssec`, D231 | 92.5 (92.3-103.4) | 83.6 | 77.3 (75.8-81.0) | 0.84 | 13.4 |
+
+Within the noise, the ranges overlapping and the CPU a query at the common rate alike; the saturation medians 3 to
+5 % lower, under the 1.15 a gain needs. `cargo bench -p dedens-bench --bench zone` on the M5, before and after:
+`answer_zone`, `reply_*` and `lookup_*` alike or faster (`deep` 521 to 458 ns, `h4000.example.` 138 to 49),
+`update_dedens` 29.9 to 1.19 ms (D216's splice), `apply_nsec3` 139 to 104 ms.
+
+- Strategy: a version spliced from the last (D231: `build_next` splices the touched names, 3 % of a build at 10 000
+  and 50 000 Services; a full build at the first version and at a relist); D225 built each in full, the figures
+  below. `Zone::apply` copies and walks the zone
+  (D207), 86-96 % of a build, and it needs the records the old objects made, which the mirror would have to keep; a version costs 460 bytes a record.
   The bench builds with the oldest minor's types (1.35) and reads its captures; a slice's name being generated, the
   slices are found by their Service and IPv4.
-- Debounce: quiet 100 ms, at most 1 s of changes waited for, then at least max(1 s, the last build's duration) from
+- Debounce: quiet 100 ms (D231: 30 ms), at most 1 s of changes waited for, then at least max(1 s, the last build's duration) from
   the end of a build to the start of the next, builds never queuing. Step 01's churn capture (a Deployment's ready
   pods 1 to 13 to 3) brought 78 slice changes in 12 s, up to 22 in a second, an IPv4 and an IPv6 slice changed
   together each time: a build every 1.3 s at most under such a stream at 50 000 Services (a 0.32 s build after a 1 s
@@ -3349,7 +3382,8 @@ an Apple M5 shared with other builds:
   after a build starts waits out that build, the pause and the next build: 0.32 + 1 + 0.32 s; step 08 adds the
   swap). The serial, a second a version at most, stays behind the clock.
 - `Bounds::RECORDS` 2^20: twice the 100 000 Services of `Bounds::SERVICES` in this shape, about 480 MB a version.
-- Peak memory: the mirror, the version served and the build in progress. At 50 000 Services 91 + 117 + 192 = 400 MB;
+- Peak memory: the mirror, the version served and the build in progress (D231: plus the index, 24.5 MB, and a
+  splice's 53 MB peak in place of a build's 210 but at a relist). At 50 000 Services 91 + 117 + 192 = 400 MB;
   at 100 000 Services and slices and 2^20 records about 180 + 480 + 800 = 1.5 GB, and 1.7 GB at the 200 000 slices
   `Bounds::SLICES` allows (the mirror doubling at most, to 360 MB). A Service's
   records are built before they are counted: at most `records_per_service` of them, 65 536, 30 MB.
@@ -3401,9 +3435,18 @@ shared with other builds, macOS system allocator:
 | swap, built to reloaded, median (max) | 0.2 ms (0.6) | 0.5 ms (1.3) |
 | resident set, the lists served | 158 MiB | 679 MiB |
 | resident set, after 10 changes | 130 MiB | 607 MiB |
+| D231, spliced versions, quiet 100 ms (2026-12-11): change to answer, median (fastest, slowest) | 108 ms (106, 111) | 126 ms (123, 142) |
+| D231, quiet 100 ms: swap, built to reloaded, median (max) | 0.2 ms (0.2) | 0.5 ms (0.6) |
+| D231, quiet 100 ms: resident set, the lists served | 163 MiB | 746 MiB |
+| D231, quiet 100 ms: resident set, after 10 changes | 179 MiB | 580 MiB |
+| D231, quiet 30 ms, shared nodes (2026-12-11): change to answer, median (fastest, slowest) | 39 ms (36, 44) | 47 ms (42, 55) |
+| D231, quiet 30 ms: swap, built to reloaded, median (max) | 0.4 ms (0.7) | 0.6 ms (0.7) |
+| D231, quiet 30 ms: resident set, the lists served | 167 MiB | 773 MiB |
+| D231, quiet 30 ms: resident set, after 10 changes | 172 MiB | 811 MiB |
 
 - Where the time goes: the debounce's quiet 100 ms, the build (58 and 318 ms, D225) and the diff kept for IXFR (5
-  and 26 ms); the swap, the pipeline built again around the same `Arc<Zone>`s, is under 2 ms *here*: the configuration holds the
+  and 26 ms); with D231, the quiet (30 ms) and `build_next` (1.4 and 7 ms), whose changesets the IXFR history takes;
+  the swap, the pipeline built again around the same `Arc<Zone>`s, is under 2 ms *here*: the configuration holds the
   two cluster zones alone, and a rebuild from the text last read costs what the rest of a configuration costs (zone
   files read for their changes, lists, stages), which this bench does not measure. The debounce's rate
   stays D225's (at least max(1 s, the last build) between builds): the swap adds nothing worth spacing builds for.
@@ -3474,6 +3517,7 @@ container's `memory.peak` (page cache too) over its life, a start and its runs:
 | 10 000 | 80 / 94-99 / 100-107 | 94 / 69 / 94-99 | 101 / 73 / 103-108 |
 | 50 000 | 374 / 395-411 / 453-491 | 395 / 260 / 395-402 | 395 / 258 / 379-403 |
 | per 10 000, idle (0 to 50 000) | 73.0 | 77.4 | 77.2 |
+| D231 (2026-12-11), idle at 10 000 / 50 000 / per 10 000 | 80 / 355 / 69.1 | 99 / 342 / 66.8 | 100 / 420 / 82.2 |
 
 - Idle, `dedensd` holds about as much as CoreDNS a Service: 7.7 MiB a thousand Services against 7.3. What it holds
   1 s after its first answer is not its steady state: a saturation run later its container holds a third less (260
@@ -3492,10 +3536,26 @@ new address, then waits 1 s; 100 changes per server and size, none timed out (30
 |---|---|---|---|
 | 10 000 | 19 / 40 | 363 / 404 | 377 / 420 |
 | 50 000 | 19 / 32 | 1 517 / 1 691 | 1 511 / 1 661 |
+| 10 000, D231 quiet 100 ms, nodes copied | 18 / 30 | 171 / 191 | 161 / 192 |
+| 50 000, D231 quiet 100 ms, nodes copied | 18 / 79 | 333 / 386 | 291 / 375 |
+| 10 000, D231 | 18 / 31 | 71 / 91 | 71 / 81 |
+| 50 000, D231 | 17 / 35 | 139 / 171 | 136 / 163 |
 
 - CoreDNS answers from its informers' store, changed in place by each watched change: its lag is the watch's, 19 ms
   at both sizes. `dedensd` builds a version of the zone whole after D225's quiet 100 ms (D227), so its lag grows
   with the cluster: the D227 bench's 175 and 481 ms on the M5 are 363 and 1 517 here, on slower cores (D213's
   1-core runs: `dedensd` 70.9 thousand q/s here, 182.3 on the M5). At 50 000 a build may outlast the 1 s
   between a change answered and the next, so part of that lag can be D225's spacing of builds (at least max(1 s,
-  the last build)); the run does not separate them. `docs/TODECIDE.md` has the question.
+  the last build)); the run does not separate them.
+- D231 (2026-12-11): a version spliced from the last, the work of a change, not of the cluster. The quiet then is
+  most of the lag: at 100 ms the user's bound, 150 ms p50 at 50 000 Services, was missed; 30 ms, the version's
+  nodes sharing what they leave alone (no copy of a node's RRsets), gives 71 ms at 10 000 and 139 at 50 000.
+  The rest is the watch (CoreDNS's 18 ms), the spliced version (1.4 and 7 ms on the M5) and the probe's 10 ms.
+  That sums to some 80 ms at 50 000 on this host, 50 to 60 ms short of the 139: what remains grows with the zone
+  (71 ms at 10 000, 139 at 50 000, against 150 for the target) and is not measured: the copy of the node vector,
+  the counts of the nodes shared, the drop of the last version and the swap of a reload are the candidates
+  (`docs/TODECIDE.md`).
+  The files are `2026-12-11T114010Z-kubernetes.json` (quiet 100 ms) and `132407Z-kubernetes.json` in
+  [`comparison/results/`](comparison/results/). Idle memory as before; saturation, thousands
+  of queries a second, `dedensd` 117.7 (83.9-151.4) and 120.3 (101.9-138.7), CoreDNS lean 69.4 and 71.1: below the
+  first run's medians (145.0 and 128.8) and within their ranges, CoreDNS lower too at 10 000 (77.2).

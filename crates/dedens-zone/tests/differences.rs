@@ -423,6 +423,15 @@ fn an_rrset_is_equal_to_the_same_records_in_another_order() {
 
 // --- Applying a changeset that is wrong ---
 
+/// The report of `zone` refusing `changeset`: [`Zone::splice`] refuses it as [`Zone::apply`] does (D231).
+#[track_caller]
+fn refused(zone: &Zone, changeset: &Changeset, limits: &Limits) -> dedens_zone::Report {
+    let report = zone.apply(changeset, limits).expect_err("refused");
+    let spliced = zone.splice(changeset, limits).err();
+    assert_eq!(spliced.as_ref(), Some(&report), "a splice refuses as apply");
+    report
+}
+
 fn kinds(report: dedens_zone::Report) -> Vec<(Option<(usize, usize)>, ErrorKind)> {
     report
         .errors
@@ -436,9 +445,7 @@ fn kinds(report: dedens_zone::Report) -> Vec<(Option<(usize, usize)>, ErrorKind)
 fn s4_a_changeset_from_another_version_is_refused() {
     let zone = version(5, "");
     let changeset = changeset(1, 2, &[], &["www A 192.0.2.1"]).expect("valid");
-    let report = zone
-        .apply(&changeset, &Limits::default())
-        .expect_err("wrong version");
+    let report = refused(&zone, &changeset, &Limits::default());
     assert_eq!(
         kinds(report),
         [(
@@ -462,9 +469,7 @@ fn s4_a_record_to_remove_that_the_zone_lacks_is_refused_with_its_place() {
         &[],
     )
     .expect("valid");
-    let report = zone
-        .apply(&changeset, &Limits::default())
-        .expect_err("absent");
+    let report = refused(&zone, &changeset, &Limits::default());
     assert_eq!(
         kinds(report.clone()),
         [
@@ -543,9 +548,7 @@ fn s7_2_8_the_proof_only_mark_follows_the_changes_applied() {
 fn a_change_that_breaks_the_zone_is_refused_by_the_checks_of_a_load() {
     let zone = version(1, "www A 192.0.2.1\n");
     let cname = changeset(1, 2, &[], &["www CNAME ns"]).expect("valid");
-    let report = zone
-        .apply(&cname, &Limits::default())
-        .expect_err("CNAME beside A");
+    let report = refused(&zone, &cname, &Limits::default());
     assert_eq!(
         kinds(report),
         [(
@@ -566,7 +569,7 @@ fn a_change_that_breaks_the_zone_is_refused_by_the_checks_of_a_load() {
         }
     };
     let no_ns = Changeset::new(soa(1), soa(2), vec![apex_ns], vec![]).expect("valid");
-    let report = zone.apply(&no_ns, &Limits::default()).expect_err("no NS");
+    let report = refused(&zone, &no_ns, &Limits::default());
     assert_eq!(kinds(report), [(None, ErrorKind::NoApexNs)]);
 }
 
@@ -595,9 +598,7 @@ fn a_change_past_the_rdata_bytes_is_refused_and_removals_make_room() {
     let same = changeset(1, 2, &["t TXT \"ab\""], &["t TXT \"cd\""]).expect("valid");
     assert!(zone.apply(&same, &limits).is_ok());
     let bigger = changeset(1, 2, &["t TXT \"ab\""], &["t TXT \"cdef\""]).expect("valid");
-    let report = zone
-        .apply(&bigger, &limits)
-        .expect_err("two bytes too many");
+    let report = refused(&zone, &bigger, &limits);
     assert!(matches!(
         report.errors.first().map(|e| &e.kind),
         Some(ErrorKind::Limit { limit, .. }) if *limit == limits.rdata_bytes
@@ -621,9 +622,7 @@ fn s4_an_added_record_has_its_place_in_the_sequence_as_its_line() {
         &["a A 192.0.2.5", "b A 192.0.2.6", "www CNAME ns"],
     )
     .expect("valid");
-    let report = zone
-        .apply(&change, &Limits::default())
-        .expect_err("CNAME beside A");
+    let report = refused(&zone, &change, &Limits::default());
     // Old SOA 1, removed 2, new SOA 3, added 4, 5 and 6.
     assert_eq!(
         kinds(report),
@@ -644,7 +643,7 @@ fn a_change_past_a_limit_is_refused() {
         ..Limits::default()
     };
     let more = changeset(1, 2, &[], &["www A 192.0.2.1"]).expect("valid");
-    let report = zone.apply(&more, &limits).expect_err("one record too many");
+    let report = refused(&zone, &more, &limits);
     assert!(matches!(
         report.errors.first().map(|e| &e.kind),
         Some(ErrorKind::Limit { limit, .. }) if *limit == zone.record_count()

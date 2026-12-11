@@ -4,8 +4,10 @@
 //! `10.in-addr.arpa.`. `mirror`: the objects cloned into a mirror, its `alloc` less its `dealloc` the memory of a
 //! mirror; `build`: a version from the mirror, its `alloc` less its `dealloc` the memory of a version;
 //! `apply`: `Zone::apply` of the changes one `EndpointSlice` change makes (an endpoint of a headless Service
-//! replaced), the incremental build, given the changes; `diff`: `Zone::diff` of the two versions (step 08, for a zone
-//! with a `transfer` list).
+//! replaced), given the changes; `diff`: `Zone::diff` of the two versions (step 08, for a zone with a `transfer`
+//! list); `splice`: `Zone::splice` of the same changes (D231); `first`: the first `Mirror::build_next`, a full build
+//! and the index of what each Service made, its `alloc` less its `dealloc`, less `build`'s, the memory of the index;
+//! `build_next`: the version after that one slice change, spliced from the last (D231).
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -201,7 +203,7 @@ fn versions(count: usize) -> (Version, Version) {
 
 /// The zones of a version: the cluster domain's, then the reverse zones'.
 fn zones(version: &Version) -> impl Iterator<Item = &Zone> {
-    std::iter::once(&version.zone).chain(&version.reverse)
+    (std::iter::once(&version.zone).chain(&version.reverse)).map(AsRef::as_ref)
 }
 
 /// The limits of the versions built (`records_per_rrset` raised to `bounds.endpoints`).
@@ -253,4 +255,47 @@ fn diff(bencher: Bencher<'_, '_>, count: usize) {
             .map(|(old, new)| Zone::diff(old, new).expect("a changeset"))
             .collect::<Vec<_>>()
     });
+}
+
+#[divan::bench(args = SERVICES, sample_count = 10, sample_size = 1)]
+fn splice(bencher: Bencher<'_, '_>, count: usize) {
+    let (before, after) = versions(count);
+    let changesets: Vec<Changeset> = zones(&before)
+        .zip(zones(&after))
+        .map(|(old, new)| Zone::diff(old, new).expect("a changeset"))
+        .collect();
+    let limits = limits();
+    bencher.bench_local(|| {
+        zones(black_box(&before))
+            .zip(&changesets)
+            .map(|(zone, changeset)| zone.splice(changeset, &limits).expect("splices"))
+            .collect::<Vec<_>>()
+    });
+}
+
+#[divan::bench(args = SERVICES, sample_count = 10, sample_size = 1)]
+fn first(bencher: Bencher<'_, '_>, count: usize) {
+    let objects = Objects::new(count);
+    bencher
+        .with_inputs(|| objects.mirror())
+        .bench_local_values(|mut mirror| {
+            mirror.build_next(Serial::new(1)).expect("a version");
+            mirror
+        });
+}
+
+#[divan::bench(args = SERVICES, sample_count = 10, sample_size = 1)]
+fn build_next(bencher: Bencher<'_, '_>, count: usize) {
+    let mut mirror = Objects::new(count).mirror();
+    mirror.build_next(Serial::new(1)).expect("a version");
+    let template: discovery::EndpointSlice = ipv4_slice("db");
+    let moved = slice_shifted(&template, "ns0", "s0", 0, 3 * count);
+    assert!(mirror.apply(Event::Slice(Change::Applied(moved))));
+    bencher
+        .with_inputs(|| mirror.clone())
+        .bench_local_refs(|mirror| {
+            let next = mirror.build_next(Serial::new(2)).expect("a version");
+            assert!(next.changes.is_some(), "spliced");
+            next
+        });
 }
