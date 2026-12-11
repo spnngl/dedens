@@ -15,6 +15,64 @@ pub(crate) fn wildcard_key<'b>(parent: &[u8], buf: &'b mut [u8; MAX_KEY_LEN]) ->
     Some(star)
 }
 
+/// [`Keys`] put together from runs of another's and keys one by one, in canonical order: those of a splice, which
+/// copies the keys of the nodes it copies (D231).
+pub(crate) struct Spliced {
+    bytes: Vec<u8>,
+    starts: Vec<usize>,
+}
+
+impl Spliced {
+    /// Room for `nodes` keys of `bytes` bytes in all, as many as the keys spliced from are a good guess of.
+    pub(crate) fn with_capacity(nodes: usize, bytes: usize) -> Self {
+        let mut starts = Vec::with_capacity(nodes + 1);
+        starts.push(0);
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            starts,
+        }
+    }
+
+    /// Adds the key of the next node.
+    pub(crate) fn push(&mut self, key: &[u8]) {
+        self.bytes.extend_from_slice(key);
+        self.starts.push(self.bytes.len());
+    }
+
+    /// Adds the keys of `from`'s nodes in `range`, the next nodes: one copy of their bytes.
+    ///
+    /// # Panics
+    ///
+    /// When `range` is past `from`'s nodes.
+    pub(crate) fn extend(&mut self, from: &Keys, range: core::ops::Range<usize>) {
+        let starts = from
+            .starts
+            .get(range.start..=range.end)
+            .expect("a run within the nodes");
+        let (&first, rest) = starts
+            .split_first()
+            .expect("a range's end is past its start");
+        let end = rest.last().copied().unwrap_or(first);
+        let shift = self.bytes.len();
+        self.bytes
+            .extend_from_slice(from.bytes.get(first..end).expect("starts within the bytes"));
+        self.starts
+            .extend(rest.iter().map(|start| start - first + shift));
+    }
+
+    pub(crate) fn finish(self) -> Keys {
+        let keys = Keys {
+            bytes: self.bytes.into_boxed_slice(),
+            starts: self.starts.into_boxed_slice(),
+        };
+        debug_assert!(
+            (1..keys.len()).all(|at| keys.get(at - 1) < keys.get(at)),
+            "node keys in canonical order, as the nodes are"
+        );
+        keys
+    }
+}
+
 /// The key of each node, [`Name::key`], in the nodes' order, end to end in one buffer: a bisection compares bytes
 /// with `memcmp`, where comparing names reads each label from its length byte, and reads the keys from two
 /// arrays rather than a box per name. Knot searches its zones by the same kind of key (`knot_dname_lf`).
@@ -44,15 +102,7 @@ impl Keys {
             bytes.extend_from_slice(name.key(&mut buf));
             starts.push(bytes.len());
         }
-        let keys = Self {
-            bytes: bytes.into_boxed_slice(),
-            starts: starts.into_boxed_slice(),
-        };
-        debug_assert!(
-            (1..keys.len()).all(|at| keys.get(at - 1) < keys.get(at)),
-            "node keys in canonical order, as the nodes are"
-        );
-        keys
+        Spliced { bytes, starts }.finish()
     }
 
     /// How many nodes there are: the one count every search is bounded by.
@@ -83,6 +133,11 @@ impl Keys {
     /// When `at` is past the nodes.
     pub(crate) fn search_before(&self, key: &[u8], at: usize) -> Result<usize, usize> {
         self.bisect(key, at)
+    }
+
+    /// How many bytes the keys take.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
     }
 
     fn bisect(&self, key: &[u8], count: usize) -> Result<usize, usize> {
