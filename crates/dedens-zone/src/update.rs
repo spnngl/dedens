@@ -126,7 +126,7 @@ impl Zone {
             let at_apex = *name == self.apex;
             let sets = touched.entry(name.clone().into_owned()).or_insert_with(|| {
                 self.node(name)
-                    .map_or_else(Vec::new, |node| node.rrsets.clone())
+                    .map_or_else(Vec::new, |node| node.rrsets.to_vec())
             });
             match change {
                 Change::Add(record) => add(sets, record, at_apex),
