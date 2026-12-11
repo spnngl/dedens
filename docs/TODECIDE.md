@@ -451,6 +451,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   with no tag, as the only tag, v0.1.0, predates the `kubernetes` source and the release workflow publishes `vX.Y.Z`
   tags alone. Default: the first release with the source sets the tag in the manifests and the README; until then
   `kustomize edit set image`.
+- Kubernetes: the lag past the quiet grows with the zone (D231): 71 ms at 10 000 Services, 139 at 50 000 on D230's
+  machine against 150 for the target, some 50 to 60 ms of the 139 unexplained by the watch, the quiet, the probe and
+  the spliced build. Default: not chased; a profile of `build_next` and of the swap at 50 000 (the node vector's
+  copy, the counts of the nodes shared, the drop of the last version) when the margin matters.
 
 ## Later
 

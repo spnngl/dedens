@@ -4200,7 +4200,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     reverse zones, and returns each zone's changeset. A full build (`changes` `None`) at the first version, after a
     relist (`relists`, a `replace`), while a Service is left out by a bound, when the version nears
     `bounds.records`, or when `replace` declines: the relist is the safety net (user's choice, 2026-12-11), with no
-    periodic comparison in a release build. Debug builds assert the spliced version equals `Mirror::build`'s.
+    periodic comparison in a release build. Debug builds assert the spliced version equals `Mirror::build`'s and
+    its changes are the difference of the versions (`Changes::between`).
   - Versions share what a copy leaves alone, in every authoritative zone (D204, D206): a node's name is
     `Name`'s `Shared` form (`Arc<[u8]>`, `into_shared` at `finish`), its RRsets an `Arc<[..]>` and its hosts an
     `Option<Arc<[Host]>>`, so a copied node is a few counts, its hosts copied only when one moved. A deep copy made
@@ -4217,7 +4218,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - The debounce's quiet is 30 ms (D225's 100 ms): the controller writes a dual-stack Service's two slices 4 ms apart
     at the median, 23 ms at most (40 syncs on kind 1.37), and one version must hold both, as a second waits the
     pause, 1 s. The lag holds the quiet whole: at 100 ms the user's bound, 150 ms p50 at 50 000 Services on D230's
-    machine, was missed.
+    machine, was missed. The margin is 7 ms over the worst gap seen, on an idle kind: a controller made slow by
+    load writes the two slices further apart, and a second version follows, a second late, which is a cost
+    in lag only: both versions are correct, and no counter tells how often it happens.
   - Cost (`docs/benchmarks.md` "Kubernetes zone build (D225)", "The cluster domain's swap", D230's lag), M5: one
     Service changed spliced in 1.3 and 6.7 ms at 10 000 and 50 000 Services (`Zone::replace`), `build_next` 1.4 and
     7.1 ms, the full build 60 and 329 ms; a change answered 39 and 47 ms after its event (175 and 481 before). D230's
@@ -4230,7 +4233,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: a persistent tree of nodes shared by versions (every search reads the nodes as one sorted slice, and
     the copy of the vector left in `build_next` is within the bound); a comparison with a full build every N versions in a release
     build (twice the cost, and the relists already rebuild); `Zone::apply` of the mirror's changes (D225: it needs the
-    old records and costs a build); a quiet of 20 ms (the 23 ms gap splits a sync in two versions, a second apart).
+    old records and costs a build); a checked `Local` changeset type (one outside it refused), rejected for falling back to
+    `Zone::apply` instead; a quiet of 20 ms (the 23 ms gap splits a sync in two
+    versions, a second apart).
 
 - D232 (amends D204, D214) A transfer out's time, `TRANSFER_TIME`, is tested on a stepped clock, not by a deadline the
   simulator sets: `send` (`serve/tcp.rs`) takes the deadline as a parameter, so a unit test gives it one the thread's

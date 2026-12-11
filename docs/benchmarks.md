@@ -3368,8 +3368,9 @@ Within the noise, the ranges overlapping and the CPU a query at the common rate 
 `answer_zone`, `reply_*` and `lookup_*` alike or faster (`deep` 521 to 458 ns, `h4000.example.` 138 to 49),
 `update_dedens` 29.9 to 1.19 ms (D216's splice), `apply_nsec3` 139 to 104 ms.
 
-- Strategy: a full build per version (D231: `build_next` splices the touched names, 3 % of a build at 10 000 and
-  50 000 Services; a full build at the first version and at a relist). `Zone::apply` copies and walks the zone
+- Strategy: a version spliced from the last (D231: `build_next` splices the touched names, 3 % of a build at 10 000
+  and 50 000 Services; a full build at the first version and at a relist); D225 built each in full, the figures
+  below. `Zone::apply` copies and walks the zone
   (D207), 86-96 % of a build, and it needs the records the old objects made, which the mirror would have to keep; a version costs 460 bytes a record.
   The bench builds with the oldest minor's types (1.35) and reads its captures; a slice's name being generated, the
   slices are found by their Service and IPv4.
@@ -3550,6 +3551,10 @@ new address, then waits 1 s; 100 changes per server and size, none timed out (30
   most of the lag: at 100 ms the user's bound, 150 ms p50 at 50 000 Services, was missed; 30 ms, the version's
   nodes sharing what they leave alone (no copy of a node's RRsets), gives 71 ms at 10 000 and 139 at 50 000.
   The rest is the watch (CoreDNS's 18 ms), the spliced version (1.4 and 7 ms on the M5) and the probe's 10 ms.
+  That sums to some 80 ms at 50 000 on this host, 50 to 60 ms short of the 139: what remains grows with the zone
+  (71 ms at 10 000, 139 at 50 000, against 150 for the target) and is not measured: the copy of the node vector,
+  the counts of the nodes shared, the drop of the last version and the swap of a reload are the candidates
+  (`docs/TODECIDE.md`).
   The files are `2026-12-11T114010Z-kubernetes.json` (quiet 100 ms) and `132407Z-kubernetes.json` in
   [`comparison/results/`](comparison/results/). Idle memory as before; saturation, thousands
   of queries a second, `dedensd` 117.7 (83.9-151.4) and 120.3 (101.9-138.7), CoreDNS lean 69.4 and 71.1: below the
