@@ -364,7 +364,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
     /// Whatever the zone holds, the addresses its answers carry are those a lookup of each host when asked finds;
-    /// so they are once the zone is changed to another, by a changeset or an UPDATE.
+    /// so they are once the zone is changed to another, by a changeset applied or spliced, or by an UPDATE.
     #[test]
     fn s4_3_2_the_hosts_found_at_build_are_those_looked_up(
         before in names(),
@@ -390,6 +390,9 @@ proptest! {
         let applied = zone.apply(&changeset, &Limits::default()).expect("applies").zone;
         prop_assert_eq!(&applied, &target);
         additional(&applied, &asked, limit)?;
+        let spliced = zone.splice(&changeset, &Limits::default()).expect("splices").zone;
+        prop_assert_eq!(&spliced, &target);
+        additional(&spliced, &asked, limit)?;
 
         // A zone with signatures is not updated (RFC 3007 §3.1.1, D216).
         if !signed {

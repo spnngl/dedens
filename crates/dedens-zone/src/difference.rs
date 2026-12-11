@@ -76,26 +76,32 @@ impl Zone {
             );
             return Err(builder.into_report());
         }
-        let place = |n: usize| Place {
-            file,
-            line: n,
-            column: 1,
-        };
-        builder.remove(place(1), changeset.from_soa());
-        for (n, record) in changeset.removed().iter().enumerate() {
-            builder.remove(place(n + 2), record);
-        }
-        let to = changeset.removed().len() + 2;
-        builder.add(place(to), decoded(changeset.to_soa()));
-        for (n, record) in changeset.added().iter().enumerate() {
-            builder.add(place(to + 1 + n), decoded(record));
-        }
+        change(&mut builder, file, changeset);
         let (zone, report) = builder.finish()?;
         Ok(Loaded { zone, report })
     }
 }
 
-fn decoded(record: &Record<'static>) -> DecodedRecord<'static> {
+/// Makes `changeset`, read from `file`, to what `builder` holds: the old SOA and the records removed, then the new
+/// SOA and the records added, record `n` of the IXFR sequence (RFC 1995 §4), the old SOA being 1, at line `n`.
+pub(crate) fn change(builder: &mut Builder<'_>, file: usize, changeset: &Changeset) {
+    let place = |n: usize| Place {
+        file,
+        line: n,
+        column: 1,
+    };
+    builder.remove(place(1), changeset.from_soa());
+    for (n, record) in changeset.removed().iter().enumerate() {
+        builder.remove(place(n + 2), record);
+    }
+    let to = changeset.removed().len() + 2;
+    builder.add(place(to), decoded(changeset.to_soa()));
+    for (n, record) in changeset.added().iter().enumerate() {
+        builder.add(place(to + 1 + n), decoded(record));
+    }
+}
+
+pub(crate) fn decoded(record: &Record<'static>) -> DecodedRecord<'static> {
     DecodedRecord {
         record: record.clone(),
         invalid_rdata: None,
