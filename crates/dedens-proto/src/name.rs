@@ -1187,11 +1187,12 @@ mod tests {
             assert_eq!(shared.copy_wire(&mut buf.0), name.to_wire(&mut buf.1));
             assert_eq!(shared.reborrow(), name);
             assert_eq!(shared.clone().into_owned(), name);
-            let clone = shared.clone().into_shared();
-            assert!(
-                core::ptr::eq(clone.flat().unwrap(), shared.flat().unwrap()),
-                "{name}"
-            );
+            for clone in [shared.clone().into_shared(), shared.clone().into_owned()] {
+                assert!(
+                    core::ptr::eq(clone.flat().unwrap(), shared.flat().unwrap()),
+                    "{name}"
+                );
+            }
         }
     }
 
