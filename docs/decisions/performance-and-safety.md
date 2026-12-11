@@ -575,7 +575,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     - Pod names (D224): a name below `<addr>.<ns>.pod` NXDOMAIN (CoreDNS answers its second label's address); ANY the
       address (RFC 8482 §4.2; CoreDNS NODATA); SRV NODATA (CoreDNS answers one, port 0).
     - PTR of a pod address with no record in a reverse zone served: the zone's NXDOMAIN, AA and SOA (RFC 2308 §2.1);
-      CoreDNS falls through to its upstream (kubeadm's `fallthrough in-addr.arpa ip6.arpa`), no AA.
+      CoreDNS falls through to its upstream (kubeadm's `fallthrough in-addr.arpa ip6.arpa`), no AA. Live, that upstream
+      is the runner's network, which may name the address (GitHub's runner resolver answered
+      `ip-10-244-0-9.us-west-2.compute.internal.`), so the live run leaves these answer sections out.
   - Rejected: comparing in shell (`dig +short` loses the code, sections and flags); a golden file of `dedensd`'s own
     answers (it would agree with itself, not with CoreDNS); `dedens` on the host through NodePorts (a port mapping per
     server in `kind.yaml`, and the manifests' Service patched); a client pod (a workload of ours in the cluster, and

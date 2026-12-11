@@ -68,6 +68,16 @@ pub struct Known {
 /// Both runs.
 const BOTH: &[Run] = &[Run::Captured, Run::Live];
 
+/// The stems `CoreDNS` answers from its upstream (kubeadm's `fallthrough in-addr.arpa ip6.arpa`). Live, the upstream
+/// is the runner's network, which may name the address (a cloud's resolver names its private ones), so their answer
+/// sections are not compared.
+const FALLTHROUGH: &[&str] = &[
+    "ptr-never-ready-0",
+    "ptr-never-ready-1",
+    "ptr-never-ready-published-1",
+    "ptr-terminating-1",
+];
+
 /// Every difference of `dedensd` from `CoreDNS` (D229): a part of a capture differing and not listed fails the
 /// comparison, and so does one listed and not differing.
 pub const KNOWN: &[Known] = &[
@@ -143,12 +153,7 @@ pub const KNOWN: &[Known] = &[
         reason: "a pod name has no SRV (D224, the spec names none); CoreDNS answers one to the name, port 0",
     },
     Known {
-        stems: &[
-            "ptr-never-ready-0",
-            "ptr-never-ready-1",
-            "ptr-never-ready-published-1",
-            "ptr-terminating-1",
-        ],
+        stems: FALLTHROUGH,
         parts: &[Part::Code, Part::Authority],
         runs: BOTH,
         reason: "an address of no record in a reverse zone dedensd serves is its NXDOMAIN, AA with the SOA (RFC 2308 \
@@ -348,7 +353,10 @@ pub fn compare(
             .filter(|known| known.stems.contains(&stem.as_str()))
             .flat_map(|known| known.parts.iter().copied())
             .collect();
-        let found = theirs.differences(ours);
+        let mut found = theirs.differences(ours);
+        if run == Run::Live && FALLTHROUGH.contains(&stem.as_str()) {
+            found.remove(&Part::Answer);
+        }
         if found != listed {
             wrong.push(format!(
                 "{stem}: {found:?} differ, {listed:?} listed\n  CoreDNS: {}\n  dedensd: {}",

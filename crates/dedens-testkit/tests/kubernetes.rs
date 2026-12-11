@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use dedens_testkit::kubernetes::golden::{Answer, Part};
+use dedens_proto::Rcode;
+use dedens_testkit::kubernetes::golden::{Answer, Part, Run, compare};
 use dedens_testkit::kubernetes::{self, MINORS, Request};
 use dedens_testkit::path;
 use serde_json::Value;
@@ -264,6 +265,51 @@ fn d229_answers_apart_in_order_and_serial_alone_are_the_same() {
     assert!(!never_ready.authoritative && never_ready.authority.is_empty());
     let srv = answer(MINORS[0], "_sql._tcp.db.SRV");
     assert_eq!((srv.answer.len(), srv.additional.len()), (2, 4));
+}
+
+/// D229: `CoreDNS`'s answer to a PTR question it falls through to its upstream is the upstream's, so the live run
+/// leaves its answer section out and the offline run, from the captures, does not. The answers are those of the kind
+/// job of pull request 257 (job 149646058978), whose runner's resolver named the pod's address.
+#[test]
+fn d229_a_fallthrough_answer_section_is_compared_offline_alone() {
+    let stem = "ptr-never-ready-0";
+    let captured = answer(MINORS[0], stem);
+    let theirs = Answer {
+        rcode: Rcode::NOERROR,
+        answer: vec![
+            "9.0.244.10.in-addr.arpa. 30 PTR ip-10-244-0-9.us-west-2.compute.internal."
+                .parse()
+                .expect("a record"),
+        ],
+        ..captured.clone()
+    };
+    let ours = Answer {
+        rcode: Rcode::NXDOMAIN,
+        authoritative: true,
+        authority: vec![
+            "in-addr.arpa. 30 SOA ns.dns.cluster.local. hostmaster.cluster.local. 0 7200 1800 86400 30"
+                .parse()
+                .expect("a record"),
+        ],
+        ..captured
+    };
+    let wrong = |run| {
+        let (theirs, ours) = (
+            [(stem.to_owned(), theirs.clone())],
+            [(stem.to_owned(), ours.clone())],
+        );
+        compare(run, &theirs.into(), &ours.into())
+            .into_iter()
+            .filter(|line| line.starts_with(&format!("{stem}:")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wrong(Run::Live), Vec::<String>::new());
+    let offline = wrong(Run::Captured);
+    assert!(
+        offline.len() == 1
+            && offline[0].starts_with(&format!("{stem}: {{Code, Answer, Authority}} differ")),
+        "{offline:?}"
+    );
 }
 
 /// D229: each answer of `CoreDNS` reads as one, its sections whole.
