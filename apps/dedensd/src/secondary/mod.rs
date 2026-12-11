@@ -660,7 +660,7 @@ fn transferred(
             let mut zone = None::<Zone>;
             for changeset in &changesets {
                 let from = zone.as_ref().unwrap_or(current);
-                match from.apply(changeset, &dedens_zone::Limits::default()) {
+                match from.splice(changeset, &dedens_zone::Limits::default()) {
                     Ok(Loaded { zone: next, report }) => {
                         warned(&report);
                         zone = Some(next);
