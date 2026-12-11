@@ -5,6 +5,9 @@
 //! before it, and puts the touched names' new nodes in their places. The nodes copied keep what they were found to
 //! be, which holds only while the change cuts nothing: the zone is unsigned and no touched name is a cut, below
 //! one, or the owner of a DNSSEC type. Any other change is [`Zone::apply`]'s, which builds the whole zone again.
+//! A node copied shares its name, `RRset`s and hosts with the last version's: a copy is a few counts, no allocation.
+
+use std::sync::Arc;
 
 use dedens_proto::rdata::RData;
 use dedens_proto::{MAX_KEY_LEN, Name, Record, RecordType};
@@ -15,7 +18,7 @@ use crate::builder::{
 use crate::denial::{Denial, Links};
 use crate::difference::{Sink, change, decoded, merge, pairs};
 use crate::keys::Spliced;
-use crate::node::host_of;
+use crate::node::{Host, host_of};
 use crate::{Changeset, Kind, Limits, Loaded, Node, Place, Report, Updated, Zone};
 
 /// Names whose records [`Zone::replace`] replaces.
@@ -217,7 +220,7 @@ impl Zone {
             if !spliceable(node) || node.kind != Kind::Authoritative {
                 return None;
             }
-            for (_, set) in &node.rrsets {
+            for (_, set) in node.rrsets.iter() {
                 old_records += set.rdatas.len();
                 old_bytes += set.rdatas.iter().map(|r| r.wire().len()).sum::<usize>();
             }
@@ -394,15 +397,21 @@ fn renumber(
 ) {
     for (at, (_, node)) in nodes.iter_mut().enumerate() {
         let mut lost = false;
-        if let Some(hosts) = node.hosts.as_deref_mut() {
-            for host in hosts.iter_mut() {
-                let to = usize::try_from(host.node)
+        if let Some(hosts) = node.hosts.as_mut() {
+            let to = |host: &Host| {
+                usize::try_from(host.node)
                     .ok()
                     .and_then(|from| moved.get(from).copied().flatten())
-                    .and_then(|to| u32::try_from(to).ok());
-                match to {
-                    Some(to) => host.node = to,
-                    None => lost = true,
+                    .and_then(|to| u32::try_from(to).ok())
+            };
+            lost = hosts.iter().any(|host| to(host).is_none());
+            // Shared with the node copied from: a copy of its own only when a host moved.
+            if hosts
+                .iter()
+                .any(|host| to(host).is_some_and(|to| to != host.node))
+            {
+                for host in Arc::make_mut(hosts).iter_mut() {
+                    host.node = to(host).unwrap_or(host.node);
                 }
             }
         }
@@ -441,7 +450,7 @@ fn empty_non_terminal(name: &Name<'_>) -> Node {
         dname: false,
         proof_only: false,
         nsec3: Links::default(),
-        rrsets: Vec::new(),
+        rrsets: Arc::default(),
         signatures: Vec::new(),
         hosts: None,
     }
@@ -449,7 +458,7 @@ fn empty_non_terminal(name: &Name<'_>) -> Node {
 
 /// The `RRset`s of `node`, none when there is no node.
 fn rrsets(node: Option<&Node>) -> &[(RecordType, crate::RrSet)] {
-    node.map_or(&[], |node| &node.rrsets)
+    node.map_or(&[], |node| &node.rrsets[..])
 }
 
 /// Whether `node` holds a record: no empty non-terminal.
