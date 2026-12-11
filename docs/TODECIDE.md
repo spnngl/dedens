@@ -108,7 +108,8 @@ Open questions, each with its proposed default. Once answered, record the outcom
   by D123; on the bench machine at 1 core the first pass costs 0.91 of Unbound's, adds 1.0 µs over a later pass
   against Unbound's 2.0, and answers alike (0.19 ms against 0.18), page faults 0.17% of the samples ("The first
   pass on the bench machine"). Left: 3 cores, which the bench machine's 4 cores cannot hold beside dnsperf and
-  Knot. Default: measure it on a larger machine before any change.
+  Knot. Parked until a host with 8 vCPU or more (`just bench-compare forward 3` with the first-pass protocol of that
+  section; likely within noise given the 1-core result, so low value). Default: measure it there before any change.
 - The upstream UDP pool's work for each datagram (D50): `receive` (`crates/dedens-net/src/udp.rs:148`) waits for
   readiness once a datagram, where a loop of `try_recv` until `WouldBlock` would take a burst on one wake; and a query
   is copied twice, the datagram into its waiter's inbox (`Waiting::deliver`, `udp.rs:228`) and the wire into the owned
@@ -640,13 +641,14 @@ Open questions, each with its proposed default. Once answered, record the outcom
   kinds name servers of transports we have (certificate hashes, host names with ports, bootstrap addresses, a DoH
   path), so `@sdns://...` could be an upstream of `dedens` and of the `forward` stage. Default: not read.
   Alternative: read them, as the published lists hold 497 of them, and map each to the transport's upstream.
-- The authoritative stage's speed (D213, step 11): on one core `dedensd` answers at a third to six tenths of the rate of Knot and
-  NSD (`docs/benchmarks.md`, "Authoritative service against Knot and NSD") and spends 2 to 3 times their CPU a query,
-  mostly in user time, and its peak memory while loading the 268 000-record signed zone is almost three times its
-  steady state. On the bench machine (step 00 of the speed-up) the ratio is 0.70 to 0.82 and the gap is user time
-  alone, 5 µs a query: name comparison 3.2, the glue's bisections 1.2, allocations 0.4; the kernel side is cheaper
-  than Knot's. Default: as is. Alternative: the speed-up phase's steps, the ranking of `docs/benchmarks.md`. The
-  load's peak memory is not profiled yet.
+- The authoritative stage's speed (D213, step 11): on the Mac one core of `dedensd` answered at a third to six tenths
+  of the rate of Knot and NSD (`docs/benchmarks.md`, "Authoritative service against Knot and NSD"), and its peak
+  memory while loading the 268 000-record signed zone is almost three times its steady state. The speed-up phase is
+  done (PRs #213-#220: D204, D206, D213): on the bench machine one core of `dedensd` is at about 0.81 to 0.89 of Knot's
+  rate, from 0.70 to 0.82 at its step 00, and the gap left is user time. What is left is the remaining leftover
+  steps' (batched sends, D123; the comparison on musl, D151, D154). The rankings that did not pass their gate are
+  dropped (`docs/benchmarks.md`, "What the speed-up left"). Default: as is. The load's peak memory is not profiled
+  yet.
 - A DNAME has no text form in `dedens-proto` (`crates/dedens-proto/src/text/mod.rs`): a zone file with one fails
   ("write its RDATA as \# length hex"), so the bench's generated zone writes the generic form, and Knot's or NSD's
   signed zone files, which use the mnemonic, cannot be loaded as they are. Default: as is. Alternative: a text form
