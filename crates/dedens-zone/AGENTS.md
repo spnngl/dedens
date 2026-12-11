@@ -12,14 +12,21 @@ D209); `src/lib.rs` says what each type is.
 - `Kind::Occluded { cut }` is every name below a delegation point or a DNAME owner; an empty non-terminal below one
   is occluded, not empty. `cut` is the index of the outermost cut's node in the sorted nodes, which `answer` reads
   instead of walking: the index must stay right when nodes are added or removed (`Zone::apply` rebuilds through
-  `Builder`). `finish` finds them walking the names in canonical order: it relies on the names under a name being
-  next to it.
+  `Builder`; `Zone::splice` leaves a change at or below a cut to `apply`, D231). `finish` finds them walking the
+  names in canonical order: it relies on the names under a name being next to it.
 - `Zone::apply` goes through `Builder` too (`from_zone`, `remove`, then `add`), so a check added to `add` or `finish`
   holds for a changed zone as for a loaded one; a record of the old zone has line 0 in a `Place`, a changeset's the
   number of its record. The journal is the only file I/O of the crate (blocking: callers run it off the serving
   thread); `journal::format` is pure bytes, which `fuzz` `journal_read` reads, and a change to the file's format
   changes its header, `MAGIC`, and `fuzz/seeds/example.journal` (`DEDENS_WRITE_SEED=1 cargo test -p dedens-zone
   fuzz_seed`).
+- `Zone::splice` and `Zone::replace` (`splice.rs`, D231) build the touched names alone, with `Builder`'s own steps
+  (`add`'s checks, `empty_non_terminals`, `hosts_of`), and copy the other nodes, renumbering their positions. What
+  `finish` finds over the whole zone must hold for a copied node whatever the touched names hold, or the change goes
+  to `apply` (`UNSPLICED`, a signed zone, a cut): a check added to `finish` says which, with a case in
+  `tests/splice.rs`, whose proptest compares every splice with `Zone::from_records`. A node's name, RRsets and hosts
+  are shared with the versions it was copied from (`Arc`): a field added to `Node` is shared too, or every splice
+  copies it.
 - RRSIGs are kept apart from the `RRset`s, by the type they cover, so the CNAME check sees only NSEC beside a CNAME.
 - `testdata/zones/every_type.zone` is the fuzzing seed of `dedens-proto`, and no zone for this loader (classes CH,
   HS, CLASS32, a name outside the zone): `tests/rfc_zones.rs` shows its refusals; do not edit it for the loader.
@@ -37,7 +44,8 @@ D209); `src/lib.rs` says what each type is.
 - Every search of the nodes compares `Keys` (`keys.rs`), one per node in the nodes' order, never `Name::cmp`: the
   name asked is keyed once (`Name::key`); the closest encloser's key is a slice of it, and the wildcard's that slice
   and `*\0`, never a name rebuilt. `Keys::new` asserts (debug builds) that the keys are in the nodes' order.
-  `finish` builds the keys with the nodes, like `cut` and `Denial`; anything that moves nodes goes through `Builder`.
+  `finish` builds the keys with the nodes, like `cut` and `Denial`; anything that moves nodes goes through `Builder`,
+  or through `splice.rs`, which splices the keys with them (`Keys::splice`).
 - The additional section's hosts are node places too (`Node::hosts`, D206): `finish` finds them last, from the final
   kinds and keys, so `reply::additional` never reads RDATA or looks a host up. The rule of which host gives its
   addresses is `fn address_node` in `builder.rs`; `tests/additional.rs`'s `looked_up` is the same rule applied when

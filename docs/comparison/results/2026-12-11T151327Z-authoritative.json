@@ -1,0 +1,884 @@
+{
+ "mode": "authoritative",
+ "time": "2026-12-11T15:13:27Z",
+ "versions": {
+  "telltale": "0.6.0",
+  "unbound": "1.26.2",
+  "coredns": "1.15.0",
+  "knot": "3.6.2",
+  "nsd": "4.15.4"
+ },
+ "host": {
+  "system": "Linux",
+  "kernel": "7.2.11-200.fc44.x86_64",
+  "cpu": "AMD EPYC-Milan Processor",
+  "cores": 4,
+  "load_avg_start": [
+   1.7314453125,
+   2.7509765625,
+   2.94189453125
+  ],
+  "container_cores": 4,
+  "load_avg_end": [
+   2.76220703125,
+   2.98291015625,
+   3.00439453125
+  ]
+ },
+ "engine": "podman version 5.8.9",
+ "pinning": "cpuset",
+ "servers": [
+  "knot",
+  "nsd",
+  "dedensd"
+ ],
+ "config_names": [
+  "shipped"
+ ],
+ "cpus": {
+  "server": "0-0",
+  "loader": "1-3"
+ },
+ "rounds": 3,
+ "duration_s": 10,
+ "outstanding": 500,
+ "configs": {
+  "knot-authoritative.conf": "d3d51d5502071939763d0de0814e9d17a7e20c35c0c03cf736d144afeec69c52",
+  "nsd-authoritative.conf": "28d8b0693e407b928f00f08a0ca3331182f2b2e9af64e09de53b9ed1912d0b91",
+  "dedensd-authoritative.yaml": "c8dfcb7e6a09ca079311314c8e7fa684ecd63b60589feb1f75d72ebf3bdf0870"
+ },
+ "corpora": {
+  "authoritative-root-big.txt": "1ac36e7249045a78fe968560f489d9b4201271cb0b8178b6f90d3afd69dcfcd2"
+ },
+ "starts": [
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "start_ms": 746.571657,
+   "idle_mib": 58.2421875
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "start_ms": 540.475014,
+   "idle_mib": 58.21875
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "start_ms": 447.93782,
+   "idle_mib": 81.4453125
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "start_ms": 924.453386,
+   "idle_mib": 225.48046875,
+   "driver": "io_uring"
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "start_ms": 901.884494,
+   "idle_mib": 224.8671875,
+   "driver": "io_uring"
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "start_ms": 460.894294,
+   "idle_mib": 81.4453125
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "start_ms": 546.25041,
+   "idle_mib": 58.23046875
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "start_ms": 530.354069,
+   "idle_mib": 58.234375
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "start_ms": 533.257336,
+   "idle_mib": 81.44140625
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "start_ms": 877.250761,
+   "idle_mib": 225.21484375,
+   "driver": "io_uring"
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "start_ms": 747.729454,
+   "idle_mib": 58.2421875
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "start_ms": 522.576777,
+   "idle_mib": 81.4453125
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "start_ms": 919.182598,
+   "idle_mib": 224.5859375,
+   "driver": "io_uring"
+  }
+ ],
+ "checks": [
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  },
+  {
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "rcodes": {
+    "NOERROR": 765,
+    "NXDOMAIN": 235
+   },
+   "lost": 0,
+   "sample_wrong": {},
+   "authority_questions_per_query": {}
+  }
+ ],
+ "runs": [
+  {
+   "sent": 1033332,
+   "completed": 1031670,
+   "lost": 1662,
+   "qps": 103133.172319,
+   "seconds": 10.00328,
+   "avg_ms": 1.58,
+   "rcodes": {
+    "NOERROR": 825515,
+    "NXDOMAIN": 206155
+   },
+   "p99_ms": 2.111,
+   "p99.9_ms": 2.751,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 6.302276890866265,
+   "server_user_us_per_query": 0.8864501245553326,
+   "server_system_us_per_query": 5.415826766310933,
+   "server_busy": 0.5898580676583947,
+   "loader_busy": 0.4387623553021127,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.2265625,
+   "peak_mib": 59.9765625,
+   "void": []
+  },
+  {
+   "sent": 515660,
+   "completed": 515523,
+   "lost": 137,
+   "qps": 51551.279285,
+   "seconds": 10.000198,
+   "avg_ms": 0.075,
+   "rcodes": {
+    "NOERROR": 412413,
+    "NXDOMAIN": 103110
+   },
+   "p99_ms": 0.879,
+   "p99.9_ms": 3.519,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "half",
+   "rate": 51566.5861595,
+   "server_cpu_us_per_query": 9.178626365845947,
+   "server_user_us_per_query": 1.205678505129742,
+   "server_system_us_per_query": 7.9729478607162045,
+   "server_busy": 0.4671846914834368,
+   "loader_busy": 0.25280898703116605,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.23046875,
+   "peak_mib": 59.9765625,
+   "void": []
+  },
+  {
+   "sent": 855884,
+   "completed": 854224,
+   "lost": 1660,
+   "qps": 85408.922472,
+   "seconds": 10.001578,
+   "avg_ms": 1.9269999999999998,
+   "rcodes": {
+    "NOERROR": 683666,
+    "NXDOMAIN": 170558
+   },
+   "p99_ms": 2.6229999999999998,
+   "p99.9_ms": 3.711,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 7.84153336829684,
+   "server_user_us_per_query": 1.1214084361947219,
+   "server_system_us_per_query": 6.720124932102118,
+   "server_busy": 0.5867518818226225,
+   "loader_busy": 0.37589856805663613,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.58203125,
+   "peak_mib": 114.13671875,
+   "void": []
+  },
+  {
+   "sent": 427040,
+   "completed": 427040,
+   "lost": 0,
+   "qps": 42703.051992,
+   "seconds": 10.000222,
+   "avg_ms": 0.059,
+   "rcodes": {
+    "NOERROR": 341731,
+    "NXDOMAIN": 85309
+   },
+   "p99_ms": 0.527,
+   "p99.9_ms": 1.823,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "half",
+   "rate": 42704.461236,
+   "server_cpu_us_per_query": 10.010228550018734,
+   "server_user_us_per_query": 1.3362378231547396,
+   "server_system_us_per_query": 8.673990726863995,
+   "server_busy": 0.42319048612960947,
+   "loader_busy": 0.2385528345831058,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.578125,
+   "peak_mib": 114.13671875,
+   "void": []
+  },
+  {
+   "sent": 858866,
+   "completed": 858866,
+   "lost": 0,
+   "qps": 85845.866137,
+   "seconds": 10.004745,
+   "avg_ms": 5.675999999999999,
+   "rcodes": {
+    "NOERROR": 687382,
+    "NXDOMAIN": 171484
+   },
+   "p99_ms": 8.063,
+   "p99.9_ms": 9.215,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 8.182675760828813,
+   "server_user_us_per_query": 2.116875042206817,
+   "server_system_us_per_query": 6.06580188294798,
+   "server_busy": 0.693408398505269,
+   "loader_busy": 0.34391049906108956,
+   "knot_busy": 0.0,
+   "loaded_mib": 96.33984375,
+   "peak_mib": 228.15625,
+   "void": []
+  },
+  {
+   "sent": 429220,
+   "completed": 429220,
+   "lost": 0,
+   "qps": 42921.012817,
+   "seconds": 10.00023,
+   "avg_ms": 0.08,
+   "rcodes": {
+    "NOERROR": 343458,
+    "NXDOMAIN": 85762
+   },
+   "p99_ms": 0.847,
+   "p99.9_ms": 5.759,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "half",
+   "rate": 42922.9330685,
+   "server_cpu_us_per_query": 11.34176180047528,
+   "server_user_us_per_query": 2.4277060714784957,
+   "server_system_us_per_query": 8.914058058804343,
+   "server_busy": 0.4833888129715287,
+   "loader_busy": 0.2395827068570872,
+   "knot_busy": 0.0,
+   "loaded_mib": 96.34765625,
+   "peak_mib": 228.15625,
+   "void": []
+  },
+  {
+   "sent": 876703,
+   "completed": 876703,
+   "lost": 0,
+   "qps": 87625.698519,
+   "seconds": 10.00509,
+   "avg_ms": 5.6499999999999995,
+   "rcodes": {
+    "NOERROR": 701686,
+    "NXDOMAIN": 175017
+   },
+   "p99_ms": 8.447,
+   "p99.9_ms": 9.727,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 8.055486293533843,
+   "server_user_us_per_query": 2.1300987905824433,
+   "server_system_us_per_query": 5.9253875029513985,
+   "server_busy": 0.6975053848736122,
+   "loader_busy": 0.345803123457409,
+   "knot_busy": 0.0,
+   "loaded_mib": 94.28515625,
+   "peak_mib": 227.0703125,
+   "void": []
+  },
+  {
+   "sent": 438120,
+   "completed": 438120,
+   "lost": 0,
+   "qps": 43810.510443,
+   "seconds": 10.00034,
+   "avg_ms": 0.07100000000000001,
+   "rcodes": {
+    "NOERROR": 350572,
+    "NXDOMAIN": 87548
+   },
+   "p99_ms": 0.687,
+   "p99.9_ms": 2.175,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "half",
+   "rate": 43812.8492595,
+   "server_cpu_us_per_query": 11.025951794029034,
+   "server_user_us_per_query": 2.4639984479138137,
+   "server_system_us_per_query": 8.561955628594905,
+   "server_busy": 0.47956385940705926,
+   "loader_busy": 0.24222189594779425,
+   "knot_busy": 0.0,
+   "loaded_mib": 94.28515625,
+   "peak_mib": 227.0703125,
+   "void": []
+  },
+  {
+   "sent": 968901,
+   "completed": 967239,
+   "lost": 1662,
+   "qps": 96711.849704,
+   "seconds": 10.001246,
+   "avg_ms": 1.6949999999999998,
+   "rcodes": {
+    "NOERROR": 774214,
+    "NXDOMAIN": 193025
+   },
+   "p99_ms": 2.303,
+   "p99.9_ms": 3.7750000000000004,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 7.250126390685239,
+   "server_user_us_per_query": 1.0676926798857367,
+   "server_system_us_per_query": 6.182433710799502,
+   "server_busy": 0.6201844046524669,
+   "loader_busy": 0.42217070669340623,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.58984375,
+   "peak_mib": 114.15625,
+   "void": []
+  },
+  {
+   "sent": 483550,
+   "completed": 483550,
+   "lost": 0,
+   "qps": 48354.061931,
+   "seconds": 10.000194,
+   "avg_ms": 0.055,
+   "rcodes": {
+    "NOERROR": 386866,
+    "NXDOMAIN": 96684
+   },
+   "p99_ms": 0.415,
+   "p99.9_ms": 1.503,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "half",
+   "rate": 48355.924852,
+   "server_cpu_us_per_query": 9.403625271430048,
+   "server_user_us_per_query": 1.363546685968359,
+   "server_system_us_per_query": 8.04007858546169,
+   "server_busy": 0.4511290977817711,
+   "loader_busy": 0.24263461574689305,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.58984375,
+   "peak_mib": 114.15625,
+   "void": []
+  },
+  {
+   "sent": 916344,
+   "completed": 914680,
+   "lost": 1664,
+   "qps": 91453.129721,
+   "seconds": 10.001626,
+   "avg_ms": 1.794,
+   "rcodes": {
+    "NOERROR": 732175,
+    "NXDOMAIN": 182505
+   },
+   "p99_ms": 2.4949999999999997,
+   "p99.9_ms": 3.327,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 7.01739406131106,
+   "server_user_us_per_query": 1.120865220623606,
+   "server_system_us_per_query": 5.896528840687454,
+   "server_busy": 0.5592971484662108,
+   "loader_busy": 0.41754853568049,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.23828125,
+   "peak_mib": 59.9765625,
+   "void": []
+  },
+  {
+   "sent": 457260,
+   "completed": 457260,
+   "lost": 0,
+   "qps": 45725.099216,
+   "seconds": 10.000197,
+   "avg_ms": 0.06999999999999999,
+   "rcodes": {
+    "NOERROR": 365894,
+    "NXDOMAIN": 91366
+   },
+   "p99_ms": 0.799,
+   "p99.9_ms": 2.2390000000000003,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "half",
+   "rate": 45726.5648605,
+   "server_cpu_us_per_query": 9.492754669116039,
+   "server_user_us_per_query": 1.4943708174780213,
+   "server_system_us_per_query": 7.998386038577615,
+   "server_busy": 0.42971151291053633,
+   "loader_busy": 0.23156179394147755,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.23828125,
+   "peak_mib": 59.9765625,
+   "void": []
+  },
+  {
+   "sent": 1088021,
+   "completed": 1086361,
+   "lost": 1660,
+   "qps": 108618.351761,
+   "seconds": 10.001634,
+   "avg_ms": 1.51,
+   "rcodes": {
+    "NOERROR": 869302,
+    "NXDOMAIN": 217059
+   },
+   "p99_ms": 2.2390000000000003,
+   "p99.9_ms": 2.815,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 6.190053766657677,
+   "server_user_us_per_query": 0.9612421653575561,
+   "server_system_us_per_query": 5.22881160130012,
+   "server_busy": 0.5967486384244245,
+   "loader_busy": 0.43601938272148466,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.2421875,
+   "peak_mib": 59.984375,
+   "void": []
+  },
+  {
+   "sent": 543090,
+   "completed": 542914,
+   "lost": 176,
+   "qps": 54290.38477,
+   "seconds": 10.000187,
+   "avg_ms": 0.082,
+   "rcodes": {
+    "NOERROR": 434259,
+    "NXDOMAIN": 108655
+   },
+   "p99_ms": 1.119,
+   "p99.9_ms": 3.711,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "half",
+   "rate": 54309.1758805,
+   "server_cpu_us_per_query": 9.016133310248032,
+   "server_user_us_per_query": 1.2934055854150013,
+   "server_system_us_per_query": 7.722727724833031,
+   "server_busy": 0.48477642805949833,
+   "loader_busy": 0.2555841263294955,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.23828125,
+   "peak_mib": 59.984375,
+   "void": []
+  },
+  {
+   "sent": 909247,
+   "completed": 907588,
+   "lost": 1659,
+   "qps": 90745.09749,
+   "seconds": 10.00151,
+   "avg_ms": 1.814,
+   "rcodes": {
+    "NOERROR": 726485,
+    "NXDOMAIN": 181103
+   },
+   "p99_ms": 2.6870000000000003,
+   "p99.9_ms": 3.967,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 7.561824307945896,
+   "server_user_us_per_query": 1.1710974583180915,
+   "server_system_us_per_query": 6.3907268496278045,
+   "server_busy": 0.5754934635507623,
+   "loader_busy": 0.3999694446023786,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.578125,
+   "peak_mib": 114.109375,
+   "void": []
+  },
+  {
+   "sent": 453720,
+   "completed": 453720,
+   "lost": 0,
+   "qps": 45371.455543,
+   "seconds": 10.00012,
+   "avg_ms": 0.05,
+   "rcodes": {
+    "NOERROR": 363077,
+    "NXDOMAIN": 90643
+   },
+   "p99_ms": 0.35100000000000003,
+   "p99.9_ms": 1.503,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "half",
+   "rate": 45372.548745,
+   "server_cpu_us_per_query": 9.317528431631844,
+   "server_user_us_per_query": 1.3627721943048576,
+   "server_system_us_per_query": 7.954756237326986,
+   "server_busy": 0.41689587003692236,
+   "loader_busy": 0.22569749406655584,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.578125,
+   "peak_mib": 114.109375,
+   "void": []
+  },
+  {
+   "sent": 804577,
+   "completed": 804577,
+   "lost": 0,
+   "qps": 80417.025069,
+   "seconds": 10.005058,
+   "avg_ms": 6.156,
+   "rcodes": {
+    "NOERROR": 643886,
+    "NXDOMAIN": 160691
+   },
+   "p99_ms": 7.551,
+   "p99.9_ms": 8.703000000000001,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "sat",
+   "rate": null,
+   "server_cpu_us_per_query": 8.692867183625681,
+   "server_user_us_per_query": 2.5655543223333503,
+   "server_system_us_per_query": 6.1273128612923315,
+   "server_busy": 0.6916799222700509,
+   "loader_busy": 0.3142318371060772,
+   "knot_busy": 0.0,
+   "loaded_mib": 95.52734375,
+   "peak_mib": 227.453125,
+   "void": []
+  },
+  {
+   "sent": 402080,
+   "completed": 402080,
+   "lost": 0,
+   "qps": 40207.079258,
+   "seconds": 10.000229,
+   "avg_ms": 0.079,
+   "rcodes": {
+    "NOERROR": 321722,
+    "NXDOMAIN": 80358
+   },
+   "p99_ms": 0.751,
+   "p99.9_ms": 4.479,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "half",
+   "rate": 40208.5125345,
+   "server_cpu_us_per_query": 12.16707620374055,
+   "server_user_us_per_query": 2.9963290887385594,
+   "server_system_us_per_query": 9.170747115001989,
+   "server_busy": 0.48543472942124766,
+   "loader_busy": 0.24187022628226273,
+   "knot_busy": 0.0,
+   "loaded_mib": 95.52734375,
+   "peak_mib": 227.453125,
+   "void": []
+  },
+  {
+   "sent": 429220,
+   "completed": 429220,
+   "lost": 0,
+   "qps": 42921.085781,
+   "seconds": 10.000213,
+   "avg_ms": 0.059,
+   "rcodes": {
+    "NOERROR": 343458,
+    "NXDOMAIN": 85762
+   },
+   "p99_ms": 0.5429999999999999,
+   "p99.9_ms": 2.303,
+   "version": "2.14.0",
+   "label": "knot",
+   "server": "knot",
+   "template": "knot-authoritative.conf",
+   "kind": "common",
+   "rate": 42922.9330685,
+   "server_cpu_us_per_query": 9.871574017986115,
+   "server_user_us_per_query": 1.366446111551186,
+   "server_system_us_per_query": 8.505130236242486,
+   "server_busy": 0.41828764633793236,
+   "loader_busy": 0.23533295509745147,
+   "knot_busy": 0.0,
+   "loaded_mib": 58.2421875,
+   "peak_mib": 60.00390625,
+   "void": []
+  },
+  {
+   "sent": 429220,
+   "completed": 429220,
+   "lost": 0,
+   "qps": 42921.339011,
+   "seconds": 10.000154,
+   "avg_ms": 0.073,
+   "rcodes": {
+    "NOERROR": 343458,
+    "NXDOMAIN": 85762
+   },
+   "p99_ms": 1.055,
+   "p99.9_ms": 2.559,
+   "version": "2.14.0",
+   "label": "nsd",
+   "server": "nsd",
+   "template": "nsd-authoritative.conf",
+   "kind": "common",
+   "rate": 42922.9330685,
+   "server_cpu_us_per_query": 9.935156796048647,
+   "server_user_us_per_query": 1.3014025441498531,
+   "server_system_us_per_query": 8.63375658170635,
+   "server_busy": 0.4206941959483888,
+   "loader_busy": 0.23055380361416905,
+   "knot_busy": 0.0,
+   "loaded_mib": 81.5859375,
+   "peak_mib": 114.1171875,
+   "void": []
+  },
+  {
+   "sent": 429220,
+   "completed": 429220,
+   "lost": 0,
+   "qps": 42920.300356,
+   "seconds": 10.000396,
+   "avg_ms": 0.07100000000000001,
+   "rcodes": {
+    "NOERROR": 343458,
+    "NXDOMAIN": 85762
+   },
+   "p99_ms": 0.655,
+   "p99.9_ms": 2.2390000000000003,
+   "version": "2.14.0",
+   "label": "dedensd",
+   "server": "dedensd",
+   "template": "dedensd-authoritative.yaml",
+   "kind": "common",
+   "rate": 42922.9330685,
+   "server_cpu_us_per_query": 11.52889660314058,
+   "server_user_us_per_query": 2.674330180327105,
+   "server_system_us_per_query": 8.854564093005918,
+   "server_busy": 0.4909788423058135,
+   "loader_busy": 0.2376433271709775,
+   "knot_busy": 0.0,
+   "loaded_mib": 95.078125,
+   "peak_mib": 227.3125,
+   "void": []
+  }
+ ],
+ "zones": {
+  "root": {
+   "bytes": 2179706,
+   "records": 24899
+  },
+  "big": {
+   "bytes": 33717714,
+   "records": 268362,
+   "unsigned_records": 100000,
+   "hosts": 30960
+  }
+ },
+ "common_rate": 42922.9330685
+}
