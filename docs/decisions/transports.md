@@ -895,7 +895,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     memory, `docs/TODECIDE.md`), the decapsulation budgets as settings (`docs/TODECIDE.md`), and the network-change
     rule of the ticket (above). Reviewer: the choice of the KEM crate, the ticket and control-field parsing and
     the order a resumed query is checked are the places a mistake would matter.
-- D190 (amends D27; builds on D31, D47, D50, D108, D184; amended by D196, D197, D199) The client's authoritative mode
+- D190 (amends D27; builds on D31, D47, D50, D108, D184; amended by D196, D197, D199, D233) The client's authoritative mode
   (`dedens_net::authoritative::Authoritative`, per thread), for the recursive resolver: one query to one of the
   thousands of servers it asks, with RFC 5452's defences and bounded resources.
   - Ports (RFC 5452 §9.2, §10): each query over UDP binds a socket of its own to a port drawn by `Io::random` from
@@ -1023,3 +1023,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `tests/tcp.rs`: a replaced connection counted until it closes, a query timing out short of `STALLED` keeping
     its connection, short timeouts one after the other closing a silent one, a response after the oldest query
     unanswered keeping it, waiters taking room in the order they came, a retired connection closing during a hand-off waking the line again.
+- D233 (amends D51, D190; builds on D201) The sockets of D190's queries stay on `io_uring`: compio creates and
+  binds each on the ring and sends its query there, as the serving thread's other work (D51). Measured on D201's
+  bench machine (`docs/benchmarks.md` "The recurse transport on plain syscalls"), `recurse` at 1 core and the
+  common rate, A/B of 10 rounds: the socket made and bound by `socket` and `bind`, its query sent by `send`, moves
+  the kernel's instructions a query +0.7% (+0.1% with the send left on the ring) and the CPU a query +2.5%
+  (-0.6%), within the A/B's 4%; the user instructions fall 10% (6%), the system time grows as much. A miss's
+  kernel time is the socket's own work, which a syscall does not cut, and the bar to keep the change was 10%
+  fewer kernel instructions with the CPU past the noise. Left: fewer sockets, which D190 rejects (a kept port
+  is known to whoever saw a query through it).
