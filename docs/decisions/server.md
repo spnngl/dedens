@@ -2326,7 +2326,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     bundled anchors alone, older than the download); a timer thread in `dedensd` (the serving threads own the
     I/O and the stage); Unbound's DS entries kept in the state (the seed's DS name keys that turn Valid at once);
     following forward stages' anchors (the upstream's answers, out of the step); non-root anchors (out of the step).
-- D204 (amends D74; amended by D206, D207, D209, D210, D214) Zones (`dedens-zone`, the authoritative phase's data): a `Zone` is what `Zone::load(origin, source, include,
+- D204 (amends D74; amended by D206, D207, D209, D210, D214, D232) Zones (`dedens-zone`, the authoritative phase's data): a `Zone` is what `Zone::load(origin, source, include,
   &Limits)` returns for zone text, checked, and it never changes: a change loads a new `Zone` and the server swaps
   it in whole (`Arc`, as D24's pipeline), so a query sees one version from start to end and a reload that fails
   leaves the served one. Loading does no I/O: `$INCLUDE` is a callback giving the bytes of a file (D25: the
@@ -2389,11 +2389,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     | Alias chain, name length (D206) | 11 links; 255 bytes | an in-zone CNAME or DNAME loop: shown once, the chain cut at 11; a DNAME past 255 bytes: YXDOMAIN | `crates/dedens-zone/tests/answer.rs` `s4_3_2_a_chain_is_followed_up_to_max_chain_links`, `s4_3_2_a_loop_of_aliases_is_shown_once`, `s2_2_a_dname_that_leads_to_itself_is_a_loop_shown_once`, `s2_2_a_name_made_too_long_is_yxdomain_with_the_dname`; fuzz `zone_answer` asserts the bound |
     | Journal (D207) | 100 MiB, 20 changesets; file 2^30 | changesets past a bound: the oldest dropped; a longer file: left unread | `crates/dedens-zone/tests/journal.rs`; fuzz `journal_read` |
     | Zones, zone file (D208) | 10 000; 2^30 bytes | one more: the configuration refused; a longer file: not loaded | `apps/dedensd/src/config/authoritative.rs` `at_most_max_zones`, `apps/dedensd/src/zones.rs` `a_file_over_the_most_bytes_is_refused` |
-    | Transfer in (D210): time, idle, messages, records, bytes, SOA query | 120 min, 120 s, 2^24, 2^24, 1 GiB, 10 s | each past a smaller bound: `Limit::*`; a primary stalled mid-message: cut at 120 s, transferred at the next try (`refreshes_total{result=failed}` at least 1, `full` 1); a primary silent: failed at 10 s, the next SOA query 10 s after the first when a NOTIFY waits | `crates/dedens-net/tests/transfer.rs` `limits_each_bound_refuses` (every bound, the time with a short limit: the 120 minutes of a transfer out are D214's, `docs/TODECIDE.md`); sim `secondary.rs` `rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound`, `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; fuzz `transfer_stream` |
+    | Transfer in (D210): time, idle, messages, records, bytes, SOA query | 120 min, 120 s, 2^24, 2^24, 1 GiB, 10 s | each past a smaller bound: `Limit::*`; a primary stalled mid-message: cut at 120 s, transferred at the next try (`refreshes_total{result=failed}` at least 1, `full` 1); a primary silent: failed at 10 s, the next SOA query 10 s after the first when a NOTIFY waits | `crates/dedens-net/tests/transfer.rs` `limits_each_bound_refuses` (every bound, the time with a short limit; the 120 minutes of a transfer out are D214's, D232); sim `secondary.rs` `rfc5936_s2_3_a_transfer_stalled_mid_message_is_cut_at_the_idle_bound`, `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; fuzz `transfer_stream` |
     | Hostile primary (D210, D215) | | serial going back: not followed; IXFR removing an absent record: refused, the zone kept | `crates/dedens-net/tests/transfer.rs` `rfc1982_serial_going_back_is_refused`, `apps/dedensd/tests/secondary.rs` `rfc1982_3_2_a_primary_behind_is_not_followed`, `crates/dedens-zone/tests/differences.rs` `s4_a_record_to_remove_that_the_zone_lacks_is_refused_with_its_place` |
     | Keys, secret file, list networks (D211) | 1000; 1024 bytes; 1000 | one more: the configuration refused | `apps/dedensd/src/config/authoritative.rs` `at_most_max_list_networks_and_max_keys`, `access_list_and_key_mistakes_are_errors` (the secret file) |
     | Transfers out (D214): at once, per client, write wait, queue | 10, 2 (a /64 for IPv6), 10 s, 128 KiB | five clients start two AXFRs each and read nothing: a third of one (the others not yet started) and an eleventh SERVFAIL, UDP answered meanwhile, the stalled cut 10 s after their first stalled write, then a whole AXFR (`transfers_total` `limited` 2 and the late client's refused asks, `cut` 10, `done` 1) | sim `transfer.rs` `rfc9103_6_3_3_a_flood_of_stalled_transfers_is_bounded_and_cut`; `apps/dedensd/src/serve/transfer.rs` `s6_3_3_transfers_are_bounded_per_client_and_in_all`, `a_client_is_an_ipv4_address_or_an_ipv6_64`; `apps/dedensd/src/serve/tcp.rs` `reading_waits_past_128_kib_queued`, `a_queue_that_never_empties_is_written_while_each_write_is_on_time`; `apps/dedensd/tests/transfer.rs` `rfc9103_6_3_3_a_client_that_does_not_read_holds_its_connection_and_its_transfers` |
-    | Transfer out's time (D214) | 120 min | none reaches it: `docs/TODECIDE.md` | |
+    | Transfer out's time (D214, D232) | 120 min | a reader that leaves room for a message at each write, never holding a write past `TCP_WRITE`: cut at the deadline, not before it (`transfers_total{outcome=cut}` 1); the 120 minutes themselves are not run | `apps/dedensd/src/serve/tcp.rs` `a_transfer_past_its_time_is_cut_and_counted` |
     | Message size, history (D214) | 16383 bytes; 20 changesets | a zone of many records: messages under the size; an IXFR older than the history: AXFR | `crates/dedens-server/tests/transfer.rs` |
     | Secondary (D215): primaries, refreshes at once, timers, bootstrap | 16; 8; clamped; 5 s × tries² up to 7200 s | a hundred NOTIFYs during a refresh from a primary that never answers: two SOA queries in 35 s (`refreshes_total{result=failed}` 2) | sim `secondary.rs` `rfc1996_s4_4_a_notify_flood_during_a_refresh_brings_one_more_refresh`; `apps/dedensd/src/secondary/{mod,timers}.rs`, `apps/dedensd/src/config/authoritative.rs` (unit) |
     | UPDATE (D216): waiting, per zone, wait, the request's lines | 100, 8, 30 s, D204's limits | one more waiting: refused; no RCODE within the wait: SERVFAIL; an update past a limit of its line: refused | `apps/dedensd/src/updates.rs` `the_updates_waiting_are_bounded_by_zone_and_together`, `apps/dedensd/src/serve/upstream.rs` `an_update_is_waited_for_a_while`, `crates/dedens-server/tests/update.rs` `d216_an_update_beyond_the_limits_of_its_line_is_refused`; fuzz `update_message` |
@@ -3116,7 +3116,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: verifying only where a rule asks (Knot, above); reading the keys at every reload (the user would
     have to read the secrets); deny lines (Knot's `deny`, NSD's `BLOCKED`), until a user needs one: the lists
     permit, nothing else does.
-- D214 (amends D41, D204, D205, D208, D211; amended by D216) Transfers out: the authoritative stage answers AXFR (RFC 5936) and
+- D214 (amends D41, D204, D205, D208, D211; amended by D216, D232) Transfers out: the authoritative stage answers AXFR (RFC 5936) and
   IXFR (RFC 1995) to the clients a zone's `transfer` list permits (D211), as a stream `dedensd`'s TCP and TLS
   connections drain one message at a time (`dedens_server::transfer`, `serve/transfer.rs`, `serve/tcp.rs`).
   - Which zone (amends D208): the question's name must be a zone's apex and its class the zone's; AXFR and IXFR are
@@ -3195,7 +3195,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `dedens-server`'s `tests/transfer.rs` every test zone and the root capture read back by D210's stream reader,
     signed and unsigned, IXFR condensed, up to date, past the history, over UDP, refusals, the revoked key, the
     message bounds, a zone without a version; `dedensd`'s `tests/transfer.rs` AXFR and IXFR across a reload, a denied client, a client that
-    does not read and the quotas, `tests/secondary.rs` a secondary zone transferred out by AXFR and one expired answered SERVFAIL. `just transfer-interop` has Knot 3.6.2 transfer every test zone from `dedensd` by
+    does not read and the quotas, `tests/secondary.rs` a secondary zone transferred out by AXFR and one expired answered SERVFAIL; `serve/tcp.rs` the time (D232). `just transfer-interop` has Knot 3.6.2 transfer every test zone from `dedensd` by
     AXFR, ISI.EDU. and the root by IXFR after a reload, unsigned then signed (outside the gate: it needs D203's
     image). A fuzz arm drains every transfer `serve_query` starts. `axfr_root` (docs/benchmarks.md): 1.2 ms the root
     unsigned, 1.6 ms signed.
@@ -4177,3 +4177,20 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     can map); a seccomp profile shipped for `io_uring`; `emptyDir` volumes nothing writes; a NetworkPolicy in the
     kustomization (a wrong subnet fails the probes on a CNI that enforces it); a DaemonSet (the Service balances
     over any pods, and the API's load is the pods').
+
+- D232 (amends D204, D214) A transfer out's time, `TRANSFER_TIME`, is tested on a stepped clock, not by a deadline the
+  simulator sets: `send` (`serve/tcp.rs`) takes the deadline as a parameter, so a unit test gives it one the thread's
+  clock reaches.
+  - Test: `serve/tcp.rs` `a_transfer_past_its_time_is_cut_and_counted` starts an AXFR of the root zone on a `Thread`
+    whose `Io` is Compio with a clock the test moves. The sender stops at the 128 KiB queue (`TCP_QUEUED`); the test
+    plays the writer, taking the queue and telling of room, once with the clock a second before the deadline (more
+    messages made, no count) and once at the deadline, or a second past it: `send` returns `false`, makes no message
+    and counts `transfers_total{type=axfr, outcome=cut}` 1. The two deadlines hold the comparison's boundary: at it
+    the transfer is cut.
+  - The 120 minutes, BIND's `max-transfer-time-out` (D214), are not run, nor is the whole connection: the bound is one
+    comparison in `send`, and the test reaches it. What a reader too slow for it looks like on the wire is D214's
+    `TCP_WRITE` and D204's flood (a write held 10 s is cut by the write timeout, not by this bound).
+  - Rejected: the deadline a field of the thread, which the simulator sets short (D214's default in
+    `docs/TODECIDE.md`): a knob only tests set; and a flood cannot reach the 120 minutes unshortened: the root zone,
+    the largest captured, is some 20 writes, under 4 minutes at 10 s each, and 120 minutes takes some 720 writes,
+    a zone of 45 MB.
