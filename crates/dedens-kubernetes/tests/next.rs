@@ -15,7 +15,7 @@ use k8s_openapi::api::discovery::v1 as discovery;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-use crate::build::{BEFORE, api, apex, events, items, selected_namespaces, settings};
+use crate::build::{BEFORE, apex, api, events, items, selected_namespaces, settings};
 use crate::util::Mapped;
 
 /// A mirror of `settings` holding the three lists, its Namespaces those `namespaces` gives.
@@ -124,7 +124,7 @@ fn d231_a_version_at_the_records_bound_is_spliced() {
         let version = listed(bounded(records), items("namespaces")).build(BEFORE);
         version.expect("a version").left_out.services == 0
     };
-    let bound = (1..).find(|&records| fits(records)).expect("a bound");
+    let bound = (1..10_000).find(|&records| fits(records)).expect("a bound");
     let mut mirror = listed(bounded(bound), items("namespaces"));
     let mut last = None;
     assert!(!checked(&mut mirror, &mut last, Serial::new(1)));
@@ -135,7 +135,10 @@ fn d231_a_version_at_the_records_bound_is_spliced() {
     let back = EndpointSlice::try_from(&api).expect("mapped");
     for (n, slice) in (2..).zip([moved, back].into_iter().cycle().take(4)) {
         mirror.apply(Event::Slice(Change::Applied(slice)));
-        assert!(checked(&mut mirror, &mut last, Serial::new(n)), "version {n}");
+        assert!(
+            checked(&mut mirror, &mut last, Serial::new(n)),
+            "version {n}"
+        );
     }
 }
 
