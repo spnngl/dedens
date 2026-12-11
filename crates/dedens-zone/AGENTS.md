@@ -24,9 +24,10 @@ D209); `src/lib.rs` says what each type is.
   (`add`'s checks, `empty_non_terminals`, `hosts_of`), and copy the other nodes, renumbering their positions. What
   `finish` finds over the whole zone must hold for a copied node whatever the touched names hold, or the change goes
   to `apply` (`UNSPLICED`, a signed zone, a cut): a check added to `finish` says which, with a case in
-  `tests/splice.rs`, whose proptest compares every splice with `Zone::from_records`. A node's name, RRsets and hosts
-  are shared with the versions it was copied from (`Arc`): a field added to `Node` is shared too, or every splice
-  copies it.
+  `tests/splice.rs`, whose proptest compares every splice with `Zone::from_records` and, where no cut is in play,
+  checks that the nodes left alone are shared: a fallback to `apply` is correct, so only that check sees it. A
+  node's name, RRsets and hosts are shared with the versions it was copied from (`Arc`): a field added to `Node` is
+  shared too, or every splice copies it.
 - RRSIGs are kept apart from the `RRset`s, by the type they cover, so the CNAME check sees only NSEC beside a CNAME.
 - `testdata/zones/every_type.zone` is the fuzzing seed of `dedens-proto`, and no zone for this loader (classes CH,
   HS, CLASS32, a name outside the zone): `tests/rfc_zones.rs` shows its refusals; do not edit it for the loader.
@@ -45,7 +46,7 @@ D209); `src/lib.rs` says what each type is.
   name asked is keyed once (`Name::key`); the closest encloser's key is a slice of it, and the wildcard's that slice
   and `*\0`, never a name rebuilt. `Keys::new` asserts (debug builds) that the keys are in the nodes' order.
   `finish` builds the keys with the nodes, like `cut` and `Denial`; anything that moves nodes goes through `Builder`,
-  or through `splice.rs`, which splices the keys with them (`Keys::splice`).
+  or through `splice.rs`, which splices the keys with them (`keys::Spliced`).
 - The additional section's hosts are node places too (`Node::hosts`, D206): `finish` finds them last, from the final
   kinds and keys, so `reply::additional` never reads RDATA or looks a host up. The rule of which host gives its
   addresses is `fn address_node` in `builder.rs`; `tests/additional.rs`'s `looked_up` is the same rule applied when

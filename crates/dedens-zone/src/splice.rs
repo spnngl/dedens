@@ -81,8 +81,11 @@ impl Zone {
         let file = builder.file("changeset".to_owned());
         let mut positions = Vec::with_capacity(touched.len());
         for name in touched {
+            // An empty non-terminal holds nothing to build again: a record added at one is a new node, and the
+            // merge regenerates the empty non-terminals around it.
             if let Some(at) = self.keys.position(name)
                 && let Some((name, node)) = self.nodes.get(at)
+                && holds(node)
             {
                 builder.seed(name, node);
                 positions.push(at);
