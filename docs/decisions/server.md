@@ -2659,14 +2659,15 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     §2.2.1); authoritative addresses only in an answer (the first choice of review round 1: the root's priming
     answer lost its servers' addresses, which RFC 8109 §3 has a resolver expect).
 
-- D207 (amends D204) Zone differences and the journal (`dedens-zone`): a `Changeset` is the difference between two
+- D207 (amends D204; amended by D231) Zone differences and the journal (`dedens-zone`): a `Changeset` is the difference between two
   versions of a zone as RFC 1995 §4 sends it: the old and the new SOA record and the records removed and added, each
   with its owner, class, TTL and RDATA, RRSIGs as ordinary records. `Changeset::new` checks what the sequence needs:
   both ends SOA, one owner and class, the new serial ahead of the old by RFC 1982 §3.2, no SOA among the rest.
   `Zone::diff(&old, &new)` lists what changed: an `RRset` is compared as a set of RDATA (the order of a file is no
   difference, RFC 2181 §5), one whose TTL changed goes whole and comes again (an `RRset` has one TTL, §5.2), the
   rest as the records that differ, as Knot does (`diff_rrsets` in `src/knot/zone/zone-diff.c`: the records with no
-  match removed, those with none added). `Zone::apply(&changeset, &Limits)` builds the next version through the
+  match removed, those with none added). `Zone::apply(&changeset, &Limits)` (D231: `Zone::splice` where it can)
+  builds the next version through the
   `Builder` seeded with the old one, so every check of a load runs again, on the whole zone, and the `Zone` it
   returns is as if loaded: it refuses a changeset whose old SOA is not the zone's (`WrongVersion`) and a record to
   remove that is not there (`RemoveAbsent`, RFC 1995 §4), each with the changeset's record number as its line; a
@@ -3204,7 +3205,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     files of the state directory are steps 13's and 14's, which write them; NOTAUTH for a denied
     client (Knot, D211). Not in this step: XoQ (RFC 9250 §5.7) and the padding of transfers (RFC 9103 §7.9.1,
     §7.10.3: no policy defined).
-- D215 (amends D122, D208, D210; amended by D216, D217) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
+- D215 (amends D122, D208, D210; amended by D216, D217, D231) Secondary zones (`apps/dedensd/src/secondary/`, the authoritative phase): a zone
   of the `authoritative` stage is transferred from its primaries, kept up to date by the timers of its SOA (RFC 1034
   §4.3.5) and across restarts in `state_dir`, served as a zone file is (D208).
   - Configuration: a zone gives `secondary: { primaries: [{address, key}] }` instead of `file`, one of the two
@@ -3315,7 +3316,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     add a load per query; a thread per zone (10 000 zones); per-zone timer and limit settings (Knot's
     `refresh-min-interval` and friends), until a user asks; a binary snapshot of the zone (the text is D204's
     load, readable by an operator); dropping a version when a primary goes behind (Knot keeps it).
-- D216 (amends D41, D122, D205, D208, D211, D214, D215) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
+- D216 (amends D41, D122, D205, D208, D211, D214, D215; amended by D231) Dynamic UPDATE (RFC 2136, the authoritative phase): a zone whose
   `update` list (D211) permits the client takes its updates, made one at a time on the version held, saved in
   `state_dir` before the reply, then served.
   - Message (`dedens_proto::Update`): `Update::read` parses a decoded UPDATE into its zone, prerequisites (§2.4:
@@ -3344,7 +3345,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     to a set), where Knot ignores it, its TTL with it (`process_add_normal`, `ddns.c:440`), and changes an RRset's
     TTL only when it adds RDATA with another one (`solve_add_different_ttl`, `src/knot/updates/zone-update.c:433`). The names touched give a
     `Changeset` (D207) whose SOA is the one added, else the serial plus one (§3.6, choice 12), and `Zone::apply`
-    builds and checks the new version: a check that fails is REFUSED (Knot's answer to its semantic checks). No
+    (D231: `Zone::splice`, the touched names alone) builds and checks the new version: a check that fails is REFUSED (Knot's answer to its semantic checks). No
     change is `None`: NOERROR, no new version, the serial kept, as Knot (`update-delete-apex-ns`). RRSIG, NSEC,
     NSEC3 and NSEC3PARAM are refused (REFUSED; RFC 3007 §3.1.1; Knot refuses NSEC3PARAM, `check_update`), and so
     is every change to a signed zone, one with an NSEC or NSEC3 chain or a signature (`Zone::is_signed`, which
@@ -3810,7 +3811,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: the names as records of each version of the zone (a record per possible address cannot be held);
     reverse names of pods (CoreDNS has none with `pods insecure`); signing a cluster's names (a key in the
     cluster's version, and a proof for every possible address).
-- D225 (amends D221; amended by D227) The cluster domain's versions (the Kubernetes phase): in `dedens-kubernetes`, sans-IO, a
+- D225 (amends D221; amended by D227, D231) The cluster domain's versions (the Kubernetes phase): in `dedens-kubernetes`, sans-IO, a
   `Mirror` of the Services, EndpointSlices and Namespaces the watches report (step 07 feeds it, step 08 debounces,
   builds and swaps), and `Mirror::build`, an immutable `Version`: the cluster domain's D208 `Zone`, a `Zone` per
   reverse zone the configuration lists, the namespaces held (step 05), the serial, what the bounds left out.
@@ -3878,9 +3879,10 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     and a PTR each), SRV records counting: 11 named ports or more on a Service of 5000 endpoints leave it out whole;
     the version's twice the 100 000 Services in the bench's shape.
   - Strategy, by the bench (`docs/benchmarks.md` "Kubernetes zone build (D225)"): a full build per version, 58 ms
-    at 10 000 Services, 318 ms at 50 000; `Zone::apply` of one slice's changes costs 86-96 % of that and needs the
+    at 10 000 Services, 318 ms at 50 000 (D231 splices the next version from the last); `Zone::apply` of one
+    slice's changes costs 86-96 % of that and needs the
     records the old objects made. `Zone::diff` only for a zone with a `transfer` list (step 08). Debounce defaults:
-    quiet 100 ms, at most 1 s of changes waited for, and a minimum interval between builds `Debounce::pause(last
+    quiet 100 ms (D231: 30 ms), at most 1 s of changes waited for, and a minimum interval between builds `Debounce::pause(last
     build)` = max(1 s, the last build's duration), from the end of a build to the start of the next: a build never
     queues behind another (changes that come during a build or the pause make one build after it) and the serial, a
     second a version at most, never drifts ahead of the clock (step 01's churn capture: 78 slice changes in 12 s, up
@@ -3897,7 +3899,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     of an address two Services' endpoints share, and the bound of an address's PTR targets; `relists`; the
     debounce pause; the reverse zones and the pause validated; the TTLs; the serial. D224's `Cluster` on the generated
     zone: D227's tests.
-  - Rejected: incremental versions (`Zone::apply`, above); the mirror applying `labels` itself (the API selects, and
+  - Rejected: incremental versions by `Zone::apply` (above; D231 splices them); the mirror applying `labels`
+    itself (the API selects, and
     D223's objects hold no labels); a reverse zone from `ServiceCIDR` objects (not on every cluster).
 - D226 (amends D223; amended by D227) The Kubernetes API's watches (the Kubernetes phase): `dedensd` follows the Services,
   EndpointSlices and Namespaces of a cluster with kube-rs (user's choice, 2026-12-07) on a thread of its own, and hands
@@ -4027,7 +4030,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: kube-rs's `tower-test` mock (no TLS, no token file, no configuration inferred: what is tested here);
     the watches on compio (kube-rs is tokio's, and an adapter of our own is what D62 refuses); a multi-thread tokio
     runtime (three watches, one thread); `default_backoff()` and the `v1_35` feature (above).
-- D227 (amends D208, D225, D226) The `kubernetes` zone source (the Kubernetes phase): `dedensd` serves a cluster
+- D227 (amends D208, D225, D226; amended by D231) The `kubernetes` zone source (the Kubernetes phase): `dedensd` serves a cluster
   domain built from the watches (D226) by the mirror (D225), each version swapped into the authoritative stage as a
   secondary's transferred zone is (D215) (`apps/dedensd/src/kubernetes/source.rs`).
   - Configuration: the connection is the top-level `kubernetes:` (D226), fixed at start; a zone entry's `kubernetes:
@@ -4080,18 +4083,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     asked); it does not move when kube-rs resumes a watch, so it stays old in a quiet cluster too. A build that fails
     keeps the last version; the next change builds again. The cluster domain's apex names (`ns.dns`, `hostmaster`, `dns-version`) too long
     fail at the configuration (`Settings::validate`), not at every build.
-  - IXFR history (D214): kept by `Zone::diff` for a zone with a `transfer` list, D207/D214's bound, none without.
+  - IXFR history (D214): kept by `Zone::diff` (D231: the splice's changesets) for a zone with a `transfer` list, D207/D214's bound, none without.
     NOTIFY (D217) on each new serial. Replicas each build their own versions, so one serial can name other records
     on another replica: transfers go to one pod (09's chart), and a serial this process did not build gets the zone
     whole (D214's rule for an unknown serial).
   - The swap cost (`docs/benchmarks.md` "The cluster domain's swap"): a change answered 175 ms after its event at
     10 000 Services and 481 ms at 50 000 (debounce 100 ms, build 58 and 318 ms, diff 5 and 26 ms), the swap, built
     to reloaded, under 2 ms with a configuration of the two cluster zones alone (a rebuild from the text last read
-    costs what the rest of a configuration costs, which was not measured): D225's debounce rate is kept.
+    costs what the rest of a configuration costs, which was not measured): D225's debounce rate is kept. D231's
+    splice: 108 and 126 ms.
   - Privilege: the token, CA and keys are read by the watches after the drop, by `user` (D122, D226); the deployment
     makes them readable (09). Landlock (`plan/11`): the service-account directory (its `..data` symlink is swapped at
     rotation) or the kubeconfig's files, and TCP to the API server's port.
-  - Metrics: `dedensd_kubernetes_builds_total{result}`, `_build_seconds` (the build alone: the diff for the IXFR
+  - Metrics: `dedensd_kubernetes_builds_total{result}` (D231: `spliced`, `full`, `error`), `_build_seconds` (the build alone: the diff for the IXFR
     history, 26 ms at 50 000 Services, is not in it), `_objects{resource}`, `_last_list_timestamp_seconds{resource}` (Unix
     time of the last whole list), `_lag_seconds` (the first change a version holds received to the version served), `_dropped{reason}` (the mirror's `dropped()`, a
     gauge of what it holds), `_bound_hits_total{resource}` and `_left_out{what}` (D225's bounds, a warning at the
@@ -4177,6 +4181,56 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     can map); a seccomp profile shipped for `io_uring`; `emptyDir` volumes nothing writes; a NetworkPolicy in the
     kustomization (a wrong subnet fails the probes on a CNI that enforces it); a DaemonSet (the Service balances
     over any pods, and the API's load is the pods').
+
+- D231 (amends D207, D215, D216, D225, D227, D230) Incremental versions (the Kubernetes phase): a version is made from the
+  last by building again only the names a change touches and copying the other nodes, not by a build of the whole
+  zone. D227's change lag, 481 ms at 50 000 Services, was mostly the full build (318 ms) and the diff (26 ms).
+  - `dedens-zone` (`splice.rs`): `Zone::splice(&Changeset, &Limits)` gives what `Zone::apply` gives;
+    `Zone::replace(&[Unit], records, &Limits)` replaces the records under each `Unit` (`Name`, or `Below` a name)
+    and returns the zone with its changeset (`Updated`). Both take the nodes in order, copy each a change leaves
+    alone, and build the touched names with `Builder`'s steps (its checks, the empty non-terminals, the glue), the
+    keys copied by runs with the nodes (`keys.rs` `Spliced`). A copied node keeps what the last build found, so a
+    change to a signed zone, at or below a cut, or of a type of `UNSPLICED` (DNAME, DNSKEY, NSEC, NSEC3, NSEC3PARAM)
+    goes to `Zone::apply` (`splice`) or returns `None` (`replace`), as one whose names fail a check does, or one past
+    the zone's `Limits`; the report warns of the touched names alone.
+  - `dedens-kubernetes` (`next.rs`): `Mirror::build_next(serial) -> Next { version, changes }`. `apply` marks the
+    Services a change reaches (`touch`: the Service, the Services of a slice, before and after; `touch_namespace`
+    under `namespace_labels`); `build_next` replaces each such Service's names (`Unit::Below`), the apex's three
+    (`Unit::Name`: the SOA, `ns.dns`, `dns-version`) and the PTR owners of the addresses held or now held, in their
+    reverse zones, and returns each zone's changeset. A full build (`changes` `None`) at the first version, after a
+    relist (`relists`, a `replace`), while a Service is left out by a bound, when the version nears
+    `bounds.records`, or when `replace` declines: the relist is the safety net (user's choice, 2026-12-11), with no
+    periodic comparison in a release build. Debug builds assert the spliced version equals `Mirror::build`'s.
+  - Versions share what a copy leaves alone, in every authoritative zone (D204, D206): a node's name is
+    `Name`'s `Shared` form (`Arc<[u8]>`, `into_shared` at `finish`), its RRsets an `Arc<[..]>` and its hosts an
+    `Option<Arc<[Host]>>`, so a copied node is a few counts, its hosts copied only when one moved. A deep copy made
+    `build_next` 55 ms at 50 000 Services under the image's musl and mimalloc (a Linux VM on the M5; 10.7 ms with
+    macOS's allocator), some 300 000 allocations; 22 ms with sharing.
+  - The mirror's address index keeps each address's PTR targets in a sorted vector (a `BTreeSet` each before):
+    24.5 MB at 50 000 Services, 62 MB before; `build_next`'s peak allocation 10.5 and 53 MB at 10 000 and
+    50 000 Services against `build`'s 42.3 and 210.2.
+  - `dedensd` (amends D227): the IXFR history takes the spliced changesets (`History::with`), `Zone::diff` only after a
+    full build; `builds_total{result}` is `spliced`, `full` or `error`, and `_build_seconds` holds the splice.
+  - UPDATE (amends D216) and IXFR in (amends D207, D215): `Zone::update` and a secondary's IXFR, from the wire or the
+    journal at a start, splice their changeset (`Zone::splice`): `update_dedens` (one address added in the
+    100 000 records of `load_dedens`) 2.1 ms, 31.5 before.
+  - The debounce's quiet is 30 ms (D225's 100 ms): the controller writes a dual-stack Service's two slices 4 ms apart
+    at the median, 23 ms at most (40 syncs on kind 1.37), and one version must hold both, as a second waits the
+    pause, 1 s. The lag holds the quiet whole: at 100 ms the user's bound, 150 ms p50 at 50 000 Services on D230's
+    machine, was missed.
+  - Cost (`docs/benchmarks.md` "Kubernetes zone build (D225)", "The cluster domain's swap", D230's lag), M5: one
+    Service changed spliced in 1.3 and 6.7 ms at 10 000 and 50 000 Services (`Zone::replace`), `build_next` 1.4 and
+    7.1 ms, the full build 60 and 329 ms; a change answered 39 and 47 ms after its event (175 and 481 before). D230's
+    machine: 71 and 139 ms p50, p99 91 and 171 (0.36 and 1.5 s before), CoreDNS 18.
+  - Tests: `crates/dedens-zone/tests/splice.rs` (each case `apply` takes, and a proptest of random changes against
+    `Zone::from_records`), `crates/dedens-kubernetes/tests/next.rs` (each event's kind, the bounds, the relist, and a
+    proptest of random events against `Mirror::build`), the fuzz target `kubernetes_splice`, `source.rs`'s
+    `a_relist_builds_in_full`; the answer-path benches unchanged or faster, D213's within the noise (saturation
+    medians 3 to 5 % lower, CPU a query alike).
+  - Rejected: a persistent tree of nodes shared by versions (every search reads the nodes as one sorted slice, and
+    the copy of the vector left in `build_next` is within the bound); a comparison with a full build every N versions in a release
+    build (twice the cost, and the relists already rebuild); `Zone::apply` of the mirror's changes (D225: it needs the
+    old records and costs a build); a quiet of 20 ms (the 23 ms gap splits a sync in two versions, a second apart).
 
 - D232 (amends D204, D214) A transfer out's time, `TRANSFER_TIME`, is tested on a stepped clock, not by a deadline the
   simulator sets: `send` (`serve/tcp.rs`) takes the deadline as a parameter, so a unit test gives it one the thread's
