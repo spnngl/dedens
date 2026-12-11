@@ -405,7 +405,7 @@ fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdat
 # length in two octets, but the unsigned root's (D210), one to a file in fuzz/target/seeds/transfer, and the request
 # of each alone, over any transport, beside it (D214); the first request of each UPDATE recording there (D216), one to a file in
 # fuzz/target/seeds/update; the lists of Services, EndpointSlices and Namespaces of testdata/kubernetes/<minor>/api
-# (D223), each minor's in fuzz/target/seeds/kubernetes.
+# (D223) and their watches' events (D231), each minor's in fuzz/target/seeds/kubernetes.
 # `seeds()` of fuzz/src/smoke.rs reads the same.
 [private]
 fuzz-seeds:
@@ -415,7 +415,8 @@ fuzz-seeds:
     mkdir -p fuzz/target/seeds/coap fuzz/target/seeds/command_lines fuzz/target/seeds/stamps fuzz/target/seeds/configs fuzz/target/seeds/roots fuzz/target/seeds/recursion fuzz/target/seeds/journal fuzz/target/seeds/transfer fuzz/target/seeds/update fuzz/target/seeds/kubernetes
     cp fuzz/seeds/example.journal fuzz/target/seeds/journal/
     for minor in {{ kubernetes_minors }}; do
-        for name in endpointslices endpointslices-db namespaces services; do
+        for name in endpointslices endpointslices-db namespaces services services-watch endpointslices-watch \
+            namespaces-watch churn-endpointslices-watch; do
             cp "testdata/kubernetes/$minor/api/$name.json" "fuzz/target/seeds/kubernetes/$minor-$name.json"
         done
     done
