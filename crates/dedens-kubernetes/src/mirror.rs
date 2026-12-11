@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
+use crate::next::{Key, Last};
 use crate::settings::{Namespaces, Settings};
 use crate::{
     Endpoint, EndpointSlice, Endpoints, Invalid, Label, Namespace, Protocol, Refusal, Service,
@@ -267,6 +268,13 @@ pub struct Mirror {
     rooms: Rooms,
     /// What the slices held dropped, by check (D223): a gauge.
     dropped: HashMap<Invalid, usize>,
+    /// The Services, by namespace and name, whose records may have changed since the last version: what
+    /// [`build_next`](Self::build_next) builds again (D231). A key may name a Service no longer held.
+    pub(crate) dirty: BTreeSet<Key>,
+    /// Whether a list was replaced since the last version: the next is built in full (D231).
+    pub(crate) relisted: bool,
+    /// The last version [`build_next`](Self::build_next) built, and what it was built from.
+    pub(crate) last: Option<Last>,
 }
 
 impl Mirror {
@@ -282,6 +290,9 @@ impl Mirror {
             hits: Hits::default(),
             rooms: Rooms::default(),
             dropped: HashMap::new(),
+            dirty: BTreeSet::new(),
+            relisted: false,
+            last: None,
         }
     }
 
@@ -379,6 +390,7 @@ impl Mirror {
     /// What the mirror holds of a resource replaced by its list: true when a version built now would differ. A key
     /// held before keeps its place in the order of the bounds.
     pub fn replace(&mut self, list: List) -> bool {
+        self.relisted = true;
         let mut changed = false;
         match list {
             List::Services(services) => {
@@ -465,6 +477,35 @@ impl Mirror {
             .is_some_and(|key| key.namespace.as_str() == namespace && key.name.as_str() == name)
     }
 
+    /// Whether a change marks the Services to build again: not before the first version nor after a relist, whose
+    /// next version is built in full.
+    const fn tracks(&self) -> bool {
+        self.last.is_some() && !self.relisted
+    }
+
+    /// The Service `namespace`/`name` to build again: its records, or whether it is in the version, may change.
+    fn touch(&mut self, namespace: &Label, name: &Label) {
+        if self.tracks() {
+            self.dirty.insert((namespace.clone(), name.clone()));
+        }
+    }
+
+    /// The Services of `namespace` to build again: under [`Namespaces::Labelled`], whether they are in a version
+    /// follows the namespace's.
+    fn touch_namespace(&mut self, namespace: &str) {
+        let labelled = matches!(self.settings.namespaces, Namespaces::Labelled(_));
+        if !labelled || !self.tracks() {
+            return;
+        }
+        let Some((namespace, space)) = self.spaces.get_key_value(namespace) else {
+            return;
+        };
+        let keys: Vec<(Label, Label)> = (space.services.keys())
+            .map(|name| (namespace.clone(), name.clone()))
+            .collect();
+        self.dirty.extend(keys);
+    }
+
     /// The next key's place in the order.
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
@@ -478,6 +519,7 @@ impl Mirror {
         if !(self.admits(namespace) || glue) {
             return false;
         }
+        self.touch(service.namespace(), service.name());
         let visible = self.visible(namespace);
         let held = self
             .spaces
@@ -510,6 +552,12 @@ impl Mirror {
 
     /// The Service `namespace`/`name` gone: true when it was held, in a version.
     fn remove_service(&mut self, namespace: &str, name: &str) -> bool {
+        let Some((key, space)) = self.spaces.get_key_value(namespace) else {
+            return false;
+        };
+        if let Some((name, _)) = space.services.get_key_value(name) {
+            self.touch(&key.clone(), &name.clone());
+        }
         let Some(space) = self.spaces.get_mut(namespace) else {
             return false;
         };
@@ -547,6 +595,7 @@ impl Mirror {
             // Moved to another Service (its label changed): out of the first.
             changed |= self.remove_slice(namespace, slice.name());
         }
+        self.touch(slice.namespace(), &service);
         let held = self.spaces.get_mut(namespace).and_then(|space| {
             let reads = reads_slices(&space.services, service.as_str());
             space
@@ -590,12 +639,17 @@ impl Mirror {
     /// The slice `namespace`/`name` gone: true when it was held and its records were in a version.
     fn remove_slice(&mut self, namespace: &str, name: &str) -> bool {
         let visible = self.visible(namespace);
+        let Some((key, space)) = self.spaces.get_key_value(namespace) else {
+            return false;
+        };
+        let Some(service) = space.owners.get(name).cloned() else {
+            return false;
+        };
+        self.touch(&key.clone(), &service);
         let Some(space) = self.spaces.get_mut(namespace) else {
             return false;
         };
-        let Some(service) = space.owners.remove(name) else {
-            return false;
-        };
+        space.owners.remove(name);
         let mut changed = false;
         if let Entry::Occupied(mut slices) = space.slices.entry(service) {
             if let Some(held) = slices.get_mut().remove(name) {
@@ -629,6 +683,7 @@ impl Mirror {
         }
         self.namespaces.insert(name.clone());
         self.counts.namespaces += 1;
+        self.touch_namespace(name.as_str());
         true
     }
 
@@ -638,6 +693,7 @@ impl Mirror {
         if removed {
             self.counts.namespaces -= 1;
             self.rooms.namespaces.removed();
+            self.touch_namespace(name);
         }
         removed
     }
