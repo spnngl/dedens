@@ -3302,6 +3302,24 @@ referrals. Profiles at 30 000 q/s: 12.06 → 12.36 µs a query without DNSSEC (c
 1.12 % and 2.45 → 1.63 % of the samples, 0.08 and 0.11 µs a query, `reply::records` with its copies 1.87 → 1.28 %
 and 3.15 → 2.01 %: below what the runs resolve.
 
+### What the speed-up left
+
+The phase ended at about 0.81 to 0.89 of Knot's rate at 1 core (step 05's table; 0.70 to 0.82 at step 00). Two
+changes of the ranking above stayed under the 0.3 µs a query gate and are dropped, and a measurement is parked:
+
+- Ranking 6, encoding from the wire RDATA: `WireRdata::encode` (`crates/dedens-proto/src/record.rs`) copies a flat
+  RDATA unless `RData::compressed_on_write(rtype)`, where it decodes to encode again. Its profile: `RData::decode`
+  1.2 % of the samples, about 0.15 µs a query; after step 05 `reply::records` with its copies 1.28 % (plain). Under
+  the gate, and it touches compression (D10, D11). Dropped.
+- Step 04, the parent walk: about 1.15 % of the samples, 0.15 µs a query (cycles 0.08), measured and not merged (a
+  local commit, `cee0960e`). Dropped. Its saving
+  overlaps a word-wise key compare's (both shave the same bisections): reconsider it with the musl comparison
+  (leftover step 07), kept only if the two together pass the gate.
+- `forward` at 3 cores, the cold first pass: never measured again after D123 (28.4 against 26.0 µs, 1.09 of
+  Unbound's, on the VPS before it; 0.91 at 1 core after it, "The first pass on the bench machine"). The bench machine's
+  4 vCPUs cannot hold three server cores, dnsperf and Knot. Parked until a host with 8 vCPU or more (`docs/TODECIDE.md`,
+  "CPU of 3-core `forward`").
+
 ## Kubernetes zone build (D225)
 
 `crates/dedens-bench/benches/kubernetes.rs`: mirrors of 10 000 and 50 000 Services made of step 01's captured
