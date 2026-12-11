@@ -537,9 +537,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   in the cluster, and `dedens` in an image); one Corefile for both minors (kubeadm's changes with the version); a
   cluster of several nodes (nothing the server reads changes).
 
-- D229 (builds on D103, D220, D221, D224, D225, D227) `dedensd` answers each question CoreDNS was asked as CoreDNS
-  answered it, but for the differences listed below, each with its reason: checked offline in the gate and on kind
-  clusters outside it. `dedens-testkit::kubernetes::golden` reads an answer from `dedens`'s text (a capture) or a
+- D229 (builds on D103, D220, D221, D224, D225, D227, D228) `dedensd` answers each question CoreDNS was asked as
+  CoreDNS answered it, but for the differences listed below, each with its reason: checked offline in the gate and on
+  kind clusters outside it. `dedens-testkit::kubernetes::golden` reads an answer from `dedens`'s text (a capture) or a
   `Message` into an `Answer` (question, code, AA, Extended DNS Errors, the three sections without OPT) and compares
   two after normalizing: each section's records in the order of their text (RFC 2181 §5: an RRset has no order) and
   the SOA serial 0 (each server's own, D225); ID, other flags, EDNS size, padding and cookies are not compared. TTLs
@@ -555,7 +555,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Live (deep.yml's `kind`, informational as D103): on a pull request changing the Kubernetes code, manifests, test
     data or comparison, and weekly (the scheduled run has no other job), a cluster of each minor by `just kind-up`;
     `just kind-golden` builds `just image` and the Containerfile's static `dedens`, loads the image (`kind load
-    image-archive`, docker or podman), applies `objects.yaml` and `deploy/kubernetes/` by the kustomization
+    image-archive`, docker or podman), applies `objects.yaml` and D228's `deploy/kubernetes/` by the kustomization
     `testdata/kubernetes/golden/` (the image built, `imagePullPolicy: Never`, the ConfigMap's reverse zones those of
     kubeadm's Corefile, as offline), and asks both servers' Services from the node, back to back, the same questions and
     changes as `capture.sh` (both source `testdata/kubernetes/cluster.sh`); the example `kind_golden` compares.
@@ -563,8 +563,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - The differences (both runs unless said):
     - `_tcp.<svc>` SRV: NOERROR, an empty non-terminal (RFC 8020 §2); CoreDNS NXDOMAIN.
     - The apex NS: `ns.dns.<zone>`, the SOA's MNAME (D221); CoreDNS names its own Service. Live only, `ns.dns.<zone>`
-      A and AAAA: `dedensd`'s own Service's addresses, dual-stack (`PreferDualStack`) on kind's dual-stack cluster;
-      CoreDNS's, kube-dns's, `SingleStack` IPv4 (kubeadm's, as captured), so its AAAA is NODATA
+      A and AAAA: `dedensd`'s own Service's addresses, dual-stack (D228's `PreferDualStack`) on kind's dual-stack
+      cluster; CoreDNS's, kube-dns's, `SingleStack` IPv4 (kubeadm's, as captured), so its AAAA is NODATA
       (`plugin/kubernetes/ns.go`, `nsAddrs`).
     - ExternalName A and AAAA: the CNAME alone, an authority not chasing a target outside its zones (RFC 1034
       §4.3.2); CoreDNS asks its upstream for the target.
