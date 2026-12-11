@@ -3,9 +3,10 @@
 
 use dedens_kubernetes::{
     Change, EndpointSlice, Endpoints, Event, Invalid, Items, List as Listed, Mirror, Namespace,
-    Namespaces, Refusal, Selector, Service, ServiceKey, Settings,
+    Namespaces, Next, Refusal, Selector, Service, ServiceKey, Settings,
 };
 use dedens_proto::{Name, Serial};
+use dedens_zone::Limits;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1 as discovery;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::WatchEvent;
@@ -109,7 +110,9 @@ const EVENTS: usize = 64;
 /// # Panics
 ///
 /// When a version [`Mirror::build_next`] gives is not the one [`Mirror::build`] gives, hosts and order of RDATA
-/// included, or only one of them fails.
+/// included, when only one of them fails, or when the changes it gives are not those between the last version and it.
+/// The changes are held apart from the version here, as a debug build of the crate holds them only if this one is
+/// built with its assertions.
 pub fn kubernetes_splice(data: &[u8]) {
     let events: Vec<Event> = (data.split(|&b| b == b'\n'))
         .filter_map(event)
@@ -122,21 +125,34 @@ pub fn kubernetes_splice(data: &[u8]) {
     mirror.replace(Listed::Services(listed(SERVICES)));
     mirror.replace(Listed::Slices(listed(SLICES)));
     mirror.replace(Listed::Namespaces(listed(NAMESPACES)));
+    // A headless name holds as many addresses as `bounds.endpoints`, past a zone file's limit of a set.
+    let limits = Limits {
+        records_per_rrset: usize::MAX,
+        ..Limits::default()
+    };
+    let mut last: Option<Next> = None;
     for (n, event) in (1..).zip(std::iter::once(None).chain(events.into_iter().map(Some))) {
         if let Some(event) = event {
             mirror.apply(event);
         }
         let serial = Serial::new(n);
-        let next = mirror
-            .build_next(serial)
-            .map(|next| format!("{:?}", next.version));
-        let full = mirror.build(serial).map(|full| format!("{full:?}"));
+        let next = mirror.build_next(serial);
+        let full = mirror.build(serial);
         match (next, full) {
-            (Ok(next), Ok(full)) => assert!(
-                next == full,
-                "the version spliced is not the one built in full"
-            ),
-            (Err(_), Err(_)) => {}
+            (Ok(next), Ok(full)) => {
+                assert!(
+                    format!("{:?}", next.version) == format!("{full:?}"),
+                    "the version spliced is not the one built in full"
+                );
+                if let (Some(old), Some(changes)) = (&last, &next.changes) {
+                    assert!(
+                        changes.between(&old.version, &next.version, &limits),
+                        "the changes are not those between the versions"
+                    );
+                }
+                last = Some(next);
+            }
+            (Err(_), Err(_)) => last = None,
             (next, full) => panic!("{:?} against {:?}", next.err(), full.err()),
         }
     }
