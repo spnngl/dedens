@@ -511,28 +511,35 @@ async fn write(
     reason = "the tests run on compio's runtime, clock and sockets"
 )]
 mod tests {
-    use std::cell::RefCell;
-    use std::net::SocketAddr;
+    use std::cell::{Cell, RefCell};
+    use std::io;
+    use std::net::{IpAddr, SocketAddr};
+    use std::pin::pin;
     use std::rc::Rc;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use compio::BufResult;
     use compio::io::{AsyncWriteExt, BufReader};
     use compio::net::{TcpListener, TcpStream};
     use compio::runtime::{Runtime, spawn};
-    use dedens_net::io::Compio;
+    use dedens_net::io::{Compio, Io, TimedOut};
     use dedens_net::tcp::{frame, read_message};
     use dedens_net::tls::Trust;
-    use dedens_proto::{Message, Question, Rcode, RecordType, Transport};
+    use dedens_proto::{Message, Name, Question, Rcode, RecordType, Transport};
     use dedens_server::Pipeline;
+    use futures_util::FutureExt as _;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    use super::{Plain, Replies, TCP_QUEUED, TCP_WRITE, connection, tcp, write};
+    use super::{
+        Plain, Replies, TCP_QUEUED, TCP_WRITE, TRANSFER_TIME, TRANSFERS_TOTAL, connection, send,
+        tcp, write,
+    };
     use crate::lists::Store;
     use crate::reload::Current;
     use crate::serve::isolate::{Listener, Origin};
     use crate::serve::tests::{answering, udp_listener};
-    use crate::serve::{Slots, Thread};
+    use crate::serve::{Slots, Started, Thread, start};
 
     /// A query for `www.example` A, framed for TCP.
     fn www_example() -> Vec<u8> {
@@ -889,5 +896,182 @@ mod tests {
         assert!(!replies.full());
         assert!(replies.queue(vec![0]));
         assert!(replies.full());
+    }
+
+    /// Compio on a clock that stands still until the test moves it: `now` is the start plus what the test stepped.
+    /// Nothing waits on it here: the tests poll their futures by hand.
+    #[derive(Debug, Clone)]
+    struct Stepped {
+        start: Instant,
+        offset: Rc<Cell<Duration>>,
+    }
+
+    impl Stepped {
+        fn new() -> Self {
+            Self {
+                start: Compio.now(),
+                offset: Rc::default(),
+            }
+        }
+
+        /// Moves the clock on by `by`.
+        fn step(&self, by: Duration) {
+            self.offset.set(self.offset.get() + by);
+        }
+    }
+
+    impl Io for Stepped {
+        type Udp = <Compio as Io>::Udp;
+        type Stream = <Compio as Io>::Stream;
+        type Listener = <Compio as Io>::Listener;
+        type Task = <Compio as Io>::Task;
+
+        fn now(&self) -> Instant {
+            self.start + self.offset.get()
+        }
+
+        fn unix_time(&self) -> u64 {
+            Compio.unix_time()
+        }
+
+        fn spawn(&self, task: impl Future<Output = ()> + 'static) -> Self::Task {
+            Compio.spawn(task)
+        }
+
+        fn detach(&self, task: impl Future<Output = ()> + 'static) {
+            Compio.detach(task);
+        }
+
+        async fn timeout_at<F: Future>(
+            &self,
+            deadline: Instant,
+            future: F,
+        ) -> Result<F::Output, TimedOut> {
+            let left = deadline.saturating_duration_since(self.now());
+            Compio.timeout_at(Compio.now() + left, future).await
+        }
+
+        fn random(&self, bytes: &mut [u8]) -> io::Result<()> {
+            Compio.random(bytes)
+        }
+
+        async fn udp_bind(&self, addr: SocketAddr) -> io::Result<Self::Udp> {
+            Compio.udp_bind(addr).await
+        }
+
+        async fn tcp_connect(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
+            Compio.tcp_connect(addr).await
+        }
+    }
+
+    /// The transfers counted by `recorder` since its last snapshot, as (type, outcome, count), those not counted
+    /// left out.
+    fn transfers_counted(recorder: &DebuggingRecorder) -> Vec<(String, String, u64)> {
+        let mut counts: Vec<_> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == TRANSFERS_TOTAL)
+            .filter_map(|(key, _, _, value)| {
+                let mut labels = key.key().labels().map(|label| label.value().to_owned());
+                match (value, labels.next(), labels.next()) {
+                    (DebugValue::Counter(count), Some(kind), Some(outcome)) if count > 0 => {
+                        Some((kind, outcome, count))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        counts.sort();
+        counts
+    }
+
+    /// D214, D232: a transfer is cut once its deadline, [`TRANSFER_TIME`] after its start, has passed, and counted
+    /// `cut`; before, not. The sender of the root zone waits for room as a reader too slow for it leaves it: the
+    /// clock is stepped to a second before the deadline, where room comes and it makes more messages, then to the
+    /// deadline itself, or a second after it, where room comes and it stops. The reader's side, the writer of D47, is
+    /// played by the test.
+    #[test]
+    fn a_transfer_past_its_time_is_cut_and_counted() {
+        let apex: Name<'static> = ".".parse().expect("a name");
+        let request = dedens_net::transfer::query(&apex, RecordType::AXFR, None, 1);
+        let file = dedens_testkit::path("authoritative/zones/root.zone");
+        let text = format!(
+            "listen: ['127.0.0.1:53']\npipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n      - {{name: '.', file: '{}', transfer: [{{networks: ['127.0.0.0/8']}}]}}\n",
+            file.display()
+        );
+        let second = Duration::from_secs(1);
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            let config = crate::config::read(
+                &text,
+                |_| None,
+                (&Pipeline::default(), None),
+                &mut Store::default(),
+            )
+            .expect("read");
+            let io = Stepped::new();
+            let thread = Thread::with_io(
+                io.clone(),
+                io.now(),
+                Arc::new(Current::new(config.pipeline)),
+                0,
+                Trust::default(),
+            );
+            let from = IpAddr::from([127, 0, 0, 1]);
+            for past in [Duration::ZERO, second] {
+                let Some(Started::Transfer(transfer)) = start(
+                    &thread,
+                    &thread.pipeline(),
+                    &request,
+                    Transport::Tcp,
+                    from,
+                    |_| true,
+                ) else {
+                    panic!("a transfer")
+                };
+                let (sender, queue) = flume::unbounded();
+                let replies = Replies {
+                    sender,
+                    queued: Rc::default(),
+                };
+                let (room, wait_room) = flume::bounded(1);
+                // What the writer does as it writes the replies: counts their bytes down, and tells of room.
+                let write = || {
+                    while let Ok(framed) = queue.try_recv() {
+                        replies.queued.set(replies.queued.get() - framed.len());
+                    }
+                    let _ = room.try_send(());
+                };
+                let deadline = io.now() + TRANSFER_TIME;
+                let mut sending = pin!(send(
+                    &thread,
+                    *transfer,
+                    from,
+                    (&replies, &wait_room),
+                    |wire: &[u8]| frame(wire),
+                    deadline,
+                ));
+
+                assert!(sending.as_mut().now_or_never().is_none());
+                assert!(replies.full(), "the sender waits for room");
+
+                io.step(TRANSFER_TIME.saturating_sub(second));
+                write();
+                assert!(sending.as_mut().now_or_never().is_none());
+                assert!(replies.full(), "the sender made more messages");
+                assert_eq!(transfers_counted(&recorder), [], "not cut yet");
+
+                io.step(second + past);
+                write();
+                assert_eq!(sending.as_mut().now_or_never(), Some(false));
+                assert!(!replies.full(), "the sender made no more messages");
+                assert_eq!(
+                    transfers_counted(&recorder),
+                    [("axfr".to_owned(), "cut".to_owned(), 1)]
+                );
+            }
+        });
     }
 }

@@ -414,12 +414,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   rebuilds it (`Held`), journaling the changesets for its own restarts (D207), but never feeds the `History` of the
   stage (D214). A secondary that has secondaries of its own, a chain, transfers the whole zone at each serial.
   Default: AXFR only; alternative: the refresh hands the changesets it applied to the stage's `History` (`History::with`), as a reload does for a file zone, so a downstream secondary follows by IXFR.
-- A transfer out's time bound reached by no test (D214): `TRANSFER_TIME`, 120 minutes, cuts a reader slow enough
-  to never hold a write past `TCP_WRITE` (10 s). The root zone, the largest captured, is some 20 writes of 64 KiB,
-  under 4 minutes at 10 s each; 120 minutes takes some 720, a zone of 45 MB. The simulator's flood (D204's
-  attack bounds) reaches `TCP_WRITE` and the transfers at once only. Default: the deadline a field of the
-  thread, which the simulator sets short, so that a slow reader of the root zone is cut by it; alternative: a
-  unit test of `send` past its deadline, the 120 minutes still untested.
 - Two attack bounds of the authoritative stage reached by no hostile test (D204's table, step 18): a
   random-subdomain flood of a zone (D113, D117) and the cost of an NSEC3 denial (D209). A zone's answer sets off no
   upstream work, so no D117 budget counts it and the flood costs the query's own work, each name a denial with its
