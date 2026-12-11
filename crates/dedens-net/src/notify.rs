@@ -100,8 +100,9 @@ pub async fn notify<N: Io>(
     for _ in 0..retries.sends {
         let deadline = after(io, retries.wait);
         let BufResult(sent, _) = udp.send(wire.clone()).await;
-        if let Err(error) = sent {
-            debug!(%target, %error, "notify not sent");
+        // The result is only logged: no binding the build without `tracing` would leave unused (D30).
+        if sent.is_err() {
+            debug!(%target, error = ?sent, "notify not sent");
             let _ = io.timeout_at(deadline, future::pending::<()>()).await;
             continue;
         }
@@ -109,9 +110,9 @@ pub async fn notify<N: Io>(
             .timeout_at(deadline, udp.recv(Vec::with_capacity(MAX_DATAGRAM)))
             .await
         {
-            if let Err(error) = received {
+            if received.is_err() {
                 // A port unreachable comes back as one, and would come again at once.
-                debug!(%target, %error, "notify response not received");
+                debug!(%target, error = ?received, "notify response not received");
                 let _ = io.timeout_at(deadline, future::pending::<()>()).await;
                 break;
             }
