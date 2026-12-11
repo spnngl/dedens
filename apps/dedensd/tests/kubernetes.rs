@@ -576,10 +576,10 @@ fn d227_a_watch_lost_keeps_the_last_version_served() {
 }
 
 /// A configuration of `dedensd` serving what `CoreDNS` served on the captured cluster (its Corefile's
-/// `kubernetes cluster.local in-addr.arpa ip6.arpa`) from the kubeconfig at `kubeconfig`.
+/// `kubernetes cluster.local in-addr.arpa ip6.arpa`) from the kubeconfig at `kubeconfig`, with a health listener.
 fn golden(listen: &str, kubeconfig: &Path) -> String {
     format!(
-        "listen: ['{listen}']\nkubernetes:\n  kubeconfig: '{}'\n  context: kind-dedens\n\
+        "listen: ['{listen}']\nhealth: '127.0.0.1:0'\nkubernetes:\n  kubeconfig: '{}'\n  context: kind-dedens\n\
          pipeline: [zones]\nstages:\n  zones:\n    type: authoritative\n    zones:\n\
          \x20     - {{name: cluster.local, \
          kubernetes: {{ns_service: {{namespace: kube-system, name: kube-dns}}, startup_timeout_ms: 0}}}}\n\
@@ -600,9 +600,30 @@ fn answered(server: &Server, captured: &BTreeMap<String, Answer>) -> BTreeMap<St
         .collect()
 }
 
+/// The differences from `theirs` unlisted for the offline run of `ours` with `server`'s answers to the questions of
+/// `after`, asked again until none is left or [`PATIENCE`] is over: the events replayed are served by a version
+/// built past the debounce, which no signal names.
+fn converged(
+    server: &Server,
+    theirs: &BTreeMap<String, Answer>,
+    mut ours: BTreeMap<String, Answer>,
+    after: &BTreeMap<String, Answer>,
+) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        ours.extend(answered(server, after));
+        let wrong = compare(Run::Captured, theirs, &ours);
+        if wrong.is_empty() || start.elapsed() >= PATIENCE {
+            return wrong;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// D229, the Kubernetes DNS specification §2 and §3: every query `CoreDNS` was asked on each captured cluster,
-/// asked of `dedensd` listing the same objects, is answered as `CoreDNS` answered, but for the differences `KNOWN`
-/// lists; then the watches' events replayed, past the debounce, the queries `CoreDNS` was asked after them too.
+/// asked of `dedensd` listing the same objects once its gate opened (the version of the three lists served; the
+/// "Kubernetes zone built" event comes before), is answered as `CoreDNS` answered, but for the differences `KNOWN`
+/// lists; then the watches' events replayed, the queries `CoreDNS` was asked after them too, once answered so.
 #[test]
 fn d229_spec_s2_every_query_is_answered_as_coredns_answered() {
     let mut wrong = Vec::new();
@@ -623,11 +644,14 @@ fn d229_spec_s2_every_query_is_answered_as_coredns_answered() {
         });
         let kubeconfig = cluster.dir.path().join("kubeconfig");
         let mut server = Server::configured(|listen| golden(listen, &kubeconfig));
-        server.event("Kubernetes zone built").expect("built");
+        let health = health(&mut server);
+        until("the gate opened", || {
+            ready(health).starts_with("HTTP/1.1 200 ")
+        });
         let (after, before): (BTreeMap<_, _>, BTreeMap<_, _>) = (coredns(minor).into_iter())
             .map(|(stem, text)| (stem, Answer::read(&text)))
             .partition(|(stem, _)| stem.starts_with("after-"));
-        let mut ours = answered(&server, &before);
+        let ours = answered(&server, &before);
 
         replay.store(true, Ordering::Relaxed);
         for resource in [
@@ -637,14 +661,10 @@ fn d229_spec_s2_every_query_is_answered_as_coredns_answered() {
         ] {
             cluster.api.watched(resource, 1);
         }
-        let debounce = Debounce::default();
-        thread::sleep(debounce.max + debounce.min_interval);
-        ours.extend(answered(&server, &after));
-
         let mut theirs = before;
-        theirs.extend(after);
+        theirs.extend(after.clone());
         wrong.extend(
-            compare(Run::Captured, &theirs, &ours)
+            converged(&server, &theirs, ours, &after)
                 .into_iter()
                 .map(|line| format!("{minor} {line}")),
         );

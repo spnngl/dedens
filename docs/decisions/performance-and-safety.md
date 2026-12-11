@@ -547,8 +547,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   each differing capture shows, per run, and a listed part that no longer differs fails as an unlisted one does.
   - Offline (`apps/dedensd/tests/kubernetes.rs`, in `just check`): for each captured minor, `dedensd` beside the
     replayed API server of D227's tests on the minor's lists, configured as kubeadm's Corefile (`cluster.local`,
-    `in-addr.arpa`, `ip6.arpa`, `ns_service` kube-dns), is asked every question of `coredns/`; then each resource's
-    captured watch is replayed and, past the debounce bound (D225), the `after-` questions asked.
+    `in-addr.arpa`, `ip6.arpa`, `ns_service` kube-dns), is asked every question of `coredns/` once its readiness gate
+    opens (D227: the version of the three lists serves; the "Kubernetes zone built" event comes before it, and a
+    question then is SERVFAIL, EDE 14); then each resource's captured watch is replayed and the `after-` questions
+    asked again until answered as listed, 20 s at most: the version holding the events serves past the debounce
+    (D225), which no signal names.
   - Live (deep.yml's `kind`, informational as D103): on a pull request changing the Kubernetes code, manifests, test
     data or comparison, and weekly (the scheduled run has no other job), a cluster of each minor by `just kind-up`;
     `just kind-golden` builds `just image` and the Containerfile's static `dedens`, loads the image (`kind load
