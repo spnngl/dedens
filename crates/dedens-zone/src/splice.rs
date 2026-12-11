@@ -236,7 +236,12 @@ impl Zone {
         if records > limits.records || rdata_bytes > limits.rdata_bytes {
             return None;
         }
-        let (mut nodes, keys, moved, mut found) = self.merge(&replaced, placed)?;
+        let Merged {
+            mut nodes,
+            keys,
+            moved,
+            mut found,
+        } = self.merge(&replaced, placed)?;
         if nodes.len() > limits.names_bound() {
             return None;
         }
@@ -290,23 +295,13 @@ impl Zone {
         }
     }
 
-    /// The nodes of the zone with those at `replaced` left out and those `placed` put in, with their keys, where
-    /// each old node went (none: left out), and the positions of the new nodes, whose hosts are to be found. `None`
-    /// when a node copied holds NSEC3 records: whether it serves the proofs only is the zone's to say again.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the one caller takes the four apart at once"
-    )]
+    /// The nodes of the zone with those at `replaced` left out and those `placed` put in. `None` when a node
+    /// copied holds NSEC3 records: whether it serves the proofs only is the zone's to say again.
     fn merge(
         &self,
         replaced: &[usize],
         placed: Vec<(usize, Name<'static>, Node)>,
-    ) -> Option<(
-        Vec<(Name<'static>, Node)>,
-        crate::keys::Keys,
-        Vec<Option<usize>>,
-        Vec<usize>,
-    )> {
+    ) -> Option<Merged> {
         let old = &self.nodes;
         let count = old.len() + placed.len();
         let mut nodes: Vec<(Name<'static>, Node)> = Vec::with_capacity(count);
@@ -383,8 +378,23 @@ impl Zone {
                 new: nodes.len() - 1,
             };
         }
-        Some((nodes, keys.finish(), moved, found))
+        Some(Merged {
+            nodes,
+            keys: keys.finish(),
+            moved,
+            found,
+        })
     }
+}
+
+/// The nodes [`Zone::merge`] makes.
+struct Merged {
+    nodes: Vec<(Name<'static>, Node)>,
+    keys: crate::keys::Keys,
+    /// Where each old node went, none when left out.
+    moved: Vec<Option<usize>>,
+    /// The positions of the new nodes, whose hosts are to be found.
+    found: Vec<usize>,
 }
 
 /// The hosts of `nodes` pointed to where their node `moved`, the positions of the nodes whose hosts are to be found
