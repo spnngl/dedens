@@ -3394,3 +3394,90 @@ shared with other builds, macOS system allocator:
 - The resident set holds the mirror, the version served, its IXFR history and what the allocator kept of the lists
   (kube-rs's pages, the list buffered before it is sent, D226) and of the builds; single runs, noisy as the D226
   rows. In-flight queries hold a version for the time of an answer only.
+
+## Kubernetes against CoreDNS (D230)
+
+`sudo env DEDENS_CONTAINER=podman just bench-kubernetes` (2 server cores, 2 rounds of 10 s, 100 changes): `just
+kind-up 1.37` makes the cluster, `compare.sh kubernetes` measures, the cluster is deleted after. The setup is D230's:
+both servers outside the cluster, in the host-network containers of D183 on the same pinned cores, each reading the
+kind cluster's API server through one kubeconfig (context `kind-dedens`); kube-system's CoreDNS scaled to 0 and
+kube-proxy unscheduled, so that nothing else in the cluster follows the bench's Services. The Services are made of
+step 01's captured objects renamed (`crates/dedens-bench/dnsperf/kubernetes/cluster.py`): a ClusterIP with two named
+ports, one in ten headless, each with a slice of 3 ready endpoints, 100 to a namespace. The million queries are a
+pod's resolver's under `ndots:5` (each name tried under `<ns>.svc`, `svc`, the domain, then as it is), A and AAAA
+together: 40 % of lookups a Service of the pod's namespace, 30 % `<svc>.<ns>`, 10 % the FQDN without its dot, 5 %
+a deleted Service, 5 % an endpoint's name, 5 % SRV, 5 % a ClusterIP's PTR; 545 081 NOERROR and 454 919 NXDOMAIN,
+the same shares at both sizes. Before any run counts, the first 1 000 answers of each server have the rcodes the
+corpus says and the answer sections of CoreDNS's `kubernetes` plugin (authority and additional differ by design,
+D229): all did, at both sizes.
+
+- CoreDNS: v1.14.6, kubeadm's for the node image (`testdata/kubernetes/1.37/coredns/IMAGE`, by digest), its binary
+  run as D183 runs every server's. "Lean": the `kubernetes` block of kubeadm's Corefile alone (no `cache`);
+  "shipped": kubeadm's Corefile whole (`errors`, `health`, `ready`, `prometheus`, `forward`, `cache 30` with
+  `cluster.local` disabled, so the PTRs alone are cached, `loop`, `reload`, `loadbalance`). Both read the
+  kubeconfig and listen on 5301.
+- `dedensd`: `deploy/kubernetes/config.yaml`'s configuration (D228), its listen, health, `threads: 2` and
+  `kubernetes:` kubeconfig changed for the harness, one configuration in both columns; `main` at `13f72943` with
+  this step's harness, the Containerfile's musl binary. On `io_uring`, and on `poll` under podman's default seccomp
+  profile, as a pod with `RuntimeDefault` runs it (D228).
+
+Machine: D213's bench machine (an OVH VPS, 4 vCPUs AMD EPYC-Milan, 15 GiB, Fedora CoreOS, Linux 7.2.11-200.fc44,
+podman 5.8.9 as root, a k3s control plane beside), not the plan's VPS. kind v0.33.0, `kindest/node` v1.37.0; `dnsperf`
+2.14.0. Pinning by `cpuset`: the server on cores 0-1, the loader (`dnsperf`, the probes) on 2-3, the kind node
+(API server, etcd, controllers) on 3, idle during the `dnsperf` runs. Load average 5.6 at the start (the cluster
+just made), 1.1 at the end. The file is
+[`comparison/results/2026-12-11T005416Z-kubernetes.json`](comparison/results/2026-12-11T005416Z-kubernetes.json).
+No run was void (0 of 20 at each size); the busiest `dnsperf` was at 68 %.
+
+Saturation, thousands of queries a second, median (range) of 2; CPU µs a query (user) at saturation, the range of 2:
+
+| Services | CoreDNS lean | CoreDNS shipped | `dedensd` | `dedensd` on `poll` | `dedensd` / lean, / shipped |
+|---|---|---|---|---|---|
+| 10 000 | 77.2 (71.5-83.0), 19.5-23.2 (10.7-13.4) | 48.2 (47.4-48.9), 35.4-36.5 (24.5-26.0) | 145.0 (143.1-147.0), 8.6-9.0 (1.7-1.8) | 150.5 (147.3-153.6), 9.3-9.7 (2.0-2.2) | 1.88, 3.01 |
+| 50 000 | 67.8 (66.5-69.1), 24.5-25.1 (14.9-15.5) | 46.1 (45.1-47.2), 37.0-38.2 (26.1-27.3) | 128.8 (103.1-154.5), 8.6-8.7 (2.2) | 128.9 (127.5-130.2), 10.5-10.9 (2.5-2.7) | 1.90, 2.79 |
+
+- At the common rate (24 088 q/s at 10 000, 23 067 at 50 000; the shipped CoreDNS's half rate), CPU µs a query:
+  CoreDNS 35.8 lean, 42.4 shipped, `dedensd` 13.1, on `poll` 18.5; at 50 000 39.1, 47.3, 13.8, 19.4. Latency
+  average / p99 / p99.9, ms: CoreDNS lean 0.12 / 1.15 / 2.81, shipped 0.23 / 2.43 / 5.38, `dedensd` 0.05 / 0.38 /
+  1.63; at 50 000 0.18 / 3.07 / 8.70, 0.30 / 4.86 / 10.75, 0.05 / 0.26 / 1.18.
+- Every rate is a floor, as D213's: no server is busier than 0.77 of its two cores, nor the loader than 0.68 of its
+  two; the rest is the loopback's softirq work. The user time is where the servers differ: CoreDNS spends 11 to 27
+  µs a query in user space, `dedensd` 2 to 3. `dedensd`'s slow run at 50 000 (103.1) was busy 0.44 of its cores, its
+  loader 0.55: the server was not the limit, and the run is not explained.
+- CoreDNS loses about 1 400 queries a saturation run (0.17 %) and `dedensd` none, as Knot and NSD against it (D213).
+
+Memory, MiB of the container's anonymous memory (`memory.stat`): idle is 1 s after the first answer to the last
+Service made, median of the starts (1 to 8 per server and size); loaded is after a saturation run; peak is the
+container's `memory.peak` (page cache too) over its life, a start and its runs:
+
+| Services | CoreDNS idle / loaded / peak | `dedensd` idle / loaded / peak | `dedensd` on `poll` |
+|---|---|---|---|
+| 0 | 9 | 8 | 9 |
+| 10 000 | 80 / 94-99 / 100-107 | 94 / 69 / 94-99 | 101 / 73 / 103-108 |
+| 50 000 | 374 / 395-411 / 453-491 | 395 / 260 / 395-402 | 395 / 258 / 379-403 |
+| per 10 000, idle (0 to 50 000) | 73.0 | 77.4 | 77.2 |
+
+- Idle, `dedensd` holds about as much as CoreDNS a Service: 7.7 MiB a thousand Services against 7.3. What it holds
+  1 s after its first answer is not its steady state: a saturation run later its container holds a third less (260
+  MiB at 50 000), where CoreDNS's grows under load. What `dedensd` gives back is not profiled; D225's peak of a build (the mirror, the version served and the build in progress, 400 MB at 50 000) is
+  the order of its peak here.
+- The time to the first answer to the last Service: at 0 Services CoreDNS 125-130 ms, `dedensd` 1 006 ms (not
+  profiled; D225's debounce waits up to 1 s); at 10 000 CoreDNS 824-1 425, `dedensd` 1 200-1 246; at 50 000
+  CoreDNS 3 524-5 035, `dedensd` 3 593-6 826. Both list the same objects from the same API server, which sets most
+  of that time.
+
+Lag, ms from an EndpointSlice patch to the new address answered: `lag.py` in the loader patches the first
+endpoint's address of the first headless Service's slice and asks its name every 10 ms until the answer holds the
+new address, then waits 1 s; 100 changes per server and size, none timed out (30 s):
+
+| Services | CoreDNS p50 / p99 | `dedensd` p50 / p99 | `dedensd` on `poll` |
+|---|---|---|---|
+| 10 000 | 19 / 40 | 363 / 404 | 377 / 420 |
+| 50 000 | 19 / 32 | 1 517 / 1 691 | 1 511 / 1 661 |
+
+- CoreDNS answers from its informers' store, changed in place by each watched change: its lag is the watch's, 19 ms
+  at both sizes. `dedensd` builds a version of the zone whole after D225's quiet 100 ms (D227), so its lag grows
+  with the cluster: the D227 bench's 175 and 481 ms on the M5 are 363 and 1 517 here, on slower cores (D213's
+  1-core runs: `dedensd` 70.9 thousand q/s here, 182.3 on the M5). At 50 000 a build may outlast the 1 s
+  between a change answered and the next, so part of that lag can be D225's spacing of builds (at least max(1 s,
+  the last build)); the run does not separate them. `docs/TODECIDE.md` has the question.

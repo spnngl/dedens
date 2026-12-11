@@ -67,14 +67,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          # CoreDNS's values from kubeadm (`cmd/kubeadm/app/phases/addons/dns/manifests.go`) until the bench of
-          # `docs/benchmarks.md` gives dedensd's memory per 10 000 Services.
+          # D230's bench: 8 MiB and 7.7 MiB a thousand Services once it answers, a peak of 400 MiB at 50 000. The
+          # request fits 10 000 Services, the limit 50 000: scale both with the cluster. The CPU is kubeadm's CoreDNS
+          # value (`cmd/kubeadm/app/phases/addons/dns/manifests.go`).
           resources:
             requests:
               cpu: 100m
-              memory: 70Mi
+              memory: 100Mi
             limits:
-              memory: 170Mi
+              memory: 512Mi
           # Ready once the three lists made a version (D227); a lost watch keeps it ready (D222).
           readinessProbe:
             httpGet: {path: /readyz, port: health}

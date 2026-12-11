@@ -150,6 +150,20 @@ bench-dnsperf base="HEAD" mode="udp":
 # recurse-dnssec, authoritative, authoritative-dnssec, crosscheck): just bench-compare udp 3. Its knobs, its checks and what makes a run void: the header of compare.sh.
 bench-compare mode cores="1":
     DEDENS_CONTAINER={{ container }} bash crates/dedens-bench/dnsperf/compare.sh {{ mode }} {{ cores }}
+
+# On a Linux host, as root for cpusets (`sudo env DEDENS_CONTAINER=podman just bench-kubernetes`); about an hour.
+# The server on cores 0 to cores-1, dnsperf on the others, the kind node on the last (DEDENS_KIND_CPUS). The
+# cluster is deleted on a failure too. Outside the gate, as the unit tests of the harness it runs first.
+# dedensd against CoreDNS serving the cluster domain of a kind cluster of 0, 10 000 and 50 000 Services (D230).
+bench-kubernetes cores="2":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd crates/dedens-bench/dnsperf/kubernetes && python3 -m unittest -q tests)
+    {{ just_executable() }} kind-up 1.37
+    trap '{{ just_executable() }} kind-down' EXIT
+    export DEDENS_KIND_CPUS="${DEDENS_KIND_CPUS:-$(($(nproc) - 1))}"
+    {{ container }} update --cpuset-cpus "$DEDENS_KIND_CPUS" dedens-control-plane > /dev/null
+    DEDENS_CONTAINER={{ container }} bash crates/dedens-bench/dnsperf/compare.sh kubernetes {{ cores }}
 # Where a bench spends its time (D138): the bench target `bench` (`server`, `cache`, ...) built with symbols (the
 # bench profile keeps line tables), run under samply with divan's `filter`, a substring of the path (`just profile
 # server hit::`), sampled, never instrumented, five seconds a function (`DIVAN_MIN_TIME`). Writes target/profile/<bench>[-<filter>].json.gz and says how to open it. Local, on macOS

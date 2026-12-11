@@ -582,3 +582,42 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     answers (it would agree with itself, not with CoreDNS); `dedens` on the host through NodePorts (a port mapping per
     server in `kind.yaml`, and the manifests' Service patched); a client pod (a workload of ours in the cluster, and
     `dedens` in an image); the live job in the gate (minutes of image build and cluster, a network to pull from).
+- D230 (builds on D183, D213, D225, D227, D228, D229) `dedensd` serving a cluster domain is measured against CoreDNS's
+  `kubernetes` plugin on the same API server: `just bench-kubernetes` (`compare.sh kubernetes`, its measuring half
+  `crates/dedens-bench/dnsperf/kubernetes/bench.py` on `compare.py`), results in `docs/benchmarks.md` "Kubernetes
+  against CoreDNS (D230)". A regression is recorded, not a gate, as D213's.
+  - Where: a kind cluster of `just kind-up 1.37` (D220) under root podman, both servers outside it, in D183's
+    host-network containers on the same `cpuset` cores, each reading the cluster's API server with one kubeconfig.
+    The harness refuses a kubeconfig holding another context than `kind-dedens` and names it in every `kubectl`
+    call, so a host's other cluster (the bench machine's k3s) is never reached. Not in the cluster: a query to a
+    pod crosses kube-proxy's NAT and the node's bridge, a pod's cgroup nests in the node's and its cores are the
+    node's, so neither the servers' cost nor their CPU could be told apart from the cluster's, nor pinned fairly
+    on 4 cores. kube-system's CoreDNS is scaled to 0 and kube-proxy unscheduled, so nothing else follows the
+    bench's Services; the cluster is deleted after, on a failure too.
+  - Cores (4): the server 0-1, the loader (`dnsperf`, probes, the lag probe) 2-3, the kind node 3 (its API server
+    idle during the `dnsperf` runs; the lag runs alone).
+  - Same inputs: CoreDNS kubeadm's for the node image (`testdata/kubernetes/<minor>/coredns/IMAGE`, pinned by digest
+    in `compare.sh` and checked against the file), its binary run as D183's servers, with the `kubernetes` block of
+    kubeadm's Corefile alone ("lean": no `cache`) and kubeadm's Corefile whole ("shipped"), both given the
+    kubeconfig; `dedensd` with `deploy/kubernetes/config.yaml`'s configuration (listen, health, threads and the
+    kubeconfig changed, each change asserted), on `io_uring` and on `poll` (podman's default seccomp, as a pod's
+    `RuntimeDefault`, D228).
+  - Cluster and corpus (`kubernetes/cluster.py`, the standard library alone): 0, 10 000 and 50 000 Services of step
+    01's captured objects renamed (ClusterIP, two named ports; one in ten headless), each with a slice of 3 ready
+    endpoints, 100 to a namespace, without selector and with a manager of their own so no controller touches them.
+    A million queries of a pod's resolver (`ndots:5`: a name tried under `<ns>.svc`, `svc`, the domain, then as it
+    is, A and AAAA together): kinds of lookups in fixed shares (`LOOKUPS`), Service and namespace drawn by
+    `random.Random(230).random()`, so `corpora.sha256` pins both files. The first 1 000 answers are checked against
+    the rcodes and CoreDNS's answer sections (authority and additional differ by D229) before a run counts.
+  - Metrics: D183's saturation answers/s, CPU per query and latency at the common rate, void runs; anonymous memory
+    1 s after the first answer at 0, 10 000 and 50 000 Services, the slope per 10 000, and after a run;
+    `kubernetes/lag.py` patches a slice's endpoint address with the cluster's client certificate, asks the name
+    every 10 ms until the new address is answered and waits 1 s, 100 changes, p50 and p99.
+  - Outcome (2026-12-11, D213's bench machine): `dedensd` answers 1.9 times lean CoreDNS's rate and 2.8 to 3 times
+    the shipped one's, at a third of its CPU a query; idle memory alike (7.7 MiB a thousand Services, CoreDNS 7.3);
+    its lag 0.36 s at 10 000 Services and 1.5 s at 50 000, CoreDNS's 19 ms, a full build per version (D225).
+    `deploy/kubernetes/deployment.yaml`'s memory request (100 MiB, 10 000 Services) and limit (512 MiB, 50 000) are
+    set from them.
+  - Rejected: the servers as pods, measured through the cluster (above); `dnsperf` in a pod (the same); a fake API
+    server (D227's tests have one; the bench measures the real watch path); a change's lag read from the servers'
+    logs (CoreDNS logs none, and an answer is what a client sees).

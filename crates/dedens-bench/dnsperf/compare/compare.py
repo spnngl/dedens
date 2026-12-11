@@ -9,7 +9,9 @@ runs the containers in a Linux VM: everything that touches a server (its first a
 asked from inside the containers.
 
 The `authoritative` modes (D213) differ: the servers compared are the authorities (dedensd, Knot, NSD), serving the
-zones of authzones.py, so there is no upstream Knot, and Knot's answers to the sample are the reference.
+zones of authzones.py, so there is no upstream Knot, and Knot's answers to the sample are the reference. The
+`kubernetes` mode (D230) is one of them, run by kubernetes/bench.py: dedensd and CoreDNS serve a kind cluster's
+domain, CoreDNS's answers are the reference.
 
 A server is measured only after it answers right: every query of a check pass with the mode's rcode, nothing lost,
 and a sample of answers, asked by `dedens`, equal to Knot's (DNSSEC: with AD set). A server failing it fails the
@@ -76,6 +78,11 @@ MODES = {
     "authoritative": {"corpus": "authoritative", "transport": "udp", "cached": True, "authoritative": True},
     "authoritative-dnssec": {"corpus": "authoritative", "transport": "udp", "cached": True, "authoritative": True,
                              "tags": {"dnssec"}},
+    # kubernetes (D230): the servers serve a cluster's domain from its API server, the corpus is kubernetes/bench.py's.
+    # The reference is CoreDNS's answer sections alone: its SOA serial is its own.
+    "kubernetes": {"corpus": "kubernetes", "transport": "udp", "cached": True, "authoritative": True,
+                   "kubernetes": True, "servers": "coredns-kubeadm dedensd dedensd-poll", "configs": "lean shipped",
+                   "reference": "coredns-kubeadm", "answer_only": True},
 }
 AUTHORITATIVE_SERVERS = "knot nsd dedensd"
 
@@ -87,7 +94,20 @@ SERVERS = {
         "configs": {"lean": "dedensd.yaml", "shipped": "dedensd.yaml"},
         "recursion": {"lean": "dedensd-recurse.yaml", "shipped": "dedensd-recurse.yaml"},
         "authoritative": {"lean": "dedensd-authoritative.yaml", "shipped": "dedensd-authoritative.yaml"},
+        "kubernetes": {"lean": "dedensd-kubernetes.yaml", "shipped": "dedensd-kubernetes.yaml"},
         "command": ["/w/bin/dedensd", "--config", "{conf}"],
+    },
+    # dedensd under the engine's default seccomp filter, which refuses io_uring: its poll fallback (D107), as a pod's
+    # RuntimeDefault profile makes it serve (deploy/kubernetes/README.md).
+    "dedensd-poll": {
+        "kubernetes": {"lean": "dedensd-kubernetes.yaml", "shipped": "dedensd-kubernetes.yaml"},
+        "command": ["/w/bin/dedensd", "--config", "{conf}"],
+        "confined": True, "driver": "poll",
+    },
+    # The CoreDNS of the kind node's kubeadm (D230), its static binary copied out of its image into /w/bin.
+    "coredns-kubeadm": {
+        "kubernetes": {"lean": "coredns-kubernetes-lean.Corefile", "shipped": "coredns-kubernetes.Corefile"},
+        "command": ["/w/bin/coredns-kubeadm", "-conf", "{conf}"],
     },
     # The authorities dedensd is compared with (D213). Knot runs in its own image, whose entrypoint is `sh` to stamp
     # the start; NSD is in the compare image.
@@ -165,15 +185,16 @@ class Engine:
         p = subprocess.run([self.name, "logs", name], check=False, capture_output=True, text=True)
         return p.stdout + p.stderr
 
-    def start(self, role, command, image=None, entrypoint=None):
+    def start(self, role, command, image=None, entrypoint=None, confined=False):
         """Starts container dedens-compare-<role> on the cores of its role, writing /w/start as it execs."""
         name = f"dedens-compare-{role}"
         self(*self.rm, name, check=False)
         cpus = self.cpus[role]
         # The engines' default seccomp filters refuse io_uring, so dedensd would serve on its poll fallback (D107):
-        # off for every container alike.
+        # off for every container alike, unless `confined` asks for that fallback.
         args = ["run", "-d", "--name", name, "--network", "host", "--security-opt", "label=disable",
-                "--security-opt", "seccomp=unconfined", "-v", f"{self.work}:/w", *self.user]
+                *([] if confined else ["--security-opt", "seccomp=unconfined"]), "-v", f"{self.work}:/w",
+                *self.user]
         stamp = ["sh", "-c", 'date +%s%N >/w/start; exec "$@"', "sh"]
         if self.pinning == "cpuset":
             args += ["--cpuset-cpus", cpus]
@@ -297,10 +318,10 @@ class Bench:
         self.outstanding = int(os.environ.get("DEDENS_OUTSTANDING", "500"))
         # The authorities compared are the servers, and Knot is one of them: no neutral upstream, no Knot core.
         self.authoritative = bool(self.spec.get("authoritative"))
-        self.servers = os.environ.get("DEDENS_SERVERS", AUTHORITATIVE_SERVERS if self.authoritative
-                                      else "dedensd telltale unbound coredns").split()
-        self.configs = os.environ.get("DEDENS_CONFIGS", "shipped" if self.authoritative
-                                      else "lean shipped").split()
+        self.servers = os.environ.get("DEDENS_SERVERS", self.spec.get(
+            "servers", AUTHORITATIVE_SERVERS if self.authoritative else "dedensd telltale unbound coredns")).split()
+        self.configs = os.environ.get("DEDENS_CONFIGS", self.spec.get(
+            "configs", "shipped" if self.authoritative else "lean shipped")).split()
         for s in self.servers:
             if s not in SERVERS:
                 raise SystemExit(f"unknown server {s}: {', '.join(SERVERS)}")
@@ -477,16 +498,10 @@ class Bench:
         (self.work / "data").mkdir()
         command = [a.format(conf=f"/w/conf/{template}") for a in SERVERS[server]["command"]]
         image = os.environ[SERVERS[server]["image"]] if "image" in SERVERS[server] else None
-        name = self.engine.start("server", command, image, SERVERS[server].get("entrypoint"))
-        if self.mode == "blocked":
-            probes = [((self.work / "lists/blocklist.txt").read_text().split("\n", 1000)[:1000], 1)]
-        elif self.authoritative:  # every zone served answers, at its SOA: the load is over when the last does
-            probes = [(["."] if z == "root" else [authzones.BIG_APEX], 6) for z in self.zones]
-        else:
-            probes = [([f"c{i}.cold-start.{'recurse.bench' if self.spec.get('recursive') else 'net'}"
-                        for i in range(1000)], 1)]
+        name = self.engine.start("server", command, image, SERVERS[server].get("entrypoint"),
+                                 SERVERS[server].get("confined", False))
         try:
-            answered = max(self.first_answer(names, qtype) for names, qtype in probes)
+            answered = max(self.first_answer(names, qtype) for names, qtype in self.probes())
         except Fail as e:
             raise Fail(f"{label} {template}: {e}\n" + self.engine.logs(name)[-3000:]) from e
         started = int((self.work / "start").read_text())
@@ -497,12 +512,22 @@ class Bench:
         if server.startswith("dedensd"):  # measured as it ships on Linux: on io_uring, never its poll fallback (D107)
             found = re.search(r'"driver":"(\w+)"', self.engine.logs(name))
             start["driver"] = found[1] if found else None
-            if start["driver"] != "io_uring":
-                raise Fail(f"{label}: serves on {start['driver']}, not io_uring: kernel.io_uring_disabled?")
+            if start["driver"] != (driver := SERVERS[server].get("driver", "io_uring")):
+                raise Fail(f"{label}: serves on {start['driver']}, not {driver}: kernel.io_uring_disabled?")
         self.result["starts"].append(start)
-        if self.spec["cached"]:
+        if self.spec["cached"] and self.corpus is not None:  # kubernetes/bench.py's has none at 0 Services
             self.dnsperf(self.corpus, once=True)  # primes the cache
         return name
+
+    def probes(self):
+        """The names a started server answers once it is ready, with their query type, a list per thing it loads:
+        the start is over when it answers one name of each."""
+        if self.mode == "blocked":
+            return [((self.work / "lists/blocklist.txt").read_text().split("\n", 1000)[:1000], 1)]
+        if self.authoritative:  # every zone served answers, at its SOA: the load is over when the last does
+            return [(["."] if z == "root" else [authzones.BIG_APEX], 6) for z in self.zones]
+        return [([f"c{i}.cold-start.{'recurse.bench' if self.spec.get('recursive') else 'net'}"
+                  for i in range(1000)], 1)]
 
     def first_answer(self, names, qtype):
         """The time (ns) of the server's first answer to one of the names with the mode's rcode, asked by probe.py in
@@ -552,7 +577,7 @@ class Bench:
         if not ok or wrong:
             logs = self.engine.logs(name)[-2000:]
             raise Fail(f"{label} {template} answers wrong: rcodes {r['rcodes']}, {r['lost']} lost of "
-                       f"{r['sent']}, expected {expected}; sample differs from {'Knot' if not self.authoritative else 'Knot (the reference)'}'s on "
+                       f"{r['sent']}, expected {expected}; sample differs from the reference's on "
                        f"{sorted(wrong)[:5]}\n{logs}")
 
     def authority_questions(self):
@@ -591,10 +616,11 @@ class Bench:
                 answer = section("answer")
                 # NSD adds the apex NS set and its addresses to a positive answer, Knot does not (RFC 2181
                 # section 9 lets either): the authority and additional sections count when the answer is empty.
+                rest = not answer and not self.spec.get("answer_only")
                 got[f"{q.get('name', '').rstrip('.')} {q.get('type')}"] = (
                     m["header"]["rcode"], "aa" in m["header"]["flags"], answer,
-                    frozenset() if answer else section("authority"),
-                    frozenset() if answer else section("additional"))
+                    section("authority") if rest else frozenset(),
+                    section("additional") if rest else frozenset())
                 continue
             answers = frozenset((a["name"].lower(), a["type"], a["data"]) for a in m.get("answer", [])
                                 if a["type"] != "RRSIG")
@@ -651,17 +677,8 @@ class Bench:
         if self.mode == "crosscheck":
             return self.crosscheck()
         sessions = sessions_of(self.servers, self.configs, self.mode)
-        if self.authoritative:  # Knot's own answers, sampled once, are the reference the others must give
-            knot = next((s for s in sessions if s[1] == "knot"), None)
-            if not knot:
-                raise SystemExit("the reference is Knot's answers: `knot` is in DEDENS_SERVERS")
-            name = self.start(knot)
-            try:
-                self.reference = self.sample(PORT, "udp")
-            finally:
-                self.engine.stop(name)
-            if missing := [q for q, a in self.reference.items() if a == ("no answer",)]:
-                raise Fail(f"Knot gave no answer to {missing[:5]} of the sample")
+        if self.authoritative:
+            self.reference_answers(sessions)
         else:
             ref = self.sample(self.auth[1], "udp", upstream=True, host=self.auth[0])
             if self.mode == "blocked":
@@ -669,6 +686,25 @@ class Bench:
             elif "dnssec" in self.tags:
                 ref = {q: (rcode, answers, True) for q, (rcode, answers, _) in ref.items()}
             self.reference = ref
+        self.measure_sessions(sessions)
+
+    def reference_answers(self, sessions):
+        """An authority's answers to the sample, sampled once, are the reference the others must give: Knot's, or
+        the mode's `reference` server's."""
+        server = self.spec.get("reference", "knot")
+        session = next((s for s in sessions if s[1] == server), None)
+        if not session:
+            raise SystemExit(f"the reference is {server}'s answers: `{server}` is in DEDENS_SERVERS")
+        name = self.start(session)
+        try:
+            self.reference = self.sample(PORT, "udp")
+        finally:
+            self.engine.stop(name)
+        if missing := [q for q, a in self.reference.items() if a == ("no answer",)]:
+            raise Fail(f"{server} gave no answer to {missing[:5]} of the sample")
+
+    def measure_sessions(self, sessions):
+        """Each session's rounds of check, saturation and half-rate runs, then every one at the common rate."""
         for rnd in range(self.rounds):  # the order reversed every other round
             log(f"round {rnd + 1}/{self.rounds}")
             for session in sessions if rnd % 2 == 0 else sessions[::-1]:
@@ -736,8 +772,8 @@ def sessions_of(servers, configs, mode):
 
 def templates_of(mode):
     """The key of SERVERS holding a mode's templates: a recursive mode and an authoritative one have their own."""
-    return "authoritative" if MODES[mode].get("authoritative") else "recursion" if MODES[mode].get("recursive") \
-        else "configs"
+    return "kubernetes" if MODES[mode].get("kubernetes") else "authoritative" if MODES[mode].get("authoritative") \
+        else "recursion" if MODES[mode].get("recursive") else "configs"
 
 
 def serves(server, mode):
@@ -813,7 +849,7 @@ def table(result):
                 f"{statistics.median(s['start_ms'] for s in st):.0f} |")
     busy = [(r["loader_busy"], r["knot_busy"]) for r in runs]
     if busy:
-        knot = "" if result["mode"].startswith("authoritative") else f", busiest Knot {max(b[1] for b in busy):.0%}"
+        knot = "" if MODES[result["mode"]].get("authoritative") else f", busiest Knot {max(b[1] for b in busy):.0%}"
         lines.append(f"\nbusiest dnsperf {max(b[0] for b in busy):.0%}{knot};"
                      f" void runs: {sum(1 for r in runs if r['void'])} of {len(runs)}")
     return "\n".join(lines)
