@@ -230,7 +230,12 @@ fn a_dname_taken_out_frees_the_names_below() {
 #[test]
 fn a_splice_is_held_to_the_limits() {
     let old = zone(&text(1, ["d NS ns.d", "a A 192.0.2.1"].into_iter())).expect("a zone");
-    let lines = ["d NS ns.d", "a A 192.0.2.1", "a A 192.0.2.2", "c.b.a TXT \"c\""];
+    let lines = [
+        "d NS ns.d",
+        "a A 192.0.2.1",
+        "a A 192.0.2.2",
+        "c.b.a TXT \"c\"",
+    ];
     let new = zone(&text(2, lines.into_iter())).expect("a zone");
     let diff = Zone::diff(&old, &new).expect("ahead");
     let rdata_bytes = (new.nodes())
@@ -248,9 +253,18 @@ fn a_splice_is_held_to_the_limits() {
     assert_eq!(spliced.zone, new);
     assert_eq!(spliced.report.warnings, [], "no warning of the delegation");
     let over = [
-        Limits { records: at.records - 1, ..at.clone() },
-        Limits { rdata_bytes: at.rdata_bytes - 1, ..at.clone() },
-        Limits { names: at.names - 1, ..at.clone() },
+        Limits {
+            records: at.records - 1,
+            ..at
+        },
+        Limits {
+            rdata_bytes: at.rdata_bytes - 1,
+            ..at
+        },
+        Limits {
+            names: at.names - 1,
+            ..at
+        },
     ];
     for limits in over {
         assert!(old.splice(&diff, &limits).is_err(), "{limits:?}");
