@@ -142,6 +142,34 @@ fn d231_a_version_at_the_records_bound_is_spliced() {
     }
 }
 
+/// Under `bounds.endpoints` 1, an address the endpoints of two headless Services share gives one PTR target and
+/// counts the other out; the splice counts it out and, once the address is no longer shared, in again, as a full
+/// build does.
+#[test]
+fn d231_a_pointer_left_out_is_counted_out_and_in() {
+    let mut bounded = settings();
+    bounded.bounds.endpoints = 1;
+    let mut mirror = listed(bounded, items("namespaces"));
+    let mut last = None;
+    assert!(!checked(&mut mirror, &mut last, Serial::new(1)));
+    let api: discovery::EndpointSlice = api("endpointslices", "db-gkh2p");
+    // `manual-a`'s address, of the headless `manual`.
+    let shared = edited::<EndpointSlice>(&api, |json| {
+        json["endpoints"][0]["addresses"][0] = "192.0.2.10".into();
+    });
+    let back = EndpointSlice::try_from(&api).expect("mapped");
+    let mut pointers = Vec::new();
+    for (n, slice) in (2..).zip([shared, back]) {
+        mirror.apply(Event::Slice(Change::Applied(slice)));
+        assert!(
+            checked(&mut mirror, &mut last, Serial::new(n)),
+            "version {n}"
+        );
+        pointers.extend(last.as_ref().map(|next| next.version.left_out.pointers));
+    }
+    assert_eq!(pointers, [1, 0]);
+}
+
 /// The object `T` mapped from `api` edited as JSON by `edit`.
 #[track_caller]
 fn edited<T: Mapped>(api: &T::Api, edit: impl FnOnce(&mut serde_json::Value)) -> T
