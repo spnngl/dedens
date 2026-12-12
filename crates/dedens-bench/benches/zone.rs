@@ -241,28 +241,51 @@ fn ptr_zone() -> Zone {
 /// The generated zone and a wildcard, with an NSEC3 chain of no salt and no iteration over its names (RFC 9276 §3.1),
 /// unsigned: the load checks no signature (D209), and the proofs are chosen the same way.
 fn nsec3_zone() -> Zone {
+    nsec3_zone_of(0, 0)
+}
+
+/// [`nsec3_zone`] with a chain of `iterations` and a salt of `salt` octets.
+fn nsec3_zone_of(iterations: u16, salt: usize) -> Zone {
     let apex = Name::from_labels([b"example".as_slice()]).expect("a name");
-    loaded(apex, &nsec3_text())
+    loaded(apex, &nsec3_text_of(iterations, salt))
 }
 
 /// The text of [`nsec3_zone`].
 fn nsec3_text() -> String {
+    nsec3_text_of(0, 0)
+}
+
+/// The text of [`nsec3_zone_of`]: the salt is `salt` octets of 0xab, `-` when none.
+fn nsec3_text_of(iterations: u16, salt: usize) -> String {
     let mut text = zone(ZONE_HOSTS);
     text.push_str("*.wild TXT \"wildcard\"\n");
     let apex = Name::from_labels([b"example".as_slice()]).expect("a name");
+    let octets = vec![0xab_u8; salt];
     let mut hashes: Vec<[u8; 20]> = loaded(apex.clone(), &text)
         .nodes()
-        .map(|(name, _)| nsec3_hash(Nsec3HashAlgorithm::SHA1, &[], 0, name).expect("SHA-1"))
+        .map(|(name, _)| {
+            nsec3_hash(Nsec3HashAlgorithm::SHA1, &octets, iterations, name).expect("SHA-1")
+        })
         .collect();
     hashes.sort_unstable();
     hashes.dedup();
-    text.push_str("@ NSEC3PARAM 1 0 0 -\n");
+    let salt = if salt == 0 {
+        "-".to_owned()
+    } else {
+        "ab".repeat(salt)
+    };
+    writeln!(text, "@ NSEC3PARAM 1 0 {iterations} {salt}").expect("writes");
     let owner = |hash: &[u8; 20]| hashed_owner(&apex, hash).expect("a hashed owner");
     for (at, hash) in hashes.iter().enumerate() {
         let next = owner(&hashes[(at + 1) % hashes.len()]);
         let next = next.labels().next().expect("the hash label");
         let next = std::str::from_utf8(next).expect("base32hex");
-        writeln!(text, "{} NSEC3 1 0 0 - {next} A", owner(hash)).expect("writes");
+        writeln!(
+            text,
+            "{} NSEC3 1 0 {iterations} {salt} {next} A",
+            owner(hash)
+        )
+        .expect("writes");
     }
     text
 }
@@ -420,13 +443,21 @@ fn reply_root(bencher: Bencher<'_, '_>, name: &str) {
 
 /// NXDOMAIN, wildcard and data with DO (D209): the generated zone with an NSEC3 chain of no iteration, the zone of
 /// RFC 5155 (12 iterations: each name hashed 13 times), and the root zone's NSEC; `DO` false is the same without.
+/// NXDOMAIN again in the generated zone at the dearest chains a load takes (D235): a salt of 255 octets, the
+/// most the RDATA holds, 150 iterations, the bound of `Limits::nsec3_iterations`, and both.
 #[divan::bench(
     consts = [false, true],
-    args = [NSEC3_MISSING, NSEC3_WILD, NSEC3_DATA, RFC5155_MISSING, ROOT_NSEC_MISSING, ROOT_DS_REFERRAL],
+    args = [
+        NSEC3_MISSING, NSEC3_WILD, NSEC3_DATA, NSEC3_SALT_MISSING, NSEC3_150_MISSING, NSEC3_150_SALT_MISSING,
+        RFC5155_MISSING, ROOT_NSEC_MISSING, ROOT_DS_REFERRAL,
+    ],
 )]
 fn reply_signed<const DO: bool>(bencher: Bencher<'_, '_>, name: &str) {
     let (zone, asked) = match name {
         NSEC3_MISSING => (nsec3_zone(), MISSING),
+        NSEC3_SALT_MISSING => (nsec3_zone_of(0, 255), MISSING),
+        NSEC3_150_MISSING => (nsec3_zone_of(150, 0), MISSING),
+        NSEC3_150_SALT_MISSING => (nsec3_zone_of(150, 255), MISSING),
         NSEC3_WILD => (nsec3_zone(), WILD),
         NSEC3_DATA => (nsec3_zone(), DATA),
         RFC5155_MISSING => (rfc5155_zone(), "a.c.x.w.example."),
@@ -442,6 +473,9 @@ fn reply_signed<const DO: bool>(bencher: Bencher<'_, '_>, name: &str) {
 const NSEC3_MISSING: &str = "nsec3_nxdomain";
 const NSEC3_WILD: &str = "nsec3_wildcard";
 const NSEC3_DATA: &str = "nsec3_data";
+const NSEC3_SALT_MISSING: &str = "nsec3_salt255_nxdomain";
+const NSEC3_150_MISSING: &str = "nsec3_150_nxdomain";
+const NSEC3_150_SALT_MISSING: &str = "nsec3_150_salt255_nxdomain";
 const RFC5155_MISSING: &str = "rfc5155_nxdomain";
 const ROOT_NSEC_MISSING: &str = "root_nsec_nxdomain";
 const ROOT_DS_REFERRAL: &str = "root_ds_referral";
