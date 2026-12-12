@@ -294,10 +294,6 @@ Open questions, each with its proposed default. Once answered, record the outcom
   asks for a minimal answer instead: one RRset of the name (§4.1) or a synthesized HINFO (§4.2). Over UDP it is
   truncated, as the forward stage's. Default: the cached RRsets of the name if any, else resolve its A and answer
   that, as §4.1 allows.
-- `recurse-dnssec` of `dedensd` has no valid saturation run (D201, D77): the resolver now reaches the validation
-  allowance before the loader's rate, and SERVFAIL past it voids the run (3 400 to 27 300 of a run's answers at 1
-  core on the VPS; on the bench machine, 2026-12-05, every run at 1 and 2 cores; Unbound's runs are valid). Default: report the common-rate row, as now; the harness could ramp up the rate
-  until the first SERVFAIL, so that the number is the rate below the allowance.
 - A bench of TelltaleDNS's recursion (D201): its `recursive://` upstream has the 13 root addresses built in
   (`telltale-recursor`), so no root of ours. Default: not measured; measured when it takes root hints, or by a
   patched build (a fork, not its tag).

@@ -295,7 +295,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   and ODoH: a crate of half a binary); a library of the parser modules alone (the same reach, each item it holds
   made `pub` for the binary); a `fuzz` feature gating the two entries (a feature `just hack` builds in every
   combination, for two functions).
-- D183 (builds on D14, D138; amended by D201) `dedensd` is measured against TelltaleDNS, Unbound and CoreDNS by one harness,
+- D183 (builds on D14, D138; amended by D201, D234) `dedensd` is measured against TelltaleDNS, Unbound and CoreDNS by one harness,
   `just bench-compare <mode> [cores]` (`crates/dedens-bench/dnsperf/compare.sh`, its measuring half `compare.py`),
   on Linux, its numbers in `docs/benchmarks.md` ("Against TelltaleDNS, Unbound and CoreDNS") with each run's JSON
   in `docs/comparison/results/`. Fairness rules:
@@ -316,7 +316,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     lost, and a sample equal to Knot's (DNSSEC: AD set); a server answering SERVFAIL (`broken`) must fail it.
   - A run is void when something other than the server limits it: Knot or, at saturation, dnsperf over 90% busy, a
     held rate 1% short (a run that sent its whole corpus, in the modes from a cold cache, less 0.25 s for its last
-    answers: dnsperf counts that wait), 1% lost or of another rcode; a saturation run losing 1% is rerun 10% lower, twice at most.
+    answers: dnsperf counts that wait), 1% lost or of another rcode; a saturation run losing 1% is rerun 10% lower, twice at most
+    (one of another rcode: 10% under its right answers a second, D234).
   - Rounds alternate the servers' order; medians of the valid runs, with their range; latency and CPU a query
     compared at one common rate (half the slowest median), and at half each server's own. An A/A run (each server
     twice) gives the spread under which a difference is noise.
@@ -365,7 +366,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   stays dig's, D40); the `.bin` files and `capture.yaml` of `testdata/dnssec/` (a resolution is an ordered list of
   exchanges, each needing its server and zone); a server per capture listening on loopback (the resolver's tests
   drive its I/O themselves; a socket front over `Authorities` can come with them).
-- D201 (amends D183, D195; builds on D192, D197, D198) The recursive resolver is measured against Unbound by
+- D201 (amends D183, D195; builds on D192, D197, D198; amended by D234) The recursive resolver is measured against Unbound by
   `just bench-compare recurse` and `recurse-dnssec` (`compare.sh`, `compare.py`, the files `compare/recurse-*`), on a
   mini Internet of our own, not the Internet (D183's rejection stands: its latency and its changes would be measured,
   not the servers):
@@ -622,3 +623,21 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: the servers as pods, measured through the cluster (above); `dnsperf` in a pod (the same); a fake API
     server (D227's tests have one; the bench measures the real watch path); a change's lag read from the servers'
     logs (CoreDNS logs none, and an answer is what a client sees).
+- D234 (amends D183, D201) A saturation run void for `rcodes` is run again, as one void for loss is (D183), at 10% under
+  the right answers a second it gave (`qps` times the share of right answers), twice at most; one void for loss only
+  keeps 10% under the rate answered, and a run with nothing right is not run again (`-Q 0` would be unlimited).
+  `rerun_rate` in `compare.py` is that rule, tested on D201's recorded runs (`compare/tests.py`, run by `just
+  bench-compare`). Why: `dedensd` past its validation allowance (D77: 10 000 units a second for every two serving
+  threads, two seconds of burst) answers SERVFAIL at 48 to 65 thousand a second, ten times the 5 000 to 6 000 it
+  validates, so 10% under the rate answered stayed far above the allowance and every `recurse-dnssec` saturation
+  run was void, at 1 and 2 cores (D201's run of record, and the VPS's): the mode had no saturation row for it. Outcome
+  (2026-12-12, D213's machine, `docs/benchmarks.md`): the first rerun is valid in all six rounds, `dedensd` 5.2
+  thousand a second at 1 core (5.1-5.3) against Unbound's 6.4, 5.4 at 2 (the allowance is one pair's, so the same)
+  against 9.7 (6.9-13.5). That number is the allowance's, not the CPU's: the rate held for 10 s with the burst
+  inside it, so above what the allowance sustains; a floor of what the resolver could answer, to be read with the
+  CPU a query at the common rate (136.3 against Unbound's 175.3 µs at 1 core), which stays the comparison of the
+  servers' work. Rejected: a ramp up to the first SERVFAIL (a search of several runs for the rate one rerun finds,
+  and the burst blurs where the first SERVFAIL falls); counting SERVFAIL as a right answer (the run would measure a
+  server that refuses); an allowance raised for the bench (it has no knob, TODECIDE; and it would measure a
+  `dedensd` that does not ship); 10% steps from the rate answered with more reruns (21 to 23 of them to come down
+  from 48 to 65 thousand to 5).
