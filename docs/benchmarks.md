@@ -3594,7 +3594,8 @@ new address, then waits 1 s; 100 changes per server and size, none timed out (30
   between a change answered and the next, so part of that lag can be D225's spacing of builds (at least max(1 s,
   the last build)); the run does not separate them.
 - D231 (2026-12-11): a version spliced from the last, the work of a change, not of the cluster. The quiet then is
-  most of the lag: at 100 ms the user's bound, 150 ms p50 at 50 000 Services, was missed; 30 ms, the version's
+  most of the lag: at 100 ms the user's bound, 150 ms p50 at 50 000 Services, was missed with nodes copied, and
+  is missed by inference with them shared (139 − 30 + 100 ≈ 209 ms, not run); 30 ms, the version's
   nodes sharing what they leave alone (no copy of a node's RRsets), gives 71 ms at 10 000 and 139 at 50 000.
   The rest is the watch (CoreDNS's 18 ms), the spliced version (1.4 and 7 ms on the M5) and the probe's 10 ms.
   That sums to some 80 ms at 50 000 on this host, 50 to 60 ms short of the 139: what remains grows with the zone

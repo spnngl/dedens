@@ -4208,10 +4208,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `Name`'s `Shared` form (`Arc<[u8]>`, `into_shared` at `finish`), its RRsets an `Arc<[..]>` and its hosts an
     `Option<Arc<[Host]>>`, so a copied node is a few counts, its hosts copied only when one moved. A deep copy made
     `build_next` 55 ms at 50 000 Services under the image's musl and mimalloc (a Linux VM on the M5; 10.7 ms with
-    macOS's allocator), some 300 000 allocations; 22 ms with sharing.
+    macOS's allocator), some 300 000 allocations; 22 ms with sharing. The plan gated sharing on 20 ms on the M5's
+    allocator; the image's is the one that ships, and the user took it as the gate (2026-12-12).
   - The mirror's address index keeps each address's PTR targets in a sorted vector (a `BTreeSet` each before):
     24.5 MB at 50 000 Services, 62 MB before; `build_next`'s peak allocation 10.5 and 53 MB at 10 000 and
-    50 000 Services against `build`'s 42.3 and 210.2.
+    50 000 Services against `build`'s 42.3 and 210.2. The user accepted the 24.5 MB over the 15-20 MB planned
+    (2026-12-12).
   - `dedensd` (amends D227): the IXFR history takes the spliced changesets (`History::with`), `Zone::diff` only after a
     full build; `builds_total{result}` is `spliced`, `full` or `error`, and `_build_seconds` holds the splice.
   - UPDATE (amends D216) and IXFR in (amends D207, D215): `Zone::update` and a secondary's IXFR, from the wire or the
@@ -4220,7 +4222,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - The debounce's quiet is 30 ms (D225's 100 ms): the controller writes a dual-stack Service's two slices 4 ms apart
     at the median, 23 ms at most (40 syncs on kind 1.37), and one version must hold both, as a second waits the
     pause, 1 s. The lag holds the quiet whole: at 100 ms the user's bound, 150 ms p50 at 50 000 Services on D230's
-    machine, was missed. The margin is 7 ms over the worst gap seen, on an idle kind: a controller made slow by
+    machine, is missed. Inferred, not measured on the final code: the 100 ms run was before sharing (333 ms p50);
+    the final code's 139 ms at 30 ms gives about 209 ms at 100 ms. The user took the inference (2026-12-12). The margin is 7 ms over the worst gap seen, on an idle kind: a controller made slow by
     load writes the two slices further apart, and a second version follows, a second late, which is a cost
     in lag only: both versions are correct, and no counter tells how often it happens.
   - Cost (`docs/benchmarks.md` "Kubernetes zone build (D225)", "The cluster domain's swap", D230's lag), M5: one
