@@ -148,7 +148,9 @@ bench-dnsperf base="HEAD" mode="udp":
 # Knot authorities, D201; the authoritative modes: dedensd, Knot and NSD serving a root zone and a 100 000-record one,
 # D213, on a Mac too), under dnsperf, in `mode` (udp, tcp, dot, forward, forward-tcp, miss, dnssec, blocked, recurse,
 # recurse-dnssec, authoritative, authoritative-dnssec, crosscheck): just bench-compare udp 3. Its knobs, its checks and what makes a run void: the header of compare.sh.
+# The harness's unit tests run first, outside the gate.
 bench-compare mode cores="1":
+    cd crates/dedens-bench/dnsperf/compare && python3 -m unittest -q tests
     DEDENS_CONTAINER={{ container }} bash crates/dedens-bench/dnsperf/compare.sh {{ mode }} {{ cores }}
 
 # On a Linux host, as root for cpusets (`sudo env DEDENS_CONTAINER=podman just bench-kubernetes`); about an hour.

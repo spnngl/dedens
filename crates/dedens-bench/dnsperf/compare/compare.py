@@ -16,10 +16,10 @@ domain, CoreDNS's answers are the reference.
 A server is measured only after it answers right: every query of a check pass with the mode's rcode, nothing lost,
 and a sample of answers, asked by `dedens`, equal to Knot's (DNSSEC: with AD set). A server failing it fails the
 run, which writes its JSON and exits 1. A saturation run losing 1% or more is run again 10% under the rate it
-answered, twice at most. A measured run is void, kept out of the medians, when Knot or, at
-saturation, dnsperf was over 90% busy (the upstream or the loader, not the server, was the limit), when dnsperf
-held to a rate sent 1% less, when 1% of queries or more were lost, or when over 1% of the answers had
-another rcode.
+answered, twice at most; one with over 1% of another rcode, 10% under the rate of its right answers (D234). A
+measured run is void, kept out of the medians, when Knot or, at saturation, dnsperf was over 90% busy (the
+upstream or the loader, not the server, was the limit), when dnsperf held to a rate sent 1% less, when 1% of
+queries or more were lost, or when over 1% of the answers had another rcode.
 """
 
 import hashlib
@@ -55,6 +55,7 @@ VOID_BUSY = 0.90
 DRAIN_S = 0.25
 VOID_SHARE = 0.01
 SAT_RETRIES = 2
+SAT_STEP = 0.9  # a saturation run void for loss or rcodes is run again at this share of the rate answered
 SIGN_THREADS = 4  # kzonesign's, for the generated zone
 
 # corpus: TelltaleDNS's; transport: dnsperf's -m; cached: primed by a pass, the server kept between runs, else
@@ -276,6 +277,19 @@ def corpora(work, mode, telltale_src):
     lines = path.read_text().splitlines()
     (work / "corpora/check.txt").write_text("\n".join(lines[:CHECK_QUERIES]) + "\n")
     return path, hashes
+
+
+def rerun_rate(r):
+    """The rate a void saturation run is run again at (D183, D234), or None when it is not to be. 10% under what
+    the server answered, when it lost 1% of the queries; 10% under the right answers a second it gave, when over 1%
+    of its answers had another rcode (`dedensd` past its validation allowance, D77, answers SERVFAIL at four to
+    fifty times the rate it validates at: 10% under the rate it answered would stay far above it)."""
+    if not {"loss", "rcodes"} & set(r["void"]):
+        return None
+    answered = r["qps"]
+    if "rcodes" in r["void"]:
+        answered *= r["right"] / max(r["completed"], 1)
+    return rate if (rate := answered * SAT_STEP) >= 1 else None
 
 
 def parse_dnsperf(out):
@@ -655,6 +669,7 @@ class Bench:
         # An authority answers NXDOMAIN to the names the corpus holds that are not in a zone: right, not another rcode.
         right = r["rcodes"].get(self.rcode, 0) + (r["rcodes"].get("NXDOMAIN", 0) if self.authoritative else 0)
         others = r["completed"] - right
+        r["right"] = right
         # dnsperf held to a rate spins between sends, so its CPU tells nothing: a rate it fell short of does. A run
         # that sent the whole corpus before its time was up counts the wait for its last answers in its seconds.
         whole = not self.spec["cached"] and r["sent"] >= self.corpus_lines
@@ -712,12 +727,13 @@ class Bench:
                 try:
                     self.check(session, name)
                     name, r = self.measure(session, name, "sat")
-                    # A server dropping queries at full load saturates lower: 10% under what it answered, twice.
-                    # Loss comes with other reasons (dnsperf busy, a rate missed while lost queries time out).
+                    # A server dropping queries at full load, or answering past what it validates with SERVFAIL
+                    # (D234), saturates lower: `rerun_rate` under what it answered, twice at most. Both come
+                    # with other reasons (dnsperf busy, a rate missed while lost queries time out).
                     for _ in range(SAT_RETRIES):
-                        if "loss" not in r["void"]:
+                        if (rate := rerun_rate(r)) is None:
                             break
-                        name, r = self.measure(session, name, "sat", rate=r["qps"] * 0.9)
+                        name, r = self.measure(session, name, "sat", rate=rate)
                     if not r["void"]:
                         name, _ = self.measure(session, name, "half", rate=r["qps"] / 2)
                 finally:
