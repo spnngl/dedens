@@ -1097,6 +1097,30 @@ the two runs of the with-DO column and, for the without-DO column, of the run af
   collected at the limit (D206).
 - About 1 000 000 NSEC3 NXDOMAIN replies a second on one core at 0 iterations, 500 000 at 12.
 
+### The dearest NSEC3 denial a load takes (D235)
+
+`reply_signed` again, the NXDOMAIN of `nothing.example.` in the generated zone, its chain made again at 150
+iterations (the bound of `Limits::nsec3_iterations`, D209), with a salt of 255 octets (the most the RDATA holds), or
+both. Medians of 2000 samples on an Apple M5 shared with other builds (load average 50 on 10 cores), 2026-12-12; the
+fastest samples of a first run of 1000 agree within 5 %:
+
+| chain | SHA-1 blocks of the one name hashed | with DO | reply |
+|---|---|---|---|
+| 0 iterations, no salt (RFC 9276 §3.1) | 1 | 0.58 µs | 303 bytes |
+| 0 iterations, salt of 255 octets | 5 | 0.87 µs | 1068 bytes |
+| 150 iterations, no salt | 151 | 14.8 µs | 303 bytes |
+| 150 iterations, salt of 255 octets | 755 | 59.7 µs | 1068 bytes |
+
+- Without DO every row is 0.2 µs: no name is hashed. A block is 80 to 95 ns, as in D71's `nsec3_hash`.
+- The salt multiplies the blocks of each iteration, `blocks(20 + salt)`, and of the first, `blocks(name + salt)`: at 0
+  iterations a salt of 255 octets is 4 blocks and 765 bytes of reply more, 0.3 µs; at 150 it makes the denial 4
+  times dearer, 100 times the default chain's.
+- One core answers 1.7 million of the default chain's denials a second, 67 000 at 150 iterations and 17 000 at both.
+  RRL's default, 1600 a second for a /24 (D113), lets one network spend 1 ms of a core a second at the default and
+  96 ms at both.
+- A load or an `apply` hashes each name twice: names × 2 × 755 blocks at both, 80 ns each, 12 s for this zone of 100 000 names
+  and 34 minutes for 2²⁴, against 2.7 s and 7.6 minutes at 150 iterations and no salt.
+
 ### Dynamic UPDATE (D216)
 
 `update_dedens`: `Zone::update` of an UPDATE adding an address to `h4000.example.`, on the zone of `load_dedens`

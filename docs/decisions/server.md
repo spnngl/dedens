@@ -2326,7 +2326,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     bundled anchors alone, older than the download); a timer thread in `dedensd` (the serving threads own the
     I/O and the stage); Unbound's DS entries kept in the state (the seed's DS name keys that turn Valid at once);
     following forward stages' anchors (the upstream's answers, out of the step); non-root anchors (out of the step).
-- D204 (amends D74; amended by D206, D207, D209, D210, D214, D232) Zones (`dedens-zone`, the authoritative phase's data): a `Zone` is what `Zone::load(origin, source, include,
+- D204 (amends D74; amended by D206, D207, D209, D210, D214, D232, D235) Zones (`dedens-zone`, the authoritative phase's data): a `Zone` is what `Zone::load(origin, source, include,
   &Limits)` returns for zone text, checked, and it never changes: a change loads a new `Zone` and the server swaps
   it in whole (`Arc`, as D24's pipeline), so a query sees one version from start to end and a reload that fails
   leaves the served one. Loading does no I/O: `$INCLUDE` is a callback giving the bytes of a file (D25: the
@@ -2401,7 +2401,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     | Rate limit before the HMAC, RRL in front of the zones (D113, D208, D211) | `rrl` rate and burst per network (D113) | a flood of signed requests with the server's key name and another secret from one network over UDP: the first answered BADSIG, the others slipped, TC set and unsigned, never checked; unsigned queries of a zone over the rate: TC, no answer | `crates/dedens-server/tests/tsig.rs` `d211_a_flood_of_signed_requests_is_limited_before_its_tsig_is_checked`; `crates/dedens-server/tests/access.rs` `rrl::an_authoritative_answer_is_limited_over_the_rate` |
     | Glue (D206): the response's size | the response's size | a referral of a hundred hosts: the addresses collected up to it | `crates/dedens-zone/tests/answer.rs` `s2_the_addresses_of_the_hosts_are_collected_only_up_to_the_size_of_the_response` |
     | Kubernetes mirror and versions (D225): Services, EndpointSlices, Namespaces mirrored; a Service's ready endpoints and a name's SRV; an address's PTR targets; a Service's records; records of a version | 100 000, 200 000, 100 000; 5000; 5000; 65 536; 2^20 | a cluster one past each: the newest left out (a Service past its records whole), counted (`Mirror::hits`, `Version::left_out`), the rest built | `crates/dedens-kubernetes/tests/build.rs` `d115_each_bound_of_the_mirror_leaves_the_newest_out_and_counts_it`, `d115_each_bound_of_a_version_leaves_the_newest_out_and_counts_it`, `d115_the_records_of_a_service_bound_leaves_it_out_whole`, `d225_an_address_keeps_as_many_pointers_as_the_endpoints_bound` |
-    | Random-subdomain flood, NSEC3 lookup (D113, D117, D209) | | no test: `docs/TODECIDE.md` | |
+    | NSEC3 denial (D209, D235): iterations, salt | 150; 255 octets (the RDATA's) | a zone at both: loaded, each NXDOMAIN with DO one name hashed, 755 SHA-1 blocks, 60 µs (0.6 µs at the default 0 and no salt); past 150: refused (`ErrorKind::Limit`) | `crates/dedens-bench/benches/zone.rs` `reply_signed` (`nsec3_150_salt255_nxdomain`); `crates/dedens-zone/tests/limits.rs` |
+    | Random-subdomain flood (D113, D235) | `rrl` rate and burst per network (D113) | random names under a zone from one network: each an ordinary NXDOMAIN, the row above its cost, counted as any query, then TC past the rate | `crates/dedens-server/tests/access.rs` `rrl::an_authoritative_answer_is_limited_over_the_rate` |
 
     The corpus runs of step 18, 10 minutes each on the pinned nightly, two at once: `load_zone`, `zone_answer`,
     `journal_read`, `transfer_stream`, `update_message` found nothing; `tsig_verify` crashed in a minute: a request
@@ -2837,7 +2838,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     one zone (D55 as it was: a zone file edited mid-save blocks every other change); several authoritative stages
     in `dedensd` or one after another stage (zones answer before the cache: a cached copy of a zone's answer would
     outlive a reload); a zone file reread without a change of its stamp (D120 already tells it).
-- D209 (amends D203, D204, D206) Pre-signed DNSSEC answers (`dedens-zone`, the authoritative phase): a zone signed
+- D209 (amends D203, D204, D206; amended by D235) Pre-signed DNSSEC answers (`dedens-zone`, the authoritative phase): a zone signed
   elsewhere is served as given, its signatures and its denial chain in every answer to a query with DO (RFC 4035
   §3.1, RFC 5155 §7.2); dedens signs nothing and checks no signature (out of the phase's scope). `Answer::fill`
   takes the requester's choice as a `Dnssec` (`Dnssec::asked(query's OPT)`, RFC 3225 §3), not from the
@@ -2869,7 +2870,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `Bound::Nsec3Iterations`: 150 is D74's cap, the one number of the project (Unbound 1.26's
     `val-nsec3-keysize-iterations`, 150 for every key size; BIND 9.21's `DNS_NSEC3_MAXITERATIONS` is 50). RFC
     5155 §10.3 gives a zone owner a "MUST NOT" above 2500 (for the largest keys, 150 and 500 for 1024 and 2048 bits): a zone
-    over 150 is served by Knot and NSD up to 65 535, and would not validate at Unbound, so the bound guards the
+    over 150 is served by NSD up to 65 535 and by Knot 3.6 up to 256 (`CONF_NSEC3_MAX_ITERS`,
+    `src/knot/zone/contents.c`), and would not validate at Unbound, so the bound guards the
     server, not the zone's keys (not read, so not the table's lower rows), and an operator who follows the RFC's
     500 sets `Limits::nsec3_iterations`. A zone a third party supplies (a transfer) could otherwise make each
     query hash 1 + 65 535 blocks, 6 ms. The load pays it too, and so does every `Zone::apply`, which builds the
@@ -4194,3 +4196,27 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `docs/TODECIDE.md`): a knob only tests set; and a flood cannot reach the 120 minutes unshortened: the root zone,
     the largest captured, is some 20 writes, under 4 minutes at 10 s each, and 120 minutes takes some 720 writes,
     a zone of 45 MB.
+- D235 (amends D204, D209) The NSEC3 salt has no bound of its own: an authoritative zone keeps D209's one bound,
+  150 iterations, and loads any salt the RDATA holds, up to 255 octets.
+  - Measured (`reply_signed`, `docs/benchmarks.md`): an NXDOMAIN with DO hashes one name, the next closer, in
+    `blocks(name + salt) + iterations × blocks(20 + salt)` SHA-1 blocks. 0.58 µs at 0 iterations and no salt
+    (1 block), 0.87 µs with 255 octets (5), 14.8 µs at 150 and no salt (151), 59.7 µs at both (755). The salt
+    multiplies the iterations' cost by at most 5; alone it costs 0.3 µs. The dearest zone the load takes answers
+    17 000 denials a second on a core, and loads in names × 2 × 755 blocks, 34 minutes at the 2²⁴ names of
+    `Limits::names` (7.6 minutes at 150 and no salt).
+  - Why no bound: what the salt multiplies is iterations, which load with `WarningKind::Nsec3Iterations` above 0
+    already; RFC 9276 §3.1 asks for no salt as a SHOULD NOT to operators, and RFC 5155 §3.1.4 allows 255. No server
+    bounds it: BIND warns of iterations above 50 at load (`lib/dns/zone.c`, "excessive NSEC3PARAM iterations") and
+    serves them, Knot 3.6 refuses iterations above 256 (`src/knot/zone/contents.c`), NSD neither; their salt
+    settings stop at 255 (Knot's `nsec3-salt-length`, BIND's `salt-length`). Validators bound iterations only
+    (Unbound 150, BIND 50; D74), and D106 counts the salt's blocks rather than refuse it, so a zone of 150 iterations
+    and a long salt validates: a refusal here would refuse a zone that works everywhere else, for a factor 4.
+  - Floods (D204's table): a random-subdomain flood is a stream of ordinary NXDOMAINs, a quarter of the root mix of
+    D213; RRL (D113) counts every query whatever its name, 1600 a second for a /24, so one network spends at most
+    96 ms of a core a second at the dearest zone and 1 ms at the default. D117's budgets are the resolving side's:
+    a zone's answer sets off no upstream work.
+  - Rejected: a bound in blocks, `(1 + iterations) × blocks(20 + salt)` at most 151, the cost of 150 iterations and
+    no salt (refuses what validates, as above); a warning on any salt (the cost is the iterations', already
+    warned); a bench of denials over chains of 10² to 10⁶ records (`docs/TODECIDE.md`): the lookup is a binary
+    search, some 20 comparisons of 20-byte hashes at 10⁶, against a hash of 1 to 755 blocks; a simulator scenario
+    of random names against RRL: the limit does not read the name, and `access.rs` tests it.

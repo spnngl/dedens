@@ -39,8 +39,9 @@ pub struct Limits {
     /// proves a name absent hashes the next closer name, 1 + iterations SHA-1 blocks, and a load or an `apply`
     /// hashes each name twice, names × 2 × (1 + iterations) blocks, so a zone a third party supplies (a transfer)
     /// could make every query cost milliseconds and a load hours. RFC 5155 §10.3 allows up to 2500 (for the
-    /// largest keys) and Knot and NSD serve any count up to 65 535, but RFC 9276 §3.2 lets a validator call any
-    /// count above 0 insecure or bogus: a zone above the cap does not validate at the large resolvers.
+    /// largest keys), Knot 3.6 loads up to 256 and NSD any count up to 65 535, but RFC 9276 §3.2 lets a validator
+    /// call any count above 0 insecure or bogus: a zone above the cap does not validate at the large resolvers. The
+    /// salt has no bound of its own (D235): its 255 octets make each iteration 5 blocks, a denial 60 µs at 150.
     pub nsec3_iterations: u16,
 }
 
