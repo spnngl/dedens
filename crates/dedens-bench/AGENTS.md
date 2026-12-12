@@ -39,6 +39,8 @@ The `recurse` modes (D201) differ from the others:
   from a root of ours.
 - A DNSSEC run signs the three zones fresh (`keymgr` in the Knot image), DS records and all, and the validators'
   anchor is the root's key-signing key.
+- A saturation run void for `rcodes` is run again lower (D234): dedensd's `recurse-dnssec` row is the validation
+  allowance's rate, not the CPU's.
 
 The `authoritative` and `authoritative-dnssec` modes (D213) differ again:
 

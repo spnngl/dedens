@@ -2849,7 +2849,8 @@ Saturation, thousands of queries a second, medians (range) of the valid runs of 
   14%), under the 90% that voids a run. Both servers' ranges are wide there (22 to 31 thousand), the shared host's
   load moving runs that keep two of its four cores busy.
 - `recurse-dnssec` is void for `dedensd` as on the VPS: 42 to 65 thousand answers a second, SERVFAIL past the
-  validation allowance (D77, `rcodes`). Unbound's void runs are `loss`, as on the VPS.
+  validation allowance (D77, `rcodes`). Unbound's void runs are `loss`, as on the VPS. (Run again at a lower rate by
+  D234: [the row below](#recurse-dnssec-saturation-past-the-validation-allowance-d234).)
 
 At the common rate (9 266 a second at 1 core, 12 773 at 2 for `recurse`; 3 214 and 4 148 for `recurse-dnssec`):
 average / p99 / p99.9 latency in ms, CPU a query in µs (user + system), memory idle / loaded in MiB:
@@ -2943,6 +2944,42 @@ then compio's `from_std`), and that with the query sent by `send` with `MSG_DONT
   syscall is a kernel entry the ring shared with others: the system time grows as much, and the CPU a query moves
   +2.5% and -0.6%, within the A/B's 4%. Both at 9 266 queries a second without a loss, average latency 0.29 and
   0.32 ms against 0.34 and 0.35.
+
+### `recurse-dnssec` saturation past the validation allowance (D234)
+
+The same machine and pinning as D201's run of record, 2026-12-12, the harness of D234 (a saturation run void for
+`rcodes` is run again 10% under its right answers a second): `sudo env DEDENS_CONTAINER=podman DEDENS_ROUNDS=3
+DEDENS_CONFIGS=lean DEDENS_SERVERS="dedensd unbound" just bench-compare recurse-dnssec <cores>`, 1 then 2 cores, load
+average 3.3 and 2.2 at the start. JSON `2026-12-12T213107Z` (1 core) and `213552Z` (2). Thousands of queries a second,
+medians (range) of the valid saturation runs of 3 rounds, void runs of the 10 or 9 saturation and half-rate runs:
+
+| Mode | `dedensd` | Unbound | Ratio |
+|---|---|---|---|
+| 1 core: `recurse-dnssec` | 5.2 (5.1-5.3), 3 void | 6.4 (6.3-6.7), 3 void | 0.81 |
+| 2 cores: `recurse-dnssec` | 5.4 (5.4-5.4), 3 void | 9.7 (6.9-13.5), 2 void | 0.56 |
+
+- `dedensd`'s first run of each round is void as before: 48 to 51 thousand answers a second at 1 core, 60 to 64
+  thousand at 2, of which 56 to 60 thousand NOERROR in the 10 s and the rest SERVFAIL. The rerun at 10% under its
+  right answers a second (5 194, 5 089 and 5 317 at 1 core; 5 399, 5 408 and 5 410 at 2) is valid in all six rounds,
+  none lost, no second rerun. At 10% under the rate answered it would have taken 21 to 23 reruns to get there.
+- The number is the validation allowance's (D77): 10 000 units a second for every two serving threads, so the same
+  at 1 and 2 cores, with two seconds of burst inside a 10 s run. It is above what the allowance sustains, and a floor
+  of what the resolver can answer: at 1 core 5.2 thousand a second at the CPU a query below is 71% of the core, at 2
+  cores 5.4 thousand is 44% of the two.
+- Unbound's two rows are its loss rule's (a first run losing 1.1 thousand queries, rerun 10% lower; at 2 cores one
+  round lost under 1% at 13.5 thousand and stands); its range at 2 cores is wide (6.9 to 13.5),
+  and the ratio there tells less than the 1-core one. No A/A run: `dedensd`'s three runs differ by 4% at 1 core
+  and 0.2% at 2.
+
+At the common rate (2 596 and 2 703 a second, half the lower median): average / p99 / p99.9 latency in ms, CPU a
+query in µs (user + system), memory idle / loaded in MiB:
+
+| Mode | `dedensd` | Unbound |
+|---|---|---|
+| 1 core | 0.34 / 1.73 / 2.62, 136.3 (69.0 + 67.3), 4 / 27 | 0.36 / 1.28 / 3.58, 175.3 (110.4 + 64.9), 4 / 13 |
+| 2 cores | 0.31 / 1.41 / 2.56, 163.9 (82.8 + 81.1), 6 / 32 | 0.34 / 1.25 / 3.07, 193.6 (120.5 + 73.1), 5 / 14 |
+
+`dedensd` spends 22% less CPU a query at 1 core and 15% less at 2, as on 2026-12-05 (16% and 15%).
 
 ## Authoritative service against Knot and NSD (D213)
 
