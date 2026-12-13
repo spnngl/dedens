@@ -328,6 +328,10 @@ exclude_re = [
   'splice\.rs:\d+:\d+: replace \+ with \* in Zone::merge$',
   'splice\.rs:\d+:\d+: replace (gains_address -> bool with true|&& with \|\| in gains_address)$',
   'splice\.rs:\d+:\d+: replace (&& with \|\| in (renumber|unresolved)|< with <= in unresolved|unresolved -> bool with true)$',
+  # A QUIC server session of `dedensd` (D238) passed on as is: no client certificate asked (no peer identity), no
+  # 0-RTT (no early keys; quinn reads `early_data_accepted` on a client only), and quinn checks a Retry on a client
+  # only (quinn-proto 0.11.19 `connection/mod.rs`): each gives `None` or is never called.
+  'choice\.rs:\d+:\d+: replace <impl Session for Choosing>::(peer_identity|early_crypto|early_data_accepted|is_valid_retry) -> ',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never

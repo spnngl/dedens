@@ -1,6 +1,7 @@
 //! Targets of dedens-net: `resolv.conf`, the DNS stamps of `DNSCrypt`, the sans-IO core of `DoH` (RFC 8484): URI
 //! Templates, a server's reading of requests and a client's reading of responses, the stream of a zone transfer
-//! (D210), the response to a NOTIFY (D217), and the key shares of TLS's X25519MLKEM768 (D238).
+//! (D210), the response to a NOTIFY (D217), the key shares of TLS's X25519MLKEM768 and the key exchange groups of a QUIC
+//! `ClientHello` (D238).
 
 use std::cmp::Ordering;
 
@@ -8,7 +9,7 @@ use dedens_net::doh::{self, Method, Template};
 use dedens_net::notify;
 use dedens_net::resolv_conf::ResolvConf;
 use dedens_net::stamp::{Relay, Stamp};
-use dedens_net::tls::X25519MLKEM768;
+use dedens_net::tls::{HelloReader, X25519MLKEM768};
 use dedens_net::transfer::stream::{Asked, Reader, Step};
 use dedens_net::transfer::{Limits, Transfer};
 use dedens_proto::rdata::RData;
@@ -410,6 +411,19 @@ pub fn tls_key_share(data: &[u8]) {
         let secret = secret.expect("a real server share");
         assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
     }
+}
+
+/// Arbitrary bytes as the Initial CRYPTO stream of a QUIC connection to `dedensd`, read for its `ClientHello`'s key
+/// exchange groups (D238): whole, and a byte at a time as packets may cut it, with the same answer.
+///
+/// # Panics
+///
+/// On a bug in the reader.
+pub fn tls_client_hello(data: &[u8]) {
+    let whole = HelloReader::default().read(data);
+    let mut reader = HelloReader::default();
+    let cut = data.chunks(1).find_map(|byte| reader.read(byte));
+    assert_eq!(whole, cut, "the answer depends on the cuts");
 }
 
 /// `share` with `data` laid by XOR over its start, and whether that changed a byte.

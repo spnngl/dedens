@@ -25,6 +25,8 @@ pin-project-lite.workspace = true
 idna = { workspace = true, optional = true }
 # D238: X25519MLKEM768.
 ml-kem.workspace = true
+# D238: the QUIC server's choice of configuration per ClientHello.
+quinn-proto.workspace = true
 rand_core.workspace = true
 # D238: the randomness of the TLS provider, as rustls' ring provider draws it.
 ring.workspace = true
