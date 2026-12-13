@@ -99,9 +99,12 @@ metrics = "0.25.1"
 # huge pages off (`.cargo/config.toml`).
 mimalloc = { version = "0.1.52", features = ["secure"] }
 metrics-util = { version = "0.21.0", default-features = false }
-# D238: ML-KEM-768 of TLS's X25519MLKEM768, the version x-wing builds; "hazmat" for the encapsulation of randomness
-# drawn by the provider (x-wing turns it on already), keys wiped when dropped.
+# D238: ML-KEM-768 of TLS's X25519MLKEM768, the version x-wing builds. "alloc": the key's large parts on the heap, not
+# copied on the stack, and the expanded matrix kept for the re-encryption of decapsulation. "hazmat" only documents
+# `encapsulate_deterministic`, public either way, which takes randomness drawn by the provider (x-wing turns it on
+# already). "zeroize": keys wiped when dropped.
 ml-kem = { version = "0.3.8", default-features = false, features = [
+  "alloc",
   "hazmat",
   "zeroize",
 ] }
