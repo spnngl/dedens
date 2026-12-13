@@ -125,7 +125,7 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D116 [server](server.md) (amended by D118, D193): the cache's memory, evictions and truncated hits
 - D117 [server](server.md) (amended by D186): per-client budgets within the shared limits
 - D118 [server](server.md) (amended by D120): blocklist targets: CNAMEs to blocked names, one-label entries
-- D119 [server](server.md) (amended by D121): bounds on what a QUIC peer can make the server hold
+- D119 [server](server.md) (amended by D121, D239): bounds on what a QUIC peer can make the server hold
 - D120 [server](server.md): lists parsed once, kept across reloads
 - D121 [server](server.md): a panic ends one task; a runtime panic ends the process
 - D122 [server](server.md) (amended by D128, D211, D215, D216): `dedensd` drops root once its sockets are bound
@@ -239,3 +239,4 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D236 [server](server.md): the UDP replies queued while no send is in flight go out by one `sendmmsg` on Linux, a lone reply by `sendto`: the kernel's cycles a query 9 % fewer at the common rate
 - D237 [server](server.md): the bisections keep `memcmp` on musl and the second bisection: a word-wise key compare with a parent walk saves about 0.2 µs a query, under the 0.3 gate, and slows a splice 15 to 25 %
 - D238 [transports](transports.md): every TLS client offers X25519MLKEM768: rustls' ring provider rebuilt from its public parts with the hybrid group (`ml-kem`, ring's X25519), offered first with an X25519 share, without P-384; `dedensd` chooses per ClientHello between two configurations, taking the hybrid only from a client listing no X25519; a QUIC handshake ends within the idle time in all
+- D239 [server](server.md): an HTTP/3 connection sent `GOAWAY` is quiet after its last datagram, not its last request

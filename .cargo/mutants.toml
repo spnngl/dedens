@@ -333,6 +333,11 @@ exclude_re = [
   # `early_data_accepted` on a client only), and quinn checks a Retry on a client
   # only (quinn-proto 0.11.19 `connection/mod.rs`): each gives `None` or is never called.
   'choice\.rs:\d+:\d+: replace <impl Session for Choosing>::(peer_identity|early_crypto|early_data_accepted|is_valid_retry) -> ',
+  # The quiet of an HTTP/3 connection sent `GOAWAY` (D239): closing once nothing is in flight, or timing the quiet
+  # from `GOAWAY` (`==` stops following the bytes after the client's first ACK), shows only by a race: a request
+  # crossing `GOAWAY` with nothing in flight, against the server's tick or a stalled thread.
+  # `s5_2_a_request_that_crosses_goaway_is_refused` holds a request open so as not to race.
+  'http3\.rs:\d+:\d+: replace (!= with ==|>= with <) in requests$',
 ]
 # Built only under `--cfg dedens_loom`, where `just loom` runs the tests that catch its mutants (D135); built only off
 # Unix, where the mutants shards do not run. The test kit, test code as `tests/` is, which cargo-mutants never

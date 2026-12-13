@@ -1029,7 +1029,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `a_delivered_response_kept_is_reviewed_once` (`dedens-server/tests/stages.rs`); fuzz `parse_lists` runs a chain of
     arbitrary names through a blocklist, a cache and a forward stage, the reply and the hit checked against a
     plain model. Bench: `benches/blocklist.rs` `review`, `hit`.
-- D119 (amends D61, D83, D109; amended by D121; builds on D117) What a QUIC peer can make the server hold, from the audit (S2): h3
+- D119 (amends D61, D83, D109; amended by D121, D239; builds on D117) What a QUIC peer can make the server hold, from the audit (S2): h3
   0.0.8 reads a stream into memory while it waits for the end of a frame whose length the peer declared, and the
   read returns the QUIC credit. A reserved frame of 2^61 bytes on the control stream, or a HEADERS frame of 2^30 on
   each request stream, filled slowly (any packet resets the idle time), is buffered without limit;
@@ -1048,8 +1048,8 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     it goes with it. It is closed with `H3_EXCESSIVE_LOAD` (0x107, §8.1, §10.5) once it passes `BUDGET` plus
     `RECEIVE_WINDOW`, or does not end `DRAIN` after `GOAWAY`. An honest client is not cut: the requests accepted
     before `GOAWAY` are answered (the connection ends only once none is in flight, and `DRAIN_QUIET` after both the
-    last request taken and the last reply: finishing a stream only queues the reply, which the close would drop),
-    and dedens' client opens a new connection for the next query (`http3.rs`: a rejected or closed connection is
+    last datagram received (D239) and the last reply: finishing a stream only queues the reply, which the close
+    would drop), and dedens' client opens a new connection for the next query (`http3.rs`: a rejected or closed connection is
     set aside, not reused).
   - Bound: one sweeper task per serving thread (`Thread::h3`) checks its HTTP/3 connections every `CHECK` (quinn has
     no event for bytes received), whatever their number; it ends when none is left, and holds them weakly, so a
@@ -1073,6 +1073,18 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     64 MiB sent, no `H3_EXCESSIVE_LOAD`; green: closed before the sent bytes pass the bound), and
     `s5_2_a_busy_connection_is_rotated_not_closed` (60 000 queries over dedens' own client, all answered, the
     server rotating at least twice). No fuzz target: nothing new is parsed. Bench: `docs/benchmarks.md`.
+- D239 (amends D119) A connection sent `GOAWAY` is quiet `DRAIN_QUIET` after the last datagram it received, not
+  after the last request taken (`apps/dedensd/src/serve/http3.rs`, `requests`). A request that crossed `GOAWAY`
+  is refused by h3 inside `accept`, which then ends: the refusal is queued, not taken as a request, so the task saw
+  a quiet past and closed the connection over it when its thread had been busy for longer than `DRAIN_QUIET`; the
+  client read a reset or a close in place of `H3_REQUEST_REJECTED`. The bytes received (`stats().udp_rx.bytes`,
+  `H3Budget::received`) grow with any packet, a refused request's included, and are read when the task runs, so a
+  busy thread finds the request with the bytes that brought it. A client that keeps sending holds the connection up
+  to `DRAIN`, as before. Rejected: a longer `DRAIN_QUIET` (narrows the race, keeps it). Test:
+  `s5_2_a_request_that_crosses_goaway_is_refused` (`tests/doh.rs`) holds the last request taken before `GOAWAY`
+  open, its body unsent, so the requests after it cross `GOAWAY` on a connection that cannot end; then the held one
+  is answered and the connection closes with `H3_NO_ERROR`. Left: compio-quic 0.8.2 drops a connection's
+  `CONNECTION_CLOSE` when its thread stalls past the closing period (`docs/TODECIDE.md`).
 - D120 (amends D54, D56, D57, D58, D104, D110, D115, D118) Lists read once, kept across reloads (audit step 19, E3):
   - Decision. A list is parsed once per load, into `dedens_plugins::Names`: its name hashes sorted and
     deduplicated (8 bytes a name) with their label counts, one-label lines apart (D118). `dedensd` keeps a `Store`
