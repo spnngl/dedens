@@ -19,10 +19,14 @@ use crate::{Entry, TARGETS};
 const FLIPS: usize = 512;
 /// Truncation points tried per seed.
 const CUTS: usize = 200;
-/// Targets that run a whole resolution (30 s for all the variants) or builds of the captured cluster's zones (90 s)
-/// on an input, which try every n-th variant only, so that the test stays under ten seconds: the fuzz run does the
-/// rest.
-const THINNED: &[(&str, usize)] = &[("resolve_replay", 4), ("kubernetes_splice", 12)];
+/// Targets that run a whole resolution (30 s for all the variants), builds of the captured cluster's zones (90 s) or
+/// an ML-KEM exchange (90 s) on an input, which try every n-th variant only, so that the test stays under ten
+/// seconds: the fuzz run does the rest.
+const THINNED: &[(&str, usize)] = &[
+    ("resolve_replay", 4),
+    ("kubernetes_splice", 12),
+    ("tls_key_share", 12),
+];
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

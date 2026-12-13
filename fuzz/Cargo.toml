@@ -337,6 +337,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls_key_share"
+path = "fuzz_targets/tls_key_share.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_coap"
 path = "fuzz_targets/parse_coap.rs"
 test = false

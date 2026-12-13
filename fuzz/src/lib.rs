@@ -42,7 +42,7 @@ pub use dnssec::{
 pub use kubernetes::{kubernetes_object, kubernetes_splice};
 pub use net::{
     notify_answer, parse_dns_stamp, parse_doh_template, parse_resolv_conf, read_doh_response,
-    server_request, transfer_signed, transfer_stream,
+    server_request, tls_key_share, transfer_signed, transfer_stream,
 };
 pub use odoh::{odoh_decrypt, parse_odoh_configs, parse_odoh_message, read_odoh_http};
 pub use plugins::parse_lists;
@@ -95,6 +95,7 @@ targets! {
     parse_lists,
     parse_doh_template,
     parse_dns_stamp,
+    tls_key_share,
     server_request,
     read_doh_response,
     transfer_stream,
