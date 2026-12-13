@@ -242,6 +242,7 @@ mod published {
     use std::net::IpAddr;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use dedens_net::tls::ring_provider;
     use dedens_plugins::{Names, Tlds};
     use serde::Deserialize;
     use ureq::tls::{RootCerts, TlsConfig};
@@ -981,6 +982,7 @@ mod published {
     #[ignore = "downloads every published list: `just blocklists`"]
     fn every_list_has_its_format() {
         let tls = TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(ring_provider())
             .root_certs(RootCerts::PlatformVerifier)
             .build();
         let agent = ureq::Agent::config_builder()

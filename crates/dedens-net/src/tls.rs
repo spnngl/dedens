@@ -40,6 +40,20 @@ pub enum Trust {
     Anyone,
 }
 
+/// The crypto provider of every TLS session of the tree, the downloads of `ureq` included: rustls' own ring one (D60).
+///
+/// rustls 0.23.48 deprecates it for lack of post-quantum key exchange; aws-lc-rs, which has it, is a C build and a
+/// second crypto backend beside `ring` (rejected by D71, D78), so the deprecation is allowed here and nowhere else.
+/// D60 holds the reasons and what would revisit them.
+#[must_use]
+pub fn ring_provider() -> Arc<CryptoProvider> {
+    #[allow(
+        deprecated,
+        reason = "ring without post-quantum key exchange is D60's choice; this is its one call"
+    )]
+    Arc::new(ring::default_provider())
+}
+
 /// The ALPN protocol of DNS over TLS (RFC 9461 §4.1, RFC 7301).
 const ALPN_DOT: &[u8] = b"dot";
 
@@ -64,7 +78,7 @@ impl Presented {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, Error> {
-        let certified = CertifiedKey::from_der(chain, key, &ring::default_provider())?;
+        let certified = CertifiedKey::from_der(chain, key, &ring_provider())?;
         Ok(Self(RwLock::new(Arc::new(certified))))
     }
 
@@ -128,11 +142,10 @@ fn server_config(
     versions: &[&'static SupportedProtocolVersion],
     alpn: &[u8],
 ) -> Result<rustls::ServerConfig, Error> {
-    let mut config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_protocol_versions(versions)?
-            .with_no_client_auth()
-            .with_cert_resolver(presented);
+    let mut config = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(versions)?
+        .with_no_client_auth()
+        .with_cert_resolver(presented);
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(config)
 }
@@ -162,7 +175,7 @@ fn client_config(
     versions: &[&'static SupportedProtocolVersion],
     alpn: &[u8],
 ) -> Result<ClientConfig, Error> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = ring_provider();
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)?;
     let mut config = match trust {

@@ -49,7 +49,12 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   first, then in `dedensd`. DoT (RFC 7858) is D27's TCP connection with a TLS session on it: one pipelined
   connection per server, the same idle, keepalive and retry rules. The TLS stream splits into halves locked only
   while polled (futures-util); compio's split holds its lock across a read and would stall the writer. rustls
-  with ring, already in the lock through ureq; TLS 1.2 and 1.3 (RFC 8310 §9); ALPN `dot` (RFC 9461 §4.1).
+  with ring, which D71 has in the lock; TLS 1.2 and 1.3 (RFC 8310 §9); ALPN `dot` (RFC 9461 §4.1).
+  - One crypto provider for every session, `dedens_net::tls::ring_provider`, `ureq`'s downloads included (they
+    are given it, with `ureq`'s `rustls-no-provider`: its `rustls` feature chooses aws-lc-rs since 3.6.0). rustls
+    0.23.48 deprecates its ring provider for lack of post-quantum key exchange; that one call allows the lint.
+    Rejected: aws-lc-rs for the post-quantum groups (a C build, cmake on every target, a second backend beside
+    `ring`, D71). Revisit when a peer we query demands a post-quantum group, or `ring` drops the provider.
   - Strict privacy profile by default (RFC 8310 §6.6): the OS trust store (`rustls-platform-verifier`, as D57),
     and the certificate must hold the name after `#`, else the host name given, else the address (§8.1).
     `--tls-ca=FILE` trusts the authorities of a PEM file instead; `--tls-insecure` any certificate, for tests.

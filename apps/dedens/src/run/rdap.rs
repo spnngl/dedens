@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use dedens_net::tls::Trust;
+use dedens_net::tls::{Trust, ring_provider};
 use dedens_proto::Name;
 use dedens_roots::Tlds;
 use ureq::ResponseExt;
@@ -231,7 +231,7 @@ pub(super) fn get(agent: &ureq::Agent, url: &str, accept: &str) -> anyhow::Resul
 
 /// An agent trusting what `trust` does, waiting `timeout` for each exchange, over HTTPS only.
 pub(super) fn agent(trust: &Trust, timeout: Duration) -> ureq::Agent {
-    let tls = TlsConfig::builder();
+    let tls = TlsConfig::builder().unversioned_rustls_crypto_provider(ring_provider());
     let tls = match trust {
         Trust::Anyone => tls.disable_verification(true),
         Trust::Roots(roots) => tls.root_certs(RootCerts::Specific(Arc::new(

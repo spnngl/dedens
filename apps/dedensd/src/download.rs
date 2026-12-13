@@ -11,6 +11,7 @@ use std::time::Duration;
 use std::{fs, thread};
 
 use anyhow::{Context, ensure};
+use dedens_net::tls::ring_provider;
 use dedens_plugins::{Names, Read, Tlds};
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -143,6 +144,7 @@ impl std::ops::BitOr for Fetched {
 impl Fetcher {
     pub(crate) fn new() -> Self {
         let tls = TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(ring_provider())
             .root_certs(RootCerts::PlatformVerifier)
             .build();
         let agent = ureq::Agent::config_builder()

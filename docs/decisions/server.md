@@ -318,7 +318,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     then the copy and the new tag are each written to a `.part` file, flushed, renamed and the directory flushed;
     the list counts as changed once its copy is renamed, a tag that cannot be written only logged.
 - D104 (amends D57, D64; amended by D120, D122, D128) List downloads, from the audit (S4, S15.a, S15.c, L13, L16):
-  - Size: `ureq` is built without `gzip` (`default-features = false`, keeping `rustls` and `platform-verifier`) and
+  - Size: `ureq` is built without `gzip` (`default-features = false`, keeping `rustls-no-provider` and `platform-verifier`: D60 gives it ring) and
     asks for `Accept-Encoding: identity` (RFC 9110 §12.5.3: no header would let a server send gzip, which is no
     list). The 256 MiB cap counted the compressed bytes, so a gzip body of that size could inflate about a
     thousandfold in memory. Rejected: keeping gzip and capping the decoded body (`take(MAX + 1)` on the decoder).

@@ -174,10 +174,10 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 turmoil = "0.7.2"
 unicode-script = "0.5.8"
 # D57: dedensd's list downloads, blocking on a thread of their own; the OS trust store ("platform-verifier"). No
-# "gzip", see D104.
-ureq = { version = "3.5.0", default-features = false, features = [
+# "gzip", see D104. "rustls-no-provider": the crypto is `dedens_net::tls::ring_provider`, D60; ureq's "rustls" is aws-lc-rs.
+ureq = { version = "3.6.0", default-features = false, features = [
   "platform-verifier",
-  "rustls",
+  "rustls-no-provider",
 ] }
 # D180: Verus's specifications and proofs in dedens-proto, built only by `just verus` (`cfg(verus_keep_ghost)`);
 # its pre-release version is the one of the Verus release pinned in the justfile.
