@@ -510,6 +510,11 @@ mod h3_frames {
     ) {
         const BUDGET: u64 = 4 << 20;
         const JUNK: u16 = 30_000;
+        // The server's count of bytes lacks the two Initials quinn does not count: the one before the Retry, which
+        // reaches no connection, and the first after it, which `handle_first_packet` counts in `path` only.
+        const UNCOUNTED: u64 = 2 * 1200;
+        // The old margin. A change in quinn's accounting fails on `UNCOUNTED`, not in this slack.
+        const SLACK: u64 = 1_000;
         let addr = server.addr;
         let passing = requests
             .send_request(post_head(addr))
@@ -521,8 +526,8 @@ mod h3_frames {
         while connection.stats().udp_tx.bytes + 2 * u64::from(JUNK) < BUDGET {
             post(requests, addr, &junk).await.expect("a response");
         }
-        // Under 2 * JUNK + 1 000 bytes: a body a DNS message's size could be, read whole.
-        let past = BUDGET - connection.stats().udp_tx.bytes + 1_000;
+        // Under 2 * JUNK + 3 400 bytes: a body a DNS message's size could be, read whole.
+        let past = BUDGET - connection.stats().udp_tx.bytes + UNCOUNTED + SLACK;
         let past = vec![0; usize::try_from(past).expect("a length")];
         post_body(passing, &past).await.expect("a response");
         server.event("HTTP/3 connection over its byte budget: GOAWAY");
