@@ -196,9 +196,10 @@ mod tests {
         }
     }
 
-    /// Cloudflare's and Google's shares complete (the secret is unknown: the shares answered OpenSSL's keys).
+    /// Cloudflare's and Google's shares are read: of the right length, a secret of 64 bytes comes out (it is not
+    /// checked: the shares answered OpenSSL's keys, and implicit rejection completes any 1120-byte ciphertext).
     #[test]
-    fn captured_server_shares_complete() {
+    fn captured_server_shares_are_read() {
         for share in captured("server") {
             let client = X25519MLKEM768.start().expect("a client half");
             let secret = client.complete(&share).expect("a secret");

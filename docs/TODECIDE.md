@@ -123,6 +123,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   `serde-saphyr` gives is the stage's. Default: as is, the message names the field (``unknown field `hints` ``); read
   `type` first (a `Deserialize` of our own, or a struct for each type chosen by it) when configurations of many
   stages make the line the way to the mistake.
+- The QUIC handshake deadline (D47, D238) and a garbage CRYPTO stream through `Choosing` have no end-to-end test: the
+  first needs a client passing Retry that trickles packets for `TCP_IDLE`, past the idle timer's reach, the second a
+  hand-made Initial; and no non-rustls QUIC client (ngtcp2's `kdig +quic`, `curl --http3`) is in `just tls-interop`.
+  Default: as is; add them with a QUIC test client of our own that sends what it is told.
 
 ## Cache
 

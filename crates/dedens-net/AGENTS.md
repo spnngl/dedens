@@ -15,4 +15,5 @@ compio. Measure a transport change with `just bench-dnsperf <base> forward` or `
   `NamedGroup::rank` (post-quantum, then P-384, then X25519 and P-256) whatever it says, so membership is its only
   knob. That is why a server holds two configurations, chosen per ClientHello (`tls/choice.rs`): serve TLS through
   `tls::acceptor`, `quic_server_config` or `h3_server_config`, never one `ServerConfig` of `provider()`, or it takes
-  the hybrid from a client that lists X25519.
+  the hybrid from a client that lists X25519. At a quinn-proto bump, look for `crypto::Session` methods with a
+  default: `Choosing` must forward each, or a defaulted one answers the default, not the chosen session.

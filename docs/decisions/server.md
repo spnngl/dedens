@@ -93,7 +93,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   The client response timer of D45 runs only when the cache keeps expired data for the query
   (`Lookup::Expired`). A cache hit allocates nothing (`benches/server.rs`). The exchange checks a response with
   `Query::read`, and the pipeline decodes it once.
-- D47 (amends D42; amended by D64, D90, D91, D113, D186) `dedensd` limits, per thread (RFC 7766 §10, D42 had none): 1024 upstream queries in flight (past them a
+- D47 (amends D42; amended by D64, D90, D91, D113, D186, D238) `dedensd` limits, per thread (RFC 7766 §10, D42 had none): 1024 upstream queries in flight (past them a
   UDP query is dropped, a TCP one answered SERVFAIL), 256 TCP connections (past them a new one is closed at once);
   per connection, 64 queries in flight (reading waits; a bounded channel is the semaphore), 128 KiB of queued
   replies (reading waits), and 10 s for each write of the queued replies (a client that stops reading loses its
@@ -101,8 +101,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   Initial from an address not yet validated is answered with a Retry (RFC 9000 §8.1.2) and takes no connection
   slot, so forged sources cannot fill them; always on, at the cost of a round trip for a first connection (a
   client holding a token from an earlier one skips it). A QUIC connection (DoQ, HTTP/3) is a TCP one in these
-  limits: no new stream within the idle time, none being answered, ends it, pings or not (the idle time counted as
-  D84 says), and a reply not written within the write time is given up with its stream reset: a client granting
+  limits: its handshake ends within the idle time in all, as DoT's (the QUIC idle timer alone let a client trickle its
+  ClientHello, D238), no new stream within the idle time, none being answered, ends it, pings or not (the idle time
+  counted as D84 says), and a reply not written within the write time is given up with its stream reset: a client granting
   no flow control credit keeps the connection and its slot for the write time and then the idle time at most. No per-address cap, for TCP either. Constants for now; configuration with need. Client
   allow and block lists come later (`docs/TODECIDE.md`); per-address caps are the deployment's (D90; UDP is limited per network by D113).
 - D48 (amends D42; amended by D123) Several tasks answer on each UDP socket of a thread, so a receive does not wait while one

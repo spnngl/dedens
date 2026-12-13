@@ -54,7 +54,7 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D44 [server](server.md) (amended by D64-D66, D84, D91, D113, D115, D116, D122): `dedensd` configuration: one YAML file
 - D45 [server](server.md) (amended by D77, D115): upstream timeout and the client response timer (RFC 8767)
 - D46 [server](server.md) (amended by D121): a query without RD gets fresh cached data or REFUSED, never goes upstream
-- D47 [server](server.md) (amended by D64, D90, D91, D113, D186): `dedensd` limits per thread: upstream queries, TCP connections
+- D47 [server](server.md) (amended by D64, D90, D91, D113, D186, D238): `dedensd` limits per thread: upstream queries, TCP connections
 - D48 [server](server.md) (amended by D123): tasks answering each UDP socket of a thread: one since D123
 - D49 [server](server.md): UDP queries land in per-thread buffer pools, multishot on Linux, up to 4096 bytes read whole
 - D50 [server](server.md) (amended by D108): upstream UDP queries share a fixed socket pool per server and one receive buffer
@@ -238,4 +238,4 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D235 [server](server.md): the NSEC3 salt has no bound of its own, only 150 iterations: 255 octets multiply a denial's blocks by at most 5, 60 µs at both bounds, no server or validator refuses it; the random-subdomain flood is RRL's (D113)
 - D236 [server](server.md): the UDP replies queued while no send is in flight go out by one `sendmmsg` on Linux, a lone reply by `sendto`: the kernel's cycles a query 9 % fewer at the common rate
 - D237 [server](server.md): the bisections keep `memcmp` on musl and the second bisection: a word-wise key compare with a parent walk saves about 0.2 µs a query, under the 0.3 gate, and slows a splice 15 to 25 %
-- D238 [transports](transports.md): X25519MLKEM768 in every TLS session: rustls' ring provider rebuilt from its public parts with the hybrid group (`ml-kem`, ring's X25519), offered first with an X25519 share, without P-384; `dedensd` chooses per ClientHello between two configurations, taking the hybrid only from a client listing no X25519
+- D238 [transports](transports.md): every TLS client offers X25519MLKEM768: rustls' ring provider rebuilt from its public parts with the hybrid group (`ml-kem`, ring's X25519), offered first with an X25519 share, without P-384; `dedensd` chooses per ClientHello between two configurations, taking the hybrid only from a client listing no X25519; a QUIC handshake ends within the idle time in all

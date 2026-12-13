@@ -1036,11 +1036,11 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   kernel time is the socket's own work, which a syscall does not cut, and the bar to keep the change was 10%
   fewer kernel instructions with the CPU past the noise. Left: fewer sockets, which D190 rejects (a kept port
   is known to whoever saw a query through it).
-- D238 (amends D60) Every TLS session, client and server, has the post-quantum hybrid X25519MLKEM768
-  (draft-ietf-tls-ecdhe-mlkem-05, group `0x11EC`). `dedens_net::tls::provider` is rustls' ring provider, which
-  rustls 0.23.48 deprecates for want of it, rebuilt from its public parts: ring's cipher suites, randomness and key
-  loading, and rustls-webpki's ring signature algorithms, the list rustls keeps private (a test compares it with
-  the deprecated provider's, the one call left). `tls::X25519MLKEM768` follows the draft's §4: ML-KEM-768 of the
+- D238 (amends D47, D60) Every TLS client offers the post-quantum hybrid X25519MLKEM768
+  (draft-ietf-tls-ecdhe-mlkem-05, group `0x11EC`); `dedensd` takes it only from a client listing no X25519.
+  `dedens_net::tls::provider` is rustls' ring provider, which rustls 0.23.48 deprecates for want of it, rebuilt
+  from its public parts: ring's cipher suites, randomness and key loading, and rustls-webpki's ring signature
+  algorithms, the list rustls keeps private (a test compares it with the deprecated provider's, the one call left). `tls::X25519MLKEM768` follows the draft's §4: ML-KEM-768 of the
   `ml-kem` crate (D101's version, with `alloc` so the key is built in its box, its randomness drawn from the
   provider), X25519 rustls' ring group, a share of a wrong length, an encapsulation key failing FIPS 203's check
   or an all-zero X25519 secret refused; a tampered ciphertext gives another secret (implicit rejection). Our
@@ -1048,15 +1048,22 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - A client offers the hybrid, X25519, P-256, and sends shares of the first two with one X25519 key, as rustls
     does for aws-lc-rs. A server of X25519 costs no retry; one of P-256 alone asks for its share (RFC 8446
     §4.1.4). P-384 is gone: a rustls server ranks it above X25519, so offering it made a server of rustls' former
-    ring groups ask for it. D60's order put P-384 first.
+    ring groups ask for it. D60's order put P-384 first. A server of P-384 alone (a CNSA-style configuration)
+    now fails with the `dedens` client.
   - A rustls server takes, of the groups both sides have, the lowest `NamedGroup::rank` (post-quantum 0, P-384 1,
-    X25519 and P-256 2), ties in the client's order (rustls 0.23.48 `server/hs.rs` `choose_suite_and_kx_group`,
+    X25519 and P-256 2), ties in the client's order (rustls 0.23.49 `server/hs.rs` `choose_suite_and_kx_group`,
     `msgs/enums.rs`); its provider's order is never read. So each `dedensd` listener, DoT, DoQ and DoH/3, has two
     configurations built by one function (the certificate, sessions stored and ticket keys shared, so a session
     resumes in either), one of X25519 and P-256, one with the hybrid too, and per ClientHello (`tls::choice`)
-    takes the first for a client listing X25519, the second otherwise: the hybrid only from a client that cannot do without it. Over TCP rustls' `Acceptor` reads
-    the ClientHello first; over QUIC a session of the classical configuration holds the CRYPTO frames back until
-    the same acceptor has the whole ClientHello, then starts the chosen session (quinn has no hook).
+    takes the first for a client listing X25519, the second otherwise: the hybrid only from a client that cannot
+    do without it. Over TCP rustls' `Acceptor` reads the ClientHello first; over QUIC a session of the classical
+    configuration holds the CRYPTO frames back until the same acceptor has the whole ClientHello (at most
+    `MAX_HELLO`, 64 KiB, past which it is the classical session's to refuse), then starts the chosen session
+    (quinn has no hook). rustls shows the groups, not the shares: a client listing X25519 without its share is
+    asked for it, one round trip more (a parser of our own would avoid it).
+  - The wrapper holds a QUIC connection's ClientHello twice (the CRYPTO bytes and rustls' buffer), so a QUIC
+    handshake is bounded in time as DoT's is (D47): `TCP_IDLE` in all, the slot dropped on expiry. The QUIC idle
+    timer alone, reset by each packet, let a client that passed Retry trickle its ClientHello.
   - Rejected: one configuration with the hybrid (the hybrid from every client listing it, whose cost falls on
     `dedensd`); a parser of our own for QUIC's ClientHello (rustls reads it); `rustls-post-quantum` and aws-lc-rs
     (D60); ML-KEM of our own.
@@ -1066,7 +1073,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     (`just tls-capture`), the seeds of the fuzz targets `tls_key_share` and `tls_client_hello`.
   - Cost (`docs/benchmarks.md`, bench machine): the server's half of an exchange 82 µs against X25519's 60, a
     handshake in memory 0.12 ms more (6 %); the choice nothing measurable over TCP, a second reading of the
-    ClientHello over QUIC (16 to 61 µs). The client pays the ML-KEM key whatever the server takes. Bytes: 1.2 KB
+    ClientHello over QUIC (24 to 61 µs). The client pays the ML-KEM key whatever the server takes. Bytes: 1.2 KB
     more in the ClientHello, which spans two TCP segments and two QUIC Initials (a middlebox expecting one may
     break it, which browsers have braved since 2024; `dedensd`'s list downloads and `dedens`' RDAP send it to any
     host), 1.1 KB more in a hybrid ServerHello.

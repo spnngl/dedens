@@ -17,7 +17,7 @@ use compio::quic::{
 };
 use compio::runtime::JoinHandle;
 use dedens_net::http3::H3_NO_ERROR;
-use dedens_net::io::Compio;
+use dedens_net::io::{Compio, Io as _};
 use dedens_net::quic::{
     DOQ_NO_ERROR, DOQ_PROTOCOL_ERROR, QuicError, RECEIVE_WINDOW, STREAM_RECEIVE_WINDOW,
     read_message as read_stream,
@@ -156,15 +156,19 @@ async fn quic(endpoint: Endpoint, service: Rc<Service>, listener: Listener, thre
         // The task of each stream holds it too: the connection counts until the last one ends.
         let slot = Rc::new(slot);
         origin.clone().spawn(&Compio, async move {
-            match connecting.await {
-                Ok(connection) => match &*service {
+            // Within `TCP_IDLE` in all, as DoT's (D47): the idle timer alone, reset by each packet, would let a
+            // client trickle its ClientHello and hold the slot.
+            let deadline = thread.io.now() + TCP_IDLE;
+            match thread.io.timeout_at(deadline, connecting).await {
+                Ok(Ok(connection)) => match &*service {
                     Service::Quic => streams(&connection, &origin, &thread, &slot).await,
                     Service::Https(path) => {
                         let budget = thread.h3.register(connection.clone(), &origin);
                         requests(connection, path, &origin, &thread, &budget, &slot).await;
                     }
                 },
-                Err(error) => tracing::debug!(%peer, %error, "QUIC handshake failed"),
+                Ok(Err(error)) => tracing::debug!(%peer, %error, "QUIC handshake failed"),
+                Err(_) => tracing::debug!(%peer, "QUIC handshake timed out"),
             }
             drop(slot);
         });
