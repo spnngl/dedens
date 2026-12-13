@@ -384,7 +384,8 @@ fn transfer(data: &[u8], key: Option<&Key>) {
 
 /// Arbitrary bytes as key shares of X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem-05 §4, D238), a client's to the
 /// server side and a server's to the client side, as they are and laid by XOR over real shares, so that the checks past
-/// the length are reached: no panic, and a real share left whole gives both sides the same secret.
+/// the length are reached: no panic, and both sides get the same secret when neither share was altered. A client share
+/// altered where no check looks (its rho seed or X25519 key) is accepted and gives the server another secret.
 ///
 /// # Panics
 ///
@@ -393,18 +394,19 @@ pub fn tls_key_share(data: &[u8]) {
     let _ = X25519MLKEM768.start_and_complete(data);
     let client = X25519MLKEM768.start().expect("a key pair");
     let (share, changed) = xor(client.pub_key(), data);
-    let server = match X25519MLKEM768.start_and_complete(&share) {
-        Ok(server) => server,
+    let (server, altered) = match X25519MLKEM768.start_and_complete(&share) {
+        Ok(server) => (server, changed),
         Err(error) => {
             assert!(changed, "a real client share refused: {error}");
-            X25519MLKEM768
+            let server = X25519MLKEM768
                 .start_and_complete(client.pub_key())
-                .expect("a real client share")
+                .expect("a real client share");
+            (server, false)
         }
     };
     let (share, changed) = xor(&server.pub_key, data);
     let secret = client.complete(&share);
-    if !changed {
+    if !altered && !changed {
         let secret = secret.expect("a real server share");
         assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
     }
@@ -437,4 +439,16 @@ fn frames(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
         data = &rest[message.len()..];
         Some(message)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The first input libFuzzer found against the harness: one byte set past the server share's 1120, in the
+    /// client's X25519 key, which the server accepts and so derives another secret from.
+    #[test]
+    fn a_client_share_altered_past_the_server_shares_length_is_no_crash() {
+        let mut data = [0; 1216];
+        data[1200] = 1;
+        super::tls_key_share(&data);
+    }
 }
