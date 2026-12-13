@@ -129,7 +129,7 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D120 [server](server.md): lists parsed once, kept across reloads
 - D121 [server](server.md): a panic ends one task; a runtime panic ends the process
 - D122 [server](server.md) (amended by D128, D211, D215, D216): `dedensd` drops root once its sockets are bound
-- D123 [server](server.md): UDP replies sent at once when none is in flight, else queued for one sender per socket
+- D123 [server](server.md) (amended by D236): UDP replies sent at once when none is in flight, else queued for one sender per socket
 - D124 [server](server.md): the cache keeps a response between `min_ttl` and `max_ttl`
 - D125 [wire format](wire-format.md): every typed RDATA fits 65535 bytes by construction
 - D126 [scope](scope.md) (amended by D127, D128): `dedens-roots`: root hints and TLD list bundled, fresh copies read into the same types; TLD DS are hints
@@ -236,4 +236,5 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D233 [transports](transports.md): the recurse transport's sockets stay on `io_uring`: made by syscalls, the kernel's instructions a miss +0.7%, the CPU within the A/B's noise
 - D234 [performance and safety](performance-and-safety.md): a saturation run void for `rcodes` is run again 10% under its right answers a second, twice at most, as one void for loss is: `recurse-dnssec` of `dedensd` has a saturation row, the validation allowance's rate
 - D235 [server](server.md): the NSEC3 salt has no bound of its own, only 150 iterations: 255 octets multiply a denial's blocks by at most 5, 60 µs at both bounds, no server or validator refuses it; the random-subdomain flood is RRL's (D113)
+- D236 [server](server.md): the UDP replies queued while no send is in flight go out by one `sendmmsg` on Linux, a lone reply by `sendto`: the kernel's cycles a query 9 % fewer at the common rate
 - D237 [server](server.md): the bisections keep `memcmp` on musl and the second bisection: a word-wise key compare with a parent walk saves about 0.2 µs a query, under the 0.3 gate, and slows a splice 15 to 25 %

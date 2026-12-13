@@ -3459,6 +3459,55 @@ The pair runs 1 361 fewer user instructions a query (7.8 %, against 0.2 % betwee
 user cycles of about 55 000: 1.5 %, 0.22 µs of the 14.6. The cgroup's 0.16 µs is within its A/A (0.09 apart,
 ranges 0.33 wide). Three quarters of the cycles are the kernel's. Under the gate, as the ceiling said: dropped.
 
+### Batched UDP sends (D236)
+
+D123 sends a reply by one `sendto` while no send is in flight, and the replies `send_replies` finds queued when it
+wakes one `sendto` each. How many it finds, counted by a temporary trace (a histogram a second, not merged) in
+`authoritative` on the bench machine, `dedensd` alone on core 0, dnsperf on cores 1 to 3 with the harness's corpus:
+
+| Rate | Wake-ups a second | Replies a wake-up, median | Most frequent |
+|---|---|---|---|
+| 42 000 q/s, the common rate | about 10 000 | 3 | 2 (2 200 a second), 3 (1 900), 1 and 4 (1 500 each) |
+| Saturation, about 70 000 q/s | about 1 300 to 1 600 | 64, the queue's bound | 64 (1 000 to 1 400), none (250) |
+
+A median of 2 or more was the gate to batch. The batch: those replies go out by one `sendmmsg` on Linux, a lone one
+keeps its `sendto`. The build measured is a local commit on `main` `47782b4c`; the merged code, on `959c4b79`, differs
+from it by a lock-file update and by the guard of `send_at_once` against a count of 0 (a `count > 0` then, the clamp
+now): neither changes what a `sendmmsg` that sends at least one does. Counted like D237 (`perf stat` over 17 s of 20, the cgroup's
+`cpu.stat` over all), `main`, the batch and `main` again (A') in turn, three rounds, a query's medians (ranges):
+
+| Count a query | `main` | Batch | A' (`main`) |
+|---|---|---|---|
+| 42 000 q/s: system calls | 1.0 `sendto`, 0.23 `io_uring_enter` | 0.23 `sendmmsg`, 0.06 `sendto`, 0.28 `io_uring_enter` | 1.0 `sendto`, 0.25 `io_uring_enter` |
+| 42 000 q/s: instructions, user | 17 273 | 17 773 | 17 292 |
+| 42 000 q/s: cycles, user | 13 976 | 13 854 | 13 664 |
+| 42 000 q/s: cycles, kernel | 38 349 | 34 864 | 37 755 |
+| 42 000 q/s: CPU µs, the cgroup's (system) | 11.84 (11.55-11.86) (9.50) | 11.48 (11.24-11.53) (9.18) | 11.74 (11.36-11.91) (9.45) |
+| Saturation: q/s | 71 625 | 72 755 | 69 429 |
+| Saturation: CPU µs (system) | 8.73 (6.45) | 8.33 (6.10) | 8.70 (6.58) |
+
+The batch runs 9 % fewer kernel cycles a query at the common rate and 0.36 µs less CPU, lower than both `main`s in
+each round, against 0.10 between `main` and A'; it adds 500 user instructions (the message headers), within the
+user cycles' noise. At saturation a `sendmmsg` carries 64 replies (0.015 a query). The saturation row is within
+noise: 71.6k → 72.8k, 1.6 %, against 69.4k for A', 3 % below `main`.
+
+End to end, `just bench-compare authoritative 1`, `main` and the batch alternating
+(`2026-12-13T050502Z-authoritative.json` to `061642Z`), thousands of answers a second:
+
+| Run (load at start) | Knot | `dedensd` | `dedensd` / Knot | `dedensd`'s CPU µs at the common rate (user) |
+|---|---|---|---|---|
+| `main` (2.8) | 97.4 | 83.7 (82.6-88.4) | 0.86 | 11.58 (2.65) |
+| batch (2.8) | 101.1 | 86.9 (86.0-86.9) | 0.86 | 11.19 (2.82) |
+| `main` (2.5) | 97.0 | 80.2 (78.3-82.8) | 0.83 | 12.10 (2.85) |
+| batch (2.8) | 98.8 | 87.9 (81.2-97.9) | 0.89 | 11.12 (2.74) |
+| `main` (2.0) | 100.9 | 84.1 (78.3-91.0) | 0.83 | 11.38 (2.70) |
+| batch (1.9) | 105.1 | 86.4 (83.4-89.0) | 0.82 | 11.60 (2.98) |
+
+The harness does not resolve the change. Knot rose 3.8 % between the same runs (97.4 → 101.1 in median), as
+`dedensd` did (83.7 → 86.9 in median); the ratios to Knot, 0.83-0.86 → 0.82-0.89, overlap, the first pair equal,
+within the harness's A/A noise (1.10). The CPU at the common rate, 11.58 → 11.19 in median, follows each run's own
+saturation, so the host moves it the same way. Kept (D236) on the pinned count alone.
+
 ## Kubernetes zone build (D225)
 
 `crates/dedens-bench/benches/kubernetes.rs`: mirrors of 10 000 and 50 000 Services made of step 01's captured
