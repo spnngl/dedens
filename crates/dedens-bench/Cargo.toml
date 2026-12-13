@@ -16,6 +16,8 @@ metrics = ["dedens-cache/metrics"]
 recorder = ["metrics", "dep:metrics-util"]
 
 [dependencies]
+# The rustls of `benches/tls.rs`, which compio builds.
+compio.workspace = true
 dedens-cache.workspace = true
 # The exchange of `benches/dnscrypt.rs`.
 dedens-dnscrypt.workspace = true
@@ -46,8 +48,12 @@ rand_core.workspace = true
 
 [dev-dependencies]
 # The shared test data (D161); `recursion`, the captured resolutions of `benches/scrub.rs`; `kubernetes`, the API
-# objects of `benches/kubernetes.rs`.
-dedens-testkit = { workspace = true, features = ["recursion", "kubernetes"] }
+# objects of `benches/kubernetes.rs`; `certificates`, the server of `benches/tls.rs`.
+dedens-testkit = { workspace = true, features = [
+  "recursion",
+  "kubernetes",
+  "certificates",
+] }
 dedens-tsig.workspace = true
 # The loading of the zone of `benches/zone.rs`.
 dedens-zone.workspace = true
@@ -123,9 +129,14 @@ harness = false
 name = "kubernetes"
 harness = false
 
+[[bench]]
+name = "tls"
+harness = false
+
 # D143: the benches' dependencies stay regular ones, so cargo-deny checks them (D14).
 [package.metadata.cargo-shear]
 ignored = [
+  "compio",
   "dedens-cache",
   "dedens-dnscrypt",
   "dedens-dnssec",

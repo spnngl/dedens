@@ -1274,6 +1274,34 @@ full query 1220 and a resumed one 424. `dedensd` bounds the decapsulations with 
 (a pipeline stage, after the opening): 250 a second for a client network, 2500 for all, 2.5 % and 25 % of a core at 101 µs
 (D101; the global one is a bound, no measure).
 
+## TLS key exchange (D238)
+
+`benches/tls.rs`: one exchange in each group (the client's key pair, the server's share and secret, the client's
+secret), and a TLS 1.3 handshake in memory between a client and a server of `dedens_net::tls::provider`, the
+testkit's ECDSA P-256 certificate checked, no resumption. "Before" is D60's client order (P-384 first, which a
+rustls server takes); after is D238's. Apple M5, `--sample-count 300`, medians, **one run on a loaded machine**
+(load average 20 to 32 on ten cores): an order of magnitude, not a ranking.
+
+| Exchange | Median |
+|---|---|
+| X25519 | 47.3 µs |
+| P-256 | 60.7 µs |
+| P-384 | 826.5 µs |
+| X25519MLKEM768 | 71.2 µs |
+
+| Handshake, client offering | Group taken | Median |
+|---|---|---|
+| P-384, X25519, P-256 (before) | P-384 | 1.724 ms |
+| X25519 alone | X25519 | 1.015 ms |
+| X25519MLKEM768, X25519, P-256, P-384 (after) | X25519MLKEM768 | 1.043 ms |
+| X25519MLKEM768 alone | X25519MLKEM768 | 1.041 ms |
+
+The hybrid costs 24 µs more than X25519 per exchange, both sides together, within the handshake's noise; the
+X25519 share beside it costs nothing measurable. Against D60's order the handshake is 0.7 ms cheaper: a rustls
+server ranks P-384 above X25519, and ring's P-384 is ten times X25519. The rest of a handshake is the certificate
+and the transcript, the same for every group. Bytes: the client's shares grow from 32 to 1248 (1216 and 32), the
+server's from 32 to 1120.
+
 ## DNSCrypt in `dedensd` (D99)
 
 Queries per second over UDP on loopback, one `dedensd` thread (macOS has no `SO_REUSEPORT` spreading, so `threads: 1`), a

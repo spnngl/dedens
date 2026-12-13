@@ -1052,3 +1052,6 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     P-384, then the client's order (`NamedGroup::rank`). `dedensd` takes the hybrid from any client offering it.
     Rejected: a server preferring X25519 (no hook in rustls; a config chosen per ClientHello by rustls'
     `Acceptor` has no QUIC counterpart in quinn); `rustls-post-quantum` and aws-lc-rs (D60); ML-KEM of our own.
+  - Cost (`docs/benchmarks.md`): 24 µs more than X25519 per exchange, nothing measurable in a handshake, 0.7 ms
+    less than D60's P-384; 1.2 KB more in the ClientHello, 1.1 KB in the ServerHello. The fuzz target
+    `tls_key_share` reads the shares of both sides.
