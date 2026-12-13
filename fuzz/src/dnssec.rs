@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use dedens_dnssec::crypto::{self, Budget};
 use dedens_dnssec::denial::{self, MaxIterations};
 use dedens_dnssec::rrsig::{self, Key, RrSet, Signature};
-use dedens_dnssec::{Limits, Next, Rollover, RootAnchors, TrustAnchors, Validator, Verdict};
+use dedens_dnssec::{
+    KeyState, Limits, Next, Rollover, RootAnchors, TrustAnchors, Validator, Verdict,
+};
 use dedens_proto::rdata::RData;
 use dedens_proto::{
     DigestType, Message, Name, Nsec3HashAlgorithm, Question, Record, RecordType, SecAlgorithm, Ttl,
@@ -340,8 +342,9 @@ pub fn parse_root_anchors(data: &[u8]) {
 }
 
 /// The state of a root key rollover followed by RFC 5011, as `dedensd` keeps it (D200), from outside: a state that
-/// reads trusts a key, agrees with the anchors it makes, and reads back as written. A truncated or corrupted state
-/// file is refused, and `dedensd` starts from the downloaded anchors instead.
+/// reads trusts a key and agrees with the anchors it makes, or trusts none and holds a key revoked (kept so that a
+/// stale anchor never trusts it again), and reads back as written. A truncated or corrupted state file is refused,
+/// and `dedensd` starts from the downloaded anchors instead.
 ///
 /// # Panics
 ///
@@ -353,11 +356,16 @@ pub fn parse_5011_state(data: &[u8]) {
     let Ok(rollover) = Rollover::read(text) else {
         return;
     };
-    let anchors = rollover.anchors().expect("a state that reads trusts a key");
-    assert!(
-        rollover.agrees(&anchors),
-        "a state disagrees with its anchors"
-    );
+    match rollover.anchors() {
+        Some(anchors) => assert!(
+            rollover.agrees(&anchors),
+            "a state disagrees with its anchors"
+        ),
+        None => assert!(
+            (rollover.keys()).any(|(_, state)| matches!(state, KeyState::Revoked { .. })),
+            "a state that reads trusts a key or holds one revoked"
+        ),
+    }
     assert_eq!(
         Rollover::read(&rollover.to_string()).as_ref(),
         Ok(&rollover),
@@ -500,4 +508,14 @@ fn validate_once(
         }
     }
     unreachable!("a validation asks at most the limit, then ends");
+}
+
+#[cfg(test)]
+mod tests {
+    /// The crash of three nightly runs, 2026-12-10 to 2026-12-13, minimized: a state of one key, revoked, which
+    /// reads (kept for its tombstone, D200) and trusts no key.
+    #[test]
+    fn a_state_of_a_revoked_key_alone_is_no_crash() {
+        super::parse_5011_state(b"dedens rfc5011 1\nrevoked 1 7 3 8 AwEA\nend\n");
+    }
 }
