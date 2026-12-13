@@ -1277,30 +1277,39 @@ full query 1220 and a resumed one 424. `dedensd` bounds the decapsulations with 
 ## TLS key exchange (D238)
 
 `benches/tls.rs`: one exchange in each group (the client's key pair, the server's share and secret, the client's
-secret), and a TLS 1.3 handshake in memory between a client and a server of `dedens_net::tls::provider`, the
-testkit's ECDSA P-256 certificate checked, no resumption. "Before" is D60's client order (P-384 first, which a
-rustls server takes); after is D238's. Apple M5, `--sample-count 300`, medians, **one run on a loaded machine**
-(load average 20 to 32 on ten cores): an order of magnitude, not a ranking.
+secret); the server's half alone (`start_and_complete`, what `dedensd` computes per connection); a TLS 1.3
+handshake in memory between a client and a server, the testkit's ECDSA P-256 certificate checked, no resumption,
+the server of one configuration with the hybrid, or of `dedensd`'s two chosen per ClientHello by rustls'
+`Acceptor` as over TCP; and `client_hello_read`, what QUIC adds to that choice: a second reading of a captured
+ClientHello (OpenSSL's, `testdata/tls/`) by `HelloReader`.
 
-| Exchange | Median |
-|---|---|
-| X25519 | 47.3 µs |
-| P-256 | 60.7 µs |
-| P-384 | 826.5 µs |
-| X25519MLKEM768 | 71.2 µs |
+[The bench machine](#the-run-of-record-the-bench-machine-step-00-of-the-speed-up), 2026-12-13, in a
+`rust:1.100.1-alpine` container on cores 1-3 (`sudo podman --cpuset-cpus 1-3`), load 1.6 before each round,
+`--sample-count 200`, three rounds: medians of each round, then the lowest sample of the three.
 
-| Handshake, client offering | Group taken | Median |
-|---|---|---|
-| P-384, X25519, P-256 (before) | P-384 | 1.724 ms |
-| X25519 alone | X25519 | 1.015 ms |
-| X25519MLKEM768, X25519, P-256, P-384 (after) | X25519MLKEM768 | 1.043 ms |
-| X25519MLKEM768 alone | X25519MLKEM768 | 1.041 ms |
+| Bench | Round 1 | Round 2 | Round 3 | Lowest |
+|---|---|---|---|---|
+| Exchange X25519 | 121.2 µs | 120.5 µs | 120.5 µs | |
+| Exchange P-256 | 119.9 µs | 112.2 µs | 112.7 µs | |
+| Exchange X25519MLKEM768 | 181.4 µs | 177.7 µs | 181.0 µs | |
+| Server's half, X25519 | 60.16 µs | 60.16 µs | 60.15 µs | |
+| Server's half, X25519MLKEM768 | 81.86 µs | 81.96 µs | 81.82 µs | |
+| Handshake, X25519 alone | 2.121 ms | 2.109 ms | 2.099 ms | 2.066 ms |
+| Handshake, hybrid, X25519, P-256: hybrid taken | 2.237 ms | 2.216 ms | 2.245 ms | 2.169 ms |
+| Handshake, hybrid alone | 2.226 ms | 2.214 ms | 2.246 ms | |
+| Chosen, X25519 alone | 2.118 ms | 2.103 ms | 2.108 ms | |
+| Chosen, hybrid, X25519, P-256: X25519 taken | 2.166 ms | 2.162 ms | 2.161 ms | |
+| Chosen, hybrid alone | 2.233 ms | 2.227 ms | 2.228 ms | |
+| ClientHello read again (QUIC) | 61.2 µs | 24.12 µs | 60.59 µs | 16.05 µs |
 
-The hybrid costs 24 µs more than X25519 per exchange, both sides together, within the handshake's noise; the
-X25519 share beside it costs nothing measurable. Against D60's order the handshake is 0.7 ms cheaper: a rustls
-server ranks P-384 above X25519, and ring's P-384 is ten times X25519. The rest of a handshake is the certificate
-and the transcript, the same for every group. Bytes: the client's shares grow from 32 to 1248 (1216 and 32), the
-server's from 32 to 1120.
+The hybrid costs the server 22 µs more than X25519 (1.36 times) and a handshake 0.12 ms more (6 %), the same in
+every round and in the lowest samples. The choice costs nothing measurable over TCP (chosen X25519 against X25519
+alone); a client of D238 still pays its ML-KEM key, 0.05 ms, when the server takes X25519. Over QUIC the choice
+reads the ClientHello once more, 16 to 61 µs (the rounds disagree, the samples of each are
+bimodal), 1 to 3 % of a handshake. The rest of a handshake is the certificate and the transcript, the same for every group. Not
+measured: the network. Bytes: the client's shares grow from 32 to 1248 (1216 and 32), so its ClientHello spans two
+TCP segments and two QUIC Initials; a hybrid server's share from 32 to 1120. P-384, which D60's order put first
+and D238 dropped, was ten times X25519 on Apple M5.
 
 ## DNSCrypt in `dedensd` (D99)
 
