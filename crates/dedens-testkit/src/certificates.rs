@@ -1,11 +1,13 @@
 //! Certificates made for the TLS, QUIC and HTTPS tests, none checked in (D60).
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use compio::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use compio::rustls::{ServerConfig, SupportedProtocolVersion};
 use dedens_net::client::Server;
-use dedens_net::tls::ring_provider;
+use dedens_net::tls::provider;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 
 /// The name the server's certificate holds, with 127.0.0.1.
@@ -39,7 +41,22 @@ impl Certificates {
         versions: &[&'static SupportedProtocolVersion],
         alpn: &[u8],
     ) -> ServerConfig {
-        let mut config = ServerConfig::builder_with_provider(ring_provider())
+        self.config_with(provider(), versions, alpn)
+    }
+
+    /// [`Certificates::config`] on `provider`, a server of other key exchange groups.
+    ///
+    /// # Panics
+    ///
+    /// When rustls refuses the versions or the certificate.
+    #[must_use]
+    pub fn config_with(
+        &self,
+        provider: Arc<CryptoProvider>,
+        versions: &[&'static SupportedProtocolVersion],
+        alpn: &[u8],
+    ) -> ServerConfig {
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .expect("TLS versions")
             .with_no_client_auth()
@@ -74,6 +91,15 @@ pub fn certificates() -> Certificates {
         server_pem: server.pem(),
         key_pem: key.serialize_pem(),
     }
+}
+
+/// The tree's provider (D238) with the key exchange groups `groups` alone, in that order.
+#[must_use]
+pub fn offering(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..CryptoProvider::clone(&provider())
+    })
 }
 
 /// The server at `addr`, its certificate to hold `name`.

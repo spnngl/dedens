@@ -1,16 +1,23 @@
-//! DNS over TLS (RFC 7858), the strict privacy profile (RFC 8310 §6.6) and padding (RFC 8467 §4.1), against a
-//! loopback TLS server with certificates made for the test.
+//! DNS over TLS (RFC 7858), the strict privacy profile (RFC 8310 §6.6), padding (RFC 8467 §4.1) and the key
+//! exchange groups offered (draft-ietf-tls-ecdhe-mlkem-05, D238), against a loopback TLS server with certificates
+//! made for the test.
 
 use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use compio::BufResult;
 use compio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use compio::rustls::DEFAULT_VERSIONS;
+use compio::rustls::crypto::SupportedKxGroup;
+use compio::rustls::crypto::ring::kx_group;
 use compio::rustls::pki_types::ServerName;
+use compio::rustls::{
+    ClientConfig, ClientConnection, DEFAULT_VERSIONS, HandshakeKind, NamedGroup, ServerConnection,
+    StreamOwned,
+};
 use compio::tls::TlsAcceptor;
 use dedens_net::client::{Client, ClientError, Server};
 use dedens_net::exchange::{Options, Response};
@@ -18,7 +25,7 @@ use dedens_net::tcp::{Link, TcpError, TcpPool, frame};
 use dedens_net::tls::{self, Presented, Trust};
 use dedens_proto::edns::EdnsOption;
 use dedens_proto::{Message, Transport};
-use dedens_testkit::certificates::{Certificates, NAME, certificates, named};
+use dedens_testkit::certificates::{Certificates, NAME, certificates, named, offering};
 
 use crate::util::loopback::{answer, listen};
 use crate::util::{query, sent, start, t0};
@@ -129,6 +136,63 @@ async fn a_server_known_by_its_address_is_verified_by_it() {
     let (addr, _) = tls_server(&certificates, 1).await;
     let client = Client::new().trusting(Trust::Roots(vec![certificates.ca]));
     ask(&client, Server::from(addr)).await.expect("a response");
+}
+
+/// A TLS server of the key exchange groups `groups` on a thread, for one connection and one query: the group and
+/// the kind of its handshake, sent once the query is answered.
+fn one_handshake(
+    certificates: &Certificates,
+    groups: &[&'static dyn SupportedKxGroup],
+) -> (SocketAddr, mpsc::Receiver<(NamedGroup, HandshakeKind)>) {
+    let config = Arc::new(certificates.config_with(offering(groups), DEFAULT_VERSIONS, b"dot"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (socket, _) = listener.accept().expect("a connection");
+        let connection = ServerConnection::new(config).expect("a TLS connection");
+        let mut tls = StreamOwned::new(connection, socket);
+        let mut length = [0; 2];
+        tls.read_exact(&mut length).expect("a length");
+        let mut query = vec![0; u16::from_be_bytes(length).into()];
+        tls.read_exact(&mut query).expect("a query");
+        let reply = frame(&answer(&query, Vec::new())).expect("framed");
+        tls.write_all(&reply).expect("an answer");
+        let group = tls.conn.negotiated_key_exchange_group().expect("a group");
+        let kind = tls.conn.handshake_kind().expect("a handshake");
+        sender.send((group.name(), kind)).expect("the test waits");
+    });
+    (addr, receiver)
+}
+
+/// D238: the client offers X25519MLKEM768 first with a share of X25519 beside it: a server of both takes the
+/// hybrid, one of X25519 alone answers without a retry, one of P-384 alone asks for its share (RFC 8446 §4.1.4).
+#[compio::test]
+async fn the_client_offers_the_hybrid_with_an_x25519_share() {
+    let certificates = certificates();
+    let cases: [(&[&'static dyn SupportedKxGroup], _, _); 3] = [
+        (
+            &[kx_group::X25519, tls::X25519MLKEM768],
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::Full,
+        ),
+        (&[kx_group::X25519], NamedGroup::X25519, HandshakeKind::Full),
+        (
+            &[kx_group::SECP384R1],
+            NamedGroup::secp384r1,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ];
+    for (groups, group, kind) in cases {
+        let (addr, handshake) = one_handshake(&certificates, groups);
+        let client = Client::new().trusting(Trust::Roots(vec![certificates.ca.clone()]));
+        ask(&client, named(addr, NAME)).await.expect("a response");
+        assert_eq!(
+            handshake.recv().expect("a handshake"),
+            (group, kind),
+            "{groups:?}"
+        );
+    }
 }
 
 /// RFC 8310 §6.6: in the strict profile, a server whose certificate does not hold the name is not queried.
@@ -290,4 +354,79 @@ async fn an_idle_connection_ends_with_close_notify() {
         .expect("an end")
         .expect("joined");
     assert_eq!(end, Ok(0));
+}
+
+/// Public servers of DNS over TLS and HTTPS, their address, port, name and protocol, and the group each took from
+/// our client on 2026-12-13.
+const LIVE: [(&str, &str, &[u8], NamedGroup); 6] = [
+    (
+        "1.1.1.1:853",
+        "cloudflare-dns.com",
+        b"dot",
+        NamedGroup::X25519MLKEM768,
+    ),
+    (
+        "1.1.1.1:443",
+        "cloudflare-dns.com",
+        b"h2",
+        NamedGroup::X25519MLKEM768,
+    ),
+    (
+        "8.8.8.8:853",
+        "dns.google",
+        b"dot",
+        NamedGroup::X25519MLKEM768,
+    ),
+    (
+        "8.8.8.8:443",
+        "dns.google",
+        b"h2",
+        NamedGroup::X25519MLKEM768,
+    ),
+    ("9.9.9.9:853", "dns.quad9.net", b"dot", NamedGroup::X25519),
+    (
+        "94.140.14.140:853",
+        "unfiltered.adguard-dns.com",
+        b"dot",
+        NamedGroup::X25519MLKEM768,
+    ),
+];
+
+/// D238: public servers take X25519MLKEM768 from our client, or X25519 from its second share without a retry, the
+/// system's trust store verifying them. Run by `just tls-live`.
+#[test]
+#[ignore = "asks public servers over the network: `just tls-live`"]
+fn live_servers_take_the_hybrid() {
+    let provider = tls::provider();
+    let mut seen = Vec::new();
+    for (addr, host, alpn, _) in LIVE {
+        let verifier =
+            rustls_platform_verifier::Verifier::new(Arc::clone(&provider)).expect("a verifier");
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let name = ServerName::try_from(host).expect("a server name");
+        let mut connection =
+            ClientConnection::new(Arc::new(config), name).expect("a TLS connection");
+        let mut socket = std::net::TcpStream::connect(addr).expect("connected");
+        while connection.is_handshaking() {
+            connection.complete_io(&mut socket).expect("a handshake");
+        }
+        let group = connection
+            .negotiated_key_exchange_group()
+            .expect("a group")
+            .name();
+        let kind = connection.handshake_kind().expect("a handshake");
+        println!("{addr} {host}: {group:?}, {kind:?}");
+        seen.push((group, kind));
+    }
+    let expected: Vec<_> = LIVE
+        .iter()
+        .map(|(.., group)| (*group, HandshakeKind::Full))
+        .collect();
+    assert_eq!(seen, expected);
 }
