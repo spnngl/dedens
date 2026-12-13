@@ -2492,7 +2492,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     interoperability need); `ring::hmac::verify` alone (it compares the whole tag: a truncated MAC needs the prefix
     compared in constant time); the system clock inside the crate (untestable, and the server owns its clock).
 
-- D206 (amends D204; amended by D209) The answer of a zone (`dedens-zone`, the authoritative phase): `Zone::answer(&Question) -> Answer`
+- D206 (amends D204; amended by D209, D237) The answer of a zone (`dedens-zone`, the authoritative phase): `Zone::answer(&Question) -> Answer`
   is RFC 1034 §4.3.2 as a loop over the name asked, with RFC 4592 wildcards, RFC 6672 DNAME and RFC 9471 glue, no
   DNSSEC record (D209 adds them from what the answer carries). The answer refers to the zone and copies nothing:
   a chain of links, then one end. A link is a CNAME followed or a DNAME with the CNAME synthesised from it (owner the
@@ -4282,3 +4282,18 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     warned); a bench of denials over chains of 10² to 10⁶ records (`docs/TODECIDE.md`): the lookup is a binary
     search, some 20 comparisons of 20-byte hashes at 10⁶, against a hash of 1 to 755 blocks; a simulator scenario
     of random names against RRL: the limit does not read the name, and `access.rs` tests it.
+- D237 (amends D206) The bisections keep comparing lookup keys with the slices' `Ord`, `memcmp`, on the musl binary
+  too, and the closest encloser of an absent name keeps its second bisection (D206's Algorithm): a word-wise key
+  compare with step 04's parent walk saves about 0.2 µs a query, under the speed-up's 0.3 µs gate.
+  - Measured (`docs/benchmarks.md`, "A word-wise key compare on musl"), the bench machine, the harness's musl
+    binary, `main` against the pair: a lookup 114 → 75 ns, `answer_zone` 0.5 to 0.8 of `main`, `reply_zone` 0.66
+    to 0.93; at 30 000 q/s 1 361 fewer user instructions a query (7.8 %) and 848 fewer user cycles of about
+    55 000, 0.22 µs; the cgroup's CPU 14.63 → 14.47 µs, within its A/A. `just bench-compare authoritative 1`
+    does not resolve it (`main`'s saturation medians spread 0.69 µs a query).
+  - Why: the gate is the speed-up's (`docs/benchmarks.md`, "What the speed-up left"), and the ceiling was under it:
+    `memcmp` was 2.7 % of the samples, 0.33 µs a query, and three quarters of a query's cycles are the kernel's.
+    The pair also costs a splice and `build_next` (D231) 15 to 25 %: the parents are found again over the zone.
+  - Revisit when a profile puts the bisections' compare past 0.3 µs a query (longer names in the zones served,
+    or the kernel's share cut, D123's batched sends). The pair is local, not merged (`df6499d7`, `4ab37302`).
+  - Rejected: each half alone (the walk 162 → 121 ns a lookup, the compare 76, the pair 75, so each under the
+    pair's 0.2 µs); a compare of keys padded to whole words (slower on short keys, `h4000.example.` 210 → 370 ns).
