@@ -39,8 +39,8 @@ pub(super) const H3_UNI_STREAMS: u32 = 16;
 /// response (RFC 9114 §5.1). The idle time counts from the later of the last request taken and the last reply sent
 /// (D84). Requests go through the pipeline as any query; the client is `peer`.
 /// Once the connection passed its byte budget (D119) it is sent `GOAWAY` at the next request, and ends when it is
-/// quiet: nothing in flight, and no request taken nor reply sent for [`DRAIN_QUIET`]. Each request's task holds the
-/// connection's `slot`.
+/// quiet: nothing in flight, and no datagram received nor reply sent for [`DRAIN_QUIET`]. Each request's task holds
+/// the connection's `slot`.
 pub(super) async fn requests(
     connection: Connection,
     path: &Arc<str>,
@@ -57,14 +57,14 @@ pub(super) async fn requests(
     };
     // When the last request was taken, or the connection set up.
     let mut taken = Instant::now();
-    // Set at `GOAWAY`: the last time a request was taken, then.
-    let mut going_away = None::<Instant>;
+    // Set at `GOAWAY`: the bytes the connection received, and when they were last seen to grow.
+    let mut going_away = None::<(u64, Instant)>;
     loop {
         if budget.passed() && going_away.is_none() {
             if let Err(error) = requests.shutdown().await {
                 return tracing::debug!(%peer, %error, "HTTP/3 GOAWAY failed");
             }
-            going_away = Some(Instant::now());
+            going_away = Some((budget.received(), Instant::now()));
         }
         let wait = if going_away.is_some() {
             DRAIN_TICK
@@ -81,9 +81,6 @@ pub(super) async fn requests(
                     drop(held);
                 });
                 taken = Instant::now();
-                if let Some(last) = &mut going_away {
-                    *last = taken;
-                }
             }
             Ok(Err(error)) => return tracing::debug!(%peer, %error, "HTTP/3 connection ended"),
             Ok(Ok(None)) if going_away.is_none() => return,
@@ -92,15 +89,22 @@ pub(super) async fn requests(
                     return tracing::debug!(%peer, "HTTP/3 connection idle");
                 }
             }
-            // After `GOAWAY`, h3 ends `accept` once the client did too: a request it sent before it heard of
-            // `GOAWAY` may still come, to be refused, and dropping `requests` closes the connection.
+            // After `GOAWAY`, h3 ends `accept` once it refused a request with none in flight, or once the client
+            // sent `GOAWAY` too. A request the client sent before it heard of `GOAWAY` may still come, to be refused,
+            // and dropping `requests` closes the connection with the refusal still queued: the client is heard
+            // until it is quiet, however late this task looks (a busy thread finds the request and the time past
+            // together).
             Ok(Ok(None)) | Err(_) => {
                 let activity = budget.activity();
-                let quiet_since = going_away.map(|last| last.max(activity.landed()));
-                if activity.quiet()
-                    && quiet_since.is_some_and(|since| since.elapsed() >= DRAIN_QUIET)
-                {
-                    return tracing::debug!(%peer, "HTTP/3 connection drained");
+                if let Some((heard, since)) = &mut going_away {
+                    let received = budget.received();
+                    if received != *heard {
+                        (*heard, *since) = (received, Instant::now());
+                    }
+                    if activity.quiet() && (*since).max(activity.landed()).elapsed() >= DRAIN_QUIET
+                    {
+                        return tracing::debug!(%peer, "HTTP/3 connection drained");
+                    }
                 }
                 compio::time::sleep(DRAIN_TICK).await;
             }
@@ -109,8 +113,8 @@ pub(super) async fn requests(
 }
 
 /// How long a connection sent `GOAWAY` waits, once its own requests are answered, for a request that was in flight
-/// and for its last reply to go out: a reply is only queued when its stream is finished, and the connection's close
-/// drops what is still queued (quinn).
+/// and for its last reply or refusal to go out: a reply is only queued when its stream is finished, and the
+/// connection's close drops what is still queued (quinn).
 const DRAIN_QUIET: Duration = Duration::from_millis(100);
 
 /// How often a connection sent `GOAWAY` looks for a request still to come, and for the end of its own.

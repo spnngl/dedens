@@ -27,6 +27,14 @@ Open questions, each with its proposed default. Once answered, record the outcom
   so on arm64 it may see a new tail before the entry's address, length and id, and fill a buffer a task still reads:
   a reply to the wrong question, or compio's panic "Buffer should not be in use". Never seen. A fix is written
   (compio `e0e0ae5e`, branch `fix/buffer-ring-release`). Default: propose it upstream, take it with the release.
+- compio-quic 0.8.2 can drop a connection's `CONNECTION_CLOSE` (D239): its worker (`ConnectionInner::run`,
+  `src/connection.rs`) leaves its loop once quinn-proto calls the connection drained, dropping the send in flight;
+  and its `select!` may run the closing timer before the close is built. A thread stalled past the closing period
+  (3 PTO, some 80 ms on loopback) after `close` drains the connection unsent: the peer waits for its idle timeout.
+  Seen once in 1 500 to 3 400 runs of `s5_2_a_request_that_crosses_goaway_is_refused` at 40 copies on 10 cores
+  (server trace: `sending CONNECTION_CLOSE`, then the `Close` timer, no datagram out). Unfixed on compio's master.
+  Default: a compio change that finishes the pending send and transmits before handling a timeout, as quinn's
+  driver does, proposed upstream; taken with the release, not by patching every compio crate.
 - A TCP reply's write deadline (D47) runs from the moment the queue was last empty (`write`,
   `apps/dedensd/src/serve/tcp.rs`): a fast reader under sustained pipelined load never empties it, and is closed
   `TCP_WRITE` (10 s) after its burst began. Default: start the deadline again after each completed write, so it

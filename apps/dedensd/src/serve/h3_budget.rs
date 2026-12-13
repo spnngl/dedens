@@ -60,6 +60,11 @@ impl Budget {
         &self.activity
     }
 
+    /// The bytes the connection received: its UDP datagrams, before they are decrypted.
+    pub(super) fn received(&self) -> u64 {
+        self.connection.stats().udp_rx.bytes
+    }
+
     /// Closes the connection for taking more than its budget.
     fn close(&self) {
         let code = VarInt::from_u64(H3_EXCESSIVE_LOAD).unwrap_or(VarInt::MAX);
@@ -71,7 +76,7 @@ impl Budget {
         if self.connection.close_reason().is_some() {
             return false;
         }
-        let received = self.connection.stats().udp_rx.bytes;
+        let received = self.received();
         let late = self.passed.get().is_some_and(|since| now - since > DRAIN);
         if late || received >= BUDGET + u64::from(RECEIVE_WINDOW) {
             tracing::debug!(peer = %self.peer, received, "HTTP/3 connection over its byte budget: closed");

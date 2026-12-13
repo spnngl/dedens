@@ -416,19 +416,22 @@ mod h3_frames {
         assert_eq!(code, Some(H3_EXCESSIVE_LOAD), "{reason:?}");
     }
 
-    /// What the server's closing of `connection` said, within `patience`: its code, or how the connection ended if not
-    /// closed by the server; `None` if it is still open.
-    async fn closed(
-        connection: &Connection,
-        patience: Duration,
-    ) -> Option<Result<u64, ConnectionError>> {
-        let reason = compio::time::timeout(patience, connection.closed())
-            .await
-            .ok()?;
-        Some(match reason {
-            ConnectionError::ApplicationClosed(close) => Ok(u64::from(close.error_code)),
-            reason => Err(reason),
-        })
+    /// Waits `patience` for the server to close `connection` with `code`.
+    ///
+    /// The code may be lost: a client that stalls past the server's closing period (three PTOs, some 100 ms on
+    /// loopback) sends a packet the server, done with the connection, answers with a stateless reset (RFC 9000
+    /// §10.3), and quinn-proto 0.11 reports that reset in place of the close it read in the same batch
+    /// (`Connection::handle_packet` sets its error over the close's). Then only the `CONNECTION_CLOSE` that came is
+    /// checked.
+    #[expect(clippy::panic, reason = "a test's helper fails the test")]
+    async fn assert_closed(connection: &Connection, patience: Duration, code: u64) {
+        match compio::time::timeout(patience, connection.closed()).await {
+            Ok(ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(u64::from(close.error_code), code);
+            }
+            Ok(ConnectionError::Reset) if connection.stats().frame_rx.connection_close > 0 => {}
+            reason => panic!("not closed with {code:#x}: {reason:?}"),
+        }
     }
 
     /// An HTTP/3 connection to `addr`, trusting `ca`, that pings it every `keep_alive` if set, with what h3 makes of it:
@@ -549,14 +552,18 @@ mod h3_frames {
                 .expect("the last request answered");
             assert_eq!(status, http::StatusCode::OK);
             assert_eq!(decode(&body).rcode(), Rcode::NOERROR);
-            let code = closed(&connection, Duration::from_secs(5)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            assert_closed(
+                &connection,
+                Duration::from_secs(5),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
         });
         assert_eq!(upstream.queries().len(), 1);
     }
 
     /// §5.2: a request the client sent before it heard the server's `GOAWAY` is refused with `H3_REQUEST_REJECTED`, which
-    /// it may retry, not cut by the end of the connection: the server waits for those a moment after its last request.
+    /// it may retry, not cut by the end of the connection, and the request taken before `GOAWAY` is answered.
     #[test]
     fn s5_2_a_request_that_crosses_goaway_is_refused() {
         let upstream = Responder::start(&["a"]);
@@ -566,9 +573,12 @@ mod h3_frames {
         Runtime::new().expect("a runtime").block_on(async {
             let (connection, _driver, mut requests) = h3_connected(server.addr, &ca, None).await;
             past_budget(&mut server, &connection, &mut requests).await;
-            post(&mut requests, server.addr, &query)
+            // Taken, then `GOAWAY` goes out. Its body held back, it stays in flight and the connection open while the
+            // requests after it cross `GOAWAY`, however long the client takes to send them.
+            let last = requests
+                .send_request(post_head(server.addr))
                 .await
-                .expect("the last request answered");
+                .expect("a stream");
             for _ in 0..2 {
                 let refused = post(&mut requests, server.addr, &query).await;
                 assert!(
@@ -576,8 +586,10 @@ mod h3_frames {
                     "{refused:?}"
                 );
             }
-            let code = closed(&connection, Duration::from_secs(5)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            post_body(last, &query)
+                .await
+                .expect("the last request answered");
+            assert_closed(&connection, Duration::from_secs(5), Code::H3_NO_ERROR.value()).await;
         });
     }
 
@@ -593,8 +605,12 @@ mod h3_frames {
                 .await
                 .expect("an answer");
             driver.shutdown(0).await.expect("GOAWAY sent");
-            let code = closed(&connection, Duration::from_secs(5)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            assert_closed(
+                &connection,
+                Duration::from_secs(5),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
         });
     }
 
@@ -621,8 +637,12 @@ mod h3_frames {
             let (status, body) = answer.expect("the request in flight answered");
             assert_eq!(status, http::StatusCode::OK);
             assert_eq!(decode(&body).rcode(), Rcode::NOERROR);
-            let code = closed(&connection, Duration::from_secs(5)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            assert_closed(
+                &connection,
+                Duration::from_secs(5),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
         });
     }
 
@@ -642,8 +662,12 @@ mod h3_frames {
                 .await
                 .expect("an answer");
             server.signal("TERM");
-            let code = closed(&connection, Duration::from_secs(5)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            assert_closed(
+                &connection,
+                Duration::from_secs(5),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
         });
         let status = server.exited().expect("exited");
         assert!(status.success(), "{status}");
@@ -680,8 +704,12 @@ mod h3_frames {
         Runtime::new().expect("a runtime").block_on(async {
             let keep_alive = Some(Duration::from_secs(1));
             let (connection, _driver, _requests) = h3_connected(server.addr, &ca, keep_alive).await;
-            let code = closed(&connection, Duration::from_secs(20)).await;
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
+            assert_closed(
+                &connection,
+                Duration::from_secs(20),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
         });
     }
 
@@ -701,9 +729,13 @@ mod h3_frames {
                 .expect("an answer");
             assert_eq!(status, http::StatusCode::OK);
             let answered = Instant::now();
-            let code = closed(&connection, Duration::from_secs(15)).await;
+            assert_closed(
+                &connection,
+                Duration::from_secs(15),
+                Code::H3_NO_ERROR.value(),
+            )
+            .await;
             let idle = answered.elapsed();
-            assert_eq!(code, Some(Ok(Code::H3_NO_ERROR.value())));
             assert!(
                 (9..13).contains(&idle.as_secs()),
                 "closed {idle:?} after the reply"
@@ -793,8 +825,7 @@ mod h3_frames {
                 .send_request(post_head(server.addr))
                 .await
                 .expect("a stream");
-            let code = closed(&connection, Duration::from_secs(15)).await;
-            assert_eq!(code, Some(Ok(H3_EXCESSIVE_LOAD)));
+            assert_closed(&connection, Duration::from_secs(15), H3_EXCESSIVE_LOAD).await;
         });
     }
 
