@@ -17,3 +17,5 @@ compio. Measure a transport change with `just bench-dnsperf <base> forward` or `
   `tls::acceptor`, `quic_server_config` or `h3_server_config`, never one `ServerConfig` of `provider()`, or it takes
   the hybrid from a client that lists X25519. At a quinn-proto bump, look for `crypto::Session` methods with a
   default: `Choosing` must forward each, or a defaulted one answers the default, not the chosen session.
+- A test server on a UDP port reads with `tests/util`'s `read_message` or `loopback::read_query`, a client waiting for
+  a reply connects its socket: other tests' QUIC servers still send to the port a socket was given.

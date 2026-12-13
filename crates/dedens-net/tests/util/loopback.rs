@@ -148,25 +148,27 @@ fn serve_udp(
 ) -> SocketAddr {
     let addr = socket.local_addr().expect("an address");
     compio::runtime::spawn(async move {
-        let mut buf = Vec::with_capacity(65535);
-        loop {
-            // A receive fills the buffer from its start: what it does not overwrite is stale.
-            buf.clear();
-            let BufResult(received, back) = socket.recv_from(buf).await;
-            buf = back;
-            let Ok((len, from)) = received else { return };
-            // A port is reused as soon as it closes: what comes may be meant for the socket before, such as the
-            // packets a QUIC server of another test keeps sending to the port of a client that is gone.
-            let is_query = Message::decode(&buf[..len])
-                .is_ok_and(|decoded| !decoded.message.header.flags.contains(Flags::QR));
-            if !is_query {
-                continue;
-            }
-            if let Some(response) = respond(&buf) {
+        while let Some((query, from)) = read_query(&socket).await {
+            if let Some(response) = respond(&query) {
                 let _ = socket.send_to(response, from).await;
             }
         }
     })
     .detach();
     addr
+}
+
+/// The next query `socket` receives, and its sender; `None` once the socket fails. A port is reused as soon as it
+/// closes: what comes may be meant for the socket before, such as the packets a QUIC server of another test keeps
+/// sending to the port of a client that is gone, and is skipped.
+pub(crate) async fn read_query(socket: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+    loop {
+        let BufResult(received, datagram) = socket.recv_from(Vec::with_capacity(65535)).await;
+        let (_, from) = received.ok()?;
+        let is_query = Message::decode(&datagram)
+            .is_ok_and(|decoded| !decoded.message.header.flags.contains(Flags::QR));
+        if is_query {
+            return Some((datagram, from));
+        }
+    }
 }

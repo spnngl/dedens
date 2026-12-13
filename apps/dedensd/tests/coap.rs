@@ -11,7 +11,7 @@ use dedens_net::coap::{Code, Message, OptionNumber, Options, Token, Type};
 use dedens_proto::{Message as ProtoMessage, Question, RecordType};
 use dedens_testkit::responder::Responder;
 
-use crate::util::{Server, decode, query_for, write_config};
+use crate::util::{Server, decode, query_for, receive, udp_to, write_config};
 
 /// The path `dedensd` serves `DoC` at in these tests.
 const PATH: &[&[u8]] = &[b"dns", b"query"];
@@ -44,28 +44,26 @@ fn fetch(id: u16, query: &[u8]) -> Message {
     }
 }
 
-/// A UDP socket that waits a second for a datagram.
-fn client() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("a timeout");
-    socket
+/// A UDP socket to `server` that waits a second for a datagram.
+fn client(server: SocketAddr) -> UdpSocket {
+    udp_to(server, Duration::from_secs(1))
 }
 
 /// The datagram `server` sends back for `request`, `None` after a second of silence.
 fn send(server: SocketAddr, request: &Message) -> Option<Message> {
-    send_from(&client(), server, request)
+    send_from(&client(server), request)
 }
 
 /// As [`send`], from `socket`: the server tells the clients by address.
-fn send_from(socket: &UdpSocket, server: SocketAddr, request: &Message) -> Option<Message> {
-    socket
-        .send_to(&request.to_vec().expect("it writes"), server)
-        .expect("sent");
-    let mut buf = vec![0; 65535];
-    let len = socket.recv(&mut buf).ok()?;
-    Some(Message::parse(&buf[..len]).expect("a CoAP message"))
+fn send_from(socket: &UdpSocket, request: &Message) -> Option<Message> {
+    exchange(socket, &request.to_vec().expect("it writes"))
+}
+
+/// `bytes` sent as they are on `socket`: the datagram the server sends back, `None` after a second of silence.
+fn exchange(socket: &UdpSocket, bytes: &[u8]) -> Option<Message> {
+    socket.send(bytes).expect("sent");
+    let reply = receive(socket).ok()?;
+    Some(Message::parse(&reply).expect("a CoAP message"))
 }
 
 fn ask(server: SocketAddr, request: &Message) -> Message {
@@ -246,16 +244,11 @@ fn s4_5_a_retransmitted_request_is_not_asked_again() {
     let server = serving(upstream.addr);
     let request = fetch(0x4242, &query_for("a", 0));
     let datagram = request.to_vec().expect("it writes");
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("a timeout");
-    let mut buf = vec![0; 65535];
+    let socket = client(server.addr);
     let mut replies = Vec::new();
     for _ in 0..2 {
-        socket.send_to(&datagram, server.addr).expect("sent");
-        let len = socket.recv(&mut buf).expect("a reply");
-        replies.push(buf[..len].to_vec());
+        socket.send(&datagram).expect("sent");
+        replies.push(receive(&socket).expect("a reply"));
     }
     assert_eq!(replies[0], replies[1]);
     assert_eq!(upstream.queries().len(), 1);
@@ -270,15 +263,14 @@ fn s4_8_a_request_sent_again_and_again_is_answered_again_at_most_max_retransmit_
     let datagram = fetch(0x4242, &query_for("a", 0))
         .to_vec()
         .expect("it writes");
-    let socket = client();
-    let mut buf = vec![0; 65535];
-    socket.send_to(&datagram, server.addr).expect("sent");
-    socket.recv(&mut buf).expect("a reply");
+    let socket = client(server.addr);
+    socket.send(&datagram).expect("sent");
+    receive(&socket).expect("a reply");
     for _ in 1..100 {
-        socket.send_to(&datagram, server.addr).expect("sent");
+        socket.send(&datagram).expect("sent");
     }
     let mut replays = 0;
-    while socket.recv(&mut buf).is_ok() {
+    while receive(&socket).is_ok() {
         replays += 1;
     }
     assert_eq!(replays, 4);
@@ -287,11 +279,7 @@ fn s4_8_a_request_sent_again_and_again_is_answered_again_at_most_max_retransmit_
 
 /// `bytes` sent as they are: the datagram `server` sends back, `None` after a second of silence.
 fn send_raw(server: SocketAddr, bytes: &[u8]) -> Option<Message> {
-    let socket = client();
-    socket.send_to(bytes, server).expect("sent");
-    let mut buf = vec![0; 65535];
-    let len = socket.recv(&mut buf).ok()?;
-    Some(Message::parse(&buf[..len]).expect("a CoAP message"))
+    exchange(&client(server), bytes)
 }
 
 /// RFC 7252 §3, §4.2: a CON message of 1000 options, each 1 byte, is a format error: a RST, not a list of a thousand
@@ -362,9 +350,9 @@ fn d105_requests_waiting_for_the_upstream_are_bounded() {
             upstream.addr
         )
     });
-    let socket = client();
+    let socket = client(server.addr);
     let answered = fetch(0xfffe, &query_for("a", 0));
-    let reply = send_from(&socket, server.addr, &answered).expect("a response");
+    let reply = send_from(&socket, &answered).expect("a response");
     assert_eq!(reply.code, Code::CONTENT);
     for id in 0..600u16 {
         let name = format!("n{id}.example.com.").parse().expect("a name");
@@ -372,7 +360,7 @@ fn d105_requests_waiting_for_the_upstream_are_bounded() {
             .to_vec()
             .expect("a query fits");
         let request = fetch(id, &query).to_vec().expect("it writes");
-        socket.send_to(&request, server.addr).expect("sent");
+        socket.send(&request).expect("sent");
     }
     // The upstream was asked once for the answered request and once for each request that had a task.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -386,7 +374,7 @@ fn d105_requests_waiting_for_the_upstream_are_bounded() {
         "queries that reached the upstream"
     );
     // The table is full, and the request answered before is answered again.
-    let again = send_from(&socket, server.addr, &answered).expect("the reply sent again");
+    let again = send_from(&socket, &answered).expect("the reply sent again");
     assert_eq!(again, reply);
 }
 
@@ -399,14 +387,13 @@ fn s4_5_a_non_request_sent_again_is_ignored() {
     let mut request = fetch(0x0101, &query_for("a", 0));
     request.kind = Type::NonConfirmable;
     let datagram = request.to_vec().expect("it writes");
-    let socket = client();
-    let mut buf = vec![0; 65535];
-    socket.send_to(&datagram, server.addr).expect("sent");
-    socket.recv(&mut buf).expect("a reply");
+    let socket = client(server.addr);
+    socket.send(&datagram).expect("sent");
+    receive(&socket).expect("a reply");
     for _ in 0..10 {
-        socket.send_to(&datagram, server.addr).expect("sent");
+        socket.send(&datagram).expect("sent");
     }
-    assert!(socket.recv(&mut buf).is_err(), "a reply to a duplicate");
+    assert!(receive(&socket).is_err(), "a reply to a duplicate");
     assert_eq!(upstream.queries().len(), 1);
 }
 
@@ -432,23 +419,22 @@ fn s4_2_a_message_format_error_is_rejected_with_a_reset() {
         edit(&mut wire[0]);
         wire
     };
-    let ask_raw = |wire: &[u8]| {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .expect("a timeout");
-        socket.send_to(wire, server.addr).expect("sent");
-        let mut buf = vec![0; 65535];
-        let len = socket.recv(&mut buf).ok()?;
-        Some(Message::parse(&buf[..len]).expect("a CoAP message"))
-    };
     let request = fetch(0x0bad, &query_for("a", 0));
-    let reset = ask_raw(&broken(&request, &|first| *first = (*first & 0xF0) | 9));
+    let reset = send_raw(
+        server.addr,
+        &broken(&request, &|first| *first = (*first & 0xF0) | 9),
+    );
     assert_eq!(reset, Some(Message::empty(Type::Reset, 0x0bad)));
     let mut non = request.clone();
     non.kind = Type::NonConfirmable;
-    assert_eq!(ask_raw(&broken(&non, &|first| *first |= 0x0F)), None);
-    assert_eq!(ask_raw(&broken(&request, &|first| *first |= 0x80)), None);
+    assert_eq!(
+        send_raw(server.addr, &broken(&non, &|first| *first |= 0x0F)),
+        None
+    );
+    assert_eq!(
+        send_raw(server.addr, &broken(&request, &|first| *first |= 0x80)),
+        None
+    );
     assert_eq!(upstream.queries().len(), 0);
 }
 
@@ -504,8 +490,8 @@ fn s4_3_the_next_blocks_are_asked_for_without_the_query() {
     let upstream = Responder::start(&["txt_large"]);
     let server = serving(upstream.addr);
     let query = query_for("txt_large", 0);
-    let socket = client();
-    let ask = |request: &Message| send_from(&socket, server.addr, request).expect("a response");
+    let socket = client(server.addr);
+    let ask = |request: &Message| send_from(&socket, request).expect("a response");
     let tagged = |id, tag: &[u8], block: Option<Block>| {
         let mut request = fetch(id, if block.is_some() { &[] } else { &query });
         request.options.insert(OptionNumber::REQUEST_TAG, tag);
@@ -551,10 +537,10 @@ fn d105_the_next_blocks_of_a_response_are_served_a_bounded_number_of_times() {
     // From a client of its own, the first block, then block 1 of `size` again and again: the replies to those, and
     // the length of the last.
     let readings = |size| {
-        let socket = client();
+        let socket = client(server.addr);
         let mut first = fetch(1, &query);
         first.options.insert(OptionNumber::REQUEST_TAG, [1, 2]);
-        let first = send_from(&socket, server.addr, &first).expect("a response");
+        let first = send_from(&socket, &first).expect("a response");
         assert_eq!(first.payload.len(), 1024);
         let follow = |id| {
             let mut request = fetch(id, &[]);
@@ -566,7 +552,7 @@ fn d105_the_next_blocks_of_a_response_are_served_a_bounded_number_of_times() {
         };
         let (mut replies, mut block) = (0, 0);
         for id in 2..1000 {
-            let Some(reply) = send_from(&socket, server.addr, &follow(id)) else {
+            let Some(reply) = send_from(&socket, &follow(id)) else {
                 break;
             };
             assert_eq!(reply.code, Code::CONTENT);

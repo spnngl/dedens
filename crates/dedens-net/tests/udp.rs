@@ -9,7 +9,7 @@ use dedens_net::io::Udp;
 use dedens_net::udp::UdpPool;
 use dedens_proto::edns::EdnsOption;
 
-use crate::util::loopback::{CLOSED, answer, id, query_with_id, udp_responder};
+use crate::util::loopback::{CLOSED, answer, id, query_with_id, read_query, udp_responder};
 
 /// Room for any datagram of these tests.
 const SIZE: usize = 1232;
@@ -59,6 +59,9 @@ async fn a_datagram_sent_without_waiting_arrives_whole() {
     let server = UdpSocket::bind("127.0.0.1:0").await.expect("bound");
     let client = UdpSocket::bind("127.0.0.1:0").await.expect("bound");
     let peer = client.local_addr().expect("its address");
+    // Connected: a datagram from elsewhere on the loopback address is not the one sent.
+    let server_addr = server.local_addr().expect("its address");
+    client.connect(server_addr).await.expect("connected");
     let datagram = query_with_id(9);
     let sent = Udp::try_send_to(&server, &datagram, peer).expect("sent");
     assert_eq!(sent, datagram.len());
@@ -114,8 +117,7 @@ async fn a_late_response_still_arrives_after_the_deadline() {
         .expect("no error");
     assert_eq!(early, None);
     // The server answers only now.
-    let BufResult(received, sent_query) = server.recv_from(Vec::with_capacity(SIZE)).await;
-    let (_, from) = received.expect("a query");
+    let (sent_query, from) = read_query(&server).await.expect("a query");
     let BufResult(sent, _) = server.send_to(answer(&sent_query, Vec::new()), from).await;
     sent.expect("sent");
     let late = query.recv(soon()).await.expect("received");
@@ -217,8 +219,7 @@ async fn a_dropped_query_takes_no_more_datagrams() {
     let pool = UdpPool::new(1);
     let gone = pool.query(addr, 0, 7).await.expect("a socket");
     gone.send(&query_with_id(7)).await.expect("sent");
-    let BufResult(received, sent_query) = server.recv_from(Vec::with_capacity(SIZE)).await;
-    let (_, from) = received.expect("a query");
+    let (sent_query, from) = read_query(&server).await.expect("a query");
     drop(gone);
     // Many, delivered before the next query waits.
     for _ in 0..64 {
@@ -228,8 +229,7 @@ async fn a_dropped_query_takes_no_more_datagrams() {
     compio::time::sleep(Duration::from_millis(100)).await;
     let mut next = pool.query(addr, 0, 7).await.expect("a socket");
     next.send(&query_with_id(7)).await.expect("sent");
-    let BufResult(received, sent_query) = server.recv_from(Vec::with_capacity(SIZE)).await;
-    received.expect("a query");
+    let (sent_query, _) = read_query(&server).await.expect("a query");
     let BufResult(sent, _) = server.send_to(answer(&sent_query, Vec::new()), from).await;
     sent.expect("sent");
     let response = next
@@ -271,8 +271,7 @@ async fn sixty_five_queries_on_one_socket_all_complete() {
     }
     let mut received = Vec::new();
     for _ in 0..queries.len() {
-        let BufResult(read, query) = server.recv_from(Vec::with_capacity(SIZE)).await;
-        received.push((query, read.expect("a query").1));
+        received.push(read_query(&server).await.expect("a query"));
     }
     for (query, from) in received {
         let BufResult(sent, _) = server.send_to(answer(&query, Vec::new()), from).await;
@@ -298,8 +297,8 @@ async fn a_flooded_query_leaves_the_others_their_responses() {
     other.send(&query_with_id(2)).await.expect("sent");
     let mut received = Vec::new();
     for _ in 0..2 {
-        let BufResult(read, query) = server.recv_from(Vec::with_capacity(SIZE)).await;
-        received.push((id(&query), query, read.expect("a query").1));
+        let (query, from) = read_query(&server).await.expect("a query");
+        received.push((id(&query), query, from));
     }
     let to = |n| received.iter().find(|(of, ..)| *of == n).expect("a query");
     let (_, flood, from) = to(1);

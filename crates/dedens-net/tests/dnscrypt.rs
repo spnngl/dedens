@@ -15,8 +15,8 @@ use compio::BufResult;
 use compio::net::UdpSocket;
 use dedens_dnscrypt::{
     Carrier, Certificate, CertificateBody, ClientMagic, LowOrderKey, PublicKey, QUERY_OVERHEAD,
-    RESPONSE_MAGIC, RESUME_MAGIC, ResolverKey, ResolverPublicKey, SecretKey, SessionError,
-    SigningKey, TicketKey, TicketKeys, Validity, XWingSecretKey,
+    RELAY_MAGIC, RESPONSE_MAGIC, RESUME_MAGIC, ResolverKey, ResolverPublicKey, SecretKey,
+    SessionError, SigningKey, TicketKey, TicketKeys, Validity, XWingSecretKey,
 };
 use dedens_net::client::{Client, ClientError};
 use dedens_net::dnscrypt::DnsCryptError;
@@ -759,6 +759,11 @@ impl LoopbackRelay {
                 let BufResult(received, back) = socket.recv_from(buf).await;
                 buf = back;
                 let Ok((_, from)) = received else { return };
+                // A datagram without the relay's magic comes from elsewhere on the loopback address: a QUIC endpoint
+                // of another test probing a client gone from this port.
+                if !buf.starts_with(&RELAY_MAGIC) {
+                    continue;
+                }
                 if mute {
                     log.borrow_mut().push(Relayed::dropped(Carrier::Udp, &buf));
                 } else if let Some(reply) = Self::relay(&log, Carrier::Udp, &buf).await {
@@ -808,10 +813,7 @@ impl LoopbackRelay {
         carrier: Carrier,
         packet: &[u8],
     ) -> Option<Vec<u8>> {
-        assert_eq!(
-            &packet[..10],
-            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]
-        );
+        assert_eq!(&packet[..RELAY_MAGIC.len()], &RELAY_MAGIC);
         let ip: [u8; 16] = packet[10..26].try_into().expect("16 bytes");
         let port = u16::from_be_bytes([packet[26], packet[27]]);
         let target = SocketAddr::new(std::net::Ipv6Addr::from(ip).to_canonical(), port);
@@ -867,14 +869,24 @@ async fn the_relay_passes_no_reply_from_another_address() {
         vec![0x5a; 32],
     ]
     .concat();
-    let at = relay.stamp.address.socket_addr();
-    client.send_to(packet, at).await.0.expect("sent");
-    let BufResult(received, _) = resolver.recv_from(Vec::with_capacity(64)).await;
-    let (_, from) = received.expect("the packet passed");
+    // Connected: a datagram from elsewhere on the loopback address is no reply.
+    client
+        .connect(relay.stamp.address.socket_addr())
+        .await
+        .expect("connected");
+    client.send(packet).await.0.expect("sent");
+    // The relay sends from a port of its own, so the resolver tells its packet by the bytes.
+    let from = loop {
+        let BufResult(received, packet) = resolver.recv_from(Vec::with_capacity(64)).await;
+        let (_, from) = received.expect("the packet passed");
+        if packet == [0x5a; 32] {
+            break from;
+        }
+    };
     let other = UdpSocket::bind("127.0.0.1:0").await.expect("a socket");
     other.send_to(vec![1; 16], from).await.0.expect("sent");
     resolver.send_to(vec![2; 16], from).await.0.expect("sent");
-    let BufResult(received, reply) = client.recv_from(Vec::with_capacity(64)).await;
+    let BufResult(received, reply) = client.recv(Vec::with_capacity(64)).await;
     received.expect("a reply");
     assert_eq!(reply, [2; 16]);
 }

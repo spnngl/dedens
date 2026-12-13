@@ -34,7 +34,7 @@ use futures_util::future::join_all;
 use rustix::io::Errno;
 
 use crate::util::loopback::CLOSED;
-use crate::util::{cookie_of, response, wire};
+use crate::util::{cookie_of, read_message, response, wire};
 
 /// How long each query may take.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -157,9 +157,8 @@ fn server(
     let addr = socket.local_addr().expect("bound");
     let elsewhere = UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
     thread::spawn(move || {
-        let mut buf = vec![0; 65535];
-        while let Ok((len, client)) = socket.recv_from(&mut buf) {
-            for (from, datagram) in udp(&buf[..len]) {
+        while let Some((query, client)) = read_message(&socket) {
+            for (from, datagram) in udp(&query) {
                 let sender = match from {
                     From::Server => &socket,
                     From::Elsewhere => &elsewhere,

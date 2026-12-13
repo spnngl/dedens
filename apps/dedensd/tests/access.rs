@@ -7,7 +7,7 @@ mod networks {
     //! network stops the start. Every client is `127.0.0.1`.
 
     use std::io::{ErrorKind, Read, Write};
-    use std::net::{SocketAddr, TcpStream, UdpSocket};
+    use std::net::{SocketAddr, TcpStream};
     use std::num::NonZero;
     use std::process::Command;
     use std::time::Duration;
@@ -20,7 +20,7 @@ mod networks {
     use dedens_proto::{Message, Question, Rcode, RecordType, Transport};
     use dedens_testkit::certificates::{Certificates, NAME, certificates, named};
 
-    use crate::util::{Server, ask_tcp, ask_udp, decode, framed, write_config};
+    use crate::util::{Server, ask_tcp, ask_udp, decode, framed, receive, udp_to, write_config};
 
     /// The configuration of a server answering `www.example.` from a hosts stage at `listen`, with `access` (lines of
     /// the file, or none).
@@ -64,12 +64,9 @@ mod networks {
 
     /// Whether no reply to a query over UDP comes within a moment.
     fn silent_udp(server: SocketAddr) -> bool {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .expect("a timeout");
-        socket.send_to(&wire(), server).expect("sent");
-        let error = socket.recv(&mut [0; 512]).expect_err("no reply");
+        let socket = udp_to(server, Duration::from_millis(500));
+        socket.send(&wire()).expect("sent");
+        let error = receive(&socket).expect_err("no reply");
         matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
     }
 
@@ -283,7 +280,7 @@ mod networks {
         use dedens_net::coap::{Code, Message as Coap, OptionNumber, Options, Token, Type};
         use dedens_proto::{Message, Question, RecordType};
 
-        use crate::util::Server;
+        use crate::util::{Server, receive, udp_to};
 
         /// A configuration serving `entries` addresses of `www.example.` over `DoC` at `listen`, with `access`.
         fn config(listen: &str, access: &str, entries: u8) -> String {
@@ -321,23 +318,18 @@ mod networks {
             }
         }
 
-        /// A UDP socket that waits a moment for a datagram.
-        fn client() -> UdpSocket {
-            let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-            socket
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .expect("a timeout");
-            socket
+        /// A UDP socket to `server` that waits a moment for a datagram.
+        fn client(server: SocketAddr) -> UdpSocket {
+            udp_to(server, Duration::from_millis(500))
         }
 
-        /// The message `server` sends `socket` back for `request`, `None` after a moment of silence.
-        fn send(socket: &UdpSocket, server: SocketAddr, request: &Coap) -> Option<Coap> {
+        /// The message the server sends `socket` back for `request`, `None` after a moment of silence.
+        fn send(socket: &UdpSocket, request: &Coap) -> Option<Coap> {
             socket
-                .send_to(&request.to_vec().expect("it writes"), server)
+                .send(&request.to_vec().expect("it writes"))
                 .expect("sent");
-            let mut buf = vec![0; 65535];
-            let len = socket.recv(&mut buf).ok()?;
-            Some(Coap::parse(&buf[..len]).expect("a CoAP message"))
+            let reply = receive(socket).ok()?;
+            Some(Coap::parse(&reply).expect("a CoAP message"))
         }
 
         #[test]
@@ -349,10 +341,10 @@ mod networks {
                     1,
                 )
             });
-            assert_eq!(send(&client(), server.addr, &fetch(1, &[1], None)), None);
+            assert_eq!(send(&client(server.addr), &fetch(1, &[1], None)), None);
             // Nor the RST a ping gets (RFC 7252 §4.3).
             let ping = Coap::empty(Type::Confirmable, 2);
-            assert_eq!(send(&client(), server.addr, &ping), None);
+            assert_eq!(send(&client(server.addr), &ping), None);
             let server = Server::configured(|listen| {
                 config(
                     listen,
@@ -360,9 +352,9 @@ mod networks {
                     1,
                 )
             });
-            let answer = send(&client(), server.addr, &fetch(1, &[1], None)).expect("a response");
+            let answer = send(&client(server.addr), &fetch(1, &[1], None)).expect("a response");
             assert_eq!(answer.code, Code::CONTENT);
-            let reset = send(&client(), server.addr, &ping).expect("a reset");
+            let reset = send(&client(server.addr), &ping).expect("a reset");
             assert_eq!((reset.kind, reset.id), (Type::Reset, 2));
         }
 
@@ -371,12 +363,12 @@ mod networks {
             let mut server = Server::configured(|listen| {
                 config(listen, "access:\n  allow: ['127.0.0.0/8']\n", 100)
             });
-            let socket = client();
+            let socket = client(server.addr);
             let next = Block::new(1, false, BlockSize::MAX);
-            let first = send(&socket, server.addr, &fetch(1, &[1, 2], None)).expect("a response");
+            let first = send(&socket, &fetch(1, &[1, 2], None)).expect("a response");
             let more = first.options.block2().expect("a Block2").expect("one");
             assert!(more.more(), "a response of over 1024 bytes goes in blocks");
-            let second = send(&socket, server.addr, &fetch(2, &[1, 2], next)).expect("a response");
+            let second = send(&socket, &fetch(2, &[1, 2], next)).expect("a response");
             assert_eq!(second.code, Code::CONTENT);
             let denying = config(
                 &server.addr.to_string(),
@@ -386,7 +378,7 @@ mod networks {
             std::fs::write(&server.config, denying).expect("rewritten");
             server.hang_up();
             assert!(server.event("reloaded").is_some());
-            let denied = send(&socket, server.addr, &fetch(3, &[1, 2], next)).expect("a response");
+            let denied = send(&socket, &fetch(3, &[1, 2], next)).expect("a response");
             assert_eq!(denied.code, Code::BAD_REQUEST);
             assert_eq!(denied.payload, b"");
         }

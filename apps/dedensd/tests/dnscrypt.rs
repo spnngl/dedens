@@ -4,7 +4,7 @@
 //! stamp of `dedensd dnscrypt-keygen`. Rotation and expiry on simulated time are `dedens-sim`'s (D182).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::TcpStream;
 use std::num::NonZero;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,7 +20,9 @@ use dedens_proto::{Message, Question, Rcode, RecordType, Transport};
 use dedens_testkit::relay::Relay;
 use dedens_testkit::responder::Responder;
 
-use crate::util::{Server, ask_tcp, ask_udp, decode, framed, write_config, write_key};
+use crate::util::{
+    Server, ask_tcp, ask_udp, decode, framed, receive, udp_to, write_config, write_key,
+};
 
 pub(crate) const PROVIDER: &str = "2.dnscrypt-cert.test.example";
 
@@ -176,13 +178,9 @@ fn the_certificates_are_served_in_the_clear() {
     }
     // Another name is a query that does not open: no answer.
     let other = question("2.dnscrypt-cert.other.example");
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
-    socket
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("a timeout");
-    socket.send_to(&other, resolver.server.addr).expect("sent");
-    let mut buf = [0; 512];
-    let error = socket.recv(&mut buf).expect_err("no answer");
+    let socket = udp_to(resolver.server.addr, Duration::from_millis(300));
+    socket.send(&other).expect("sent");
+    let error = receive(&socket).expect_err("no answer");
     assert!(matches!(
         error.kind(),
         ErrorKind::WouldBlock | ErrorKind::TimedOut
@@ -341,20 +339,15 @@ fn a_denied_client_gets_no_answer() {
         let access = format!("access:\n  allow: ['10.0.0.0/8']\n  action: {action}\n");
         let resolver = resolver("", &access, &upstream.addr.to_string());
         // The certificates are not a query of the pipeline's, and denied too: nothing is done for this address.
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .expect("a timeout");
+        let socket = udp_to(resolver.server.addr, Duration::from_millis(300));
         let certificates = Message::query(
             9,
             Question::new(PROVIDER.parse().expect("a name"), RecordType::TXT),
         )
         .to_vec()
         .expect("a query");
-        socket
-            .send_to(&certificates, resolver.server.addr)
-            .expect("sent");
-        assert!(socket.recv(&mut [0; 512]).is_err(), "{action}: UDP");
+        socket.send(&certificates).expect("sent");
+        assert!(receive(&socket).is_err(), "{action}: UDP");
         let outcome = ask(&Client::new(), &resolver.stamp, "a", Transport::Udp);
         assert!(outcome.is_err(), "{action}: no answer to a client denied");
         assert!(upstream.queries().is_empty(), "{action}");
@@ -386,13 +379,10 @@ fn a_packet_that_does_not_open_is_dropped() {
     let mut forged = magic.to_vec();
     forged.extend((0..120u8).map(|byte| byte.wrapping_mul(7)));
     let garbage: Vec<u8> = (0..200u8).collect();
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
-    socket
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("a timeout");
+    let socket = udp_to(resolver.server.addr, Duration::from_millis(300));
     for packet in [&forged, &garbage, &vec![0; 3]] {
-        socket.send_to(packet, resolver.server.addr).expect("sent");
-        assert!(socket.recv(&mut [0; 4096]).is_err(), "UDP answered");
+        socket.send(packet).expect("sent");
+        assert!(receive(&socket).is_err(), "UDP answered");
         let mut stream = TcpStream::connect(resolver.server.addr).expect("connected");
         stream
             .set_read_timeout(Some(Duration::from_millis(300)))

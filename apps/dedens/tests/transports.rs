@@ -362,7 +362,11 @@ fn coap_doc_discover_finding_no_resource_exits_10() {
         std::thread::spawn(move || {
             let mut buf = [0; 1500];
             while let Ok((len, from)) = socket.recv_from(&mut buf) {
-                let request = Message::parse(&buf[..len]).expect("a CoAP request");
+                // A datagram that is no CoAP message comes from elsewhere on the loopback address: a QUIC endpoint
+                // of an earlier test probing a client gone from this port.
+                let Ok(request) = Message::parse(&buf[..len]) else {
+                    continue;
+                };
                 let mut reply = Message::piggybacked(&request, Code::CONTENT);
                 reply.options.set_content_format(Options::LINK_FORMAT);
                 reply.payload = links.to_vec();

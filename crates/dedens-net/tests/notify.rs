@@ -14,6 +14,8 @@ use dedens_testkit::authoritative::{Peer, Recording, TSIG_KEY};
 use dedens_testkit::dns;
 use dedens_tsig::{Key, Keyring, verify_request};
 
+use crate::util::read_message;
+
 /// Retries short enough for a test: 3 sends 200 ms apart.
 const RETRIES: Retries = Retries {
     wait: Duration::from_millis(200),
@@ -58,11 +60,11 @@ fn secondary(
     let addr = socket.local_addr().expect("bound");
     let (requests, read) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = vec![0; 65535];
         let mut n = 0;
-        while let Ok((len, client)) = socket.recv_from(&mut buf) {
-            let _ = requests.send(buf[..len].to_vec());
-            for datagram in reply(n, &buf[..len]) {
+        while let Some((request, client)) = read_message(&socket) {
+            let datagrams = reply(n, &request);
+            let _ = requests.send(request);
+            for datagram in datagrams {
                 socket.send_to(&datagram, client).expect("sent");
             }
             n += 1;

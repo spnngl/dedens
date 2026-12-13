@@ -2,7 +2,7 @@
 //! UDP and TCP with the standard library, a loopback HTTP server of files (`http`), and a loopback API server of
 //! Kubernetes (`kubernetes`).
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
 use std::time::Duration;
@@ -47,26 +47,37 @@ pub(crate) fn validate(text: &str) -> (Option<i32>, String) {
     )
 }
 
-/// The reply over UDP to `query`. The socket is connected to `server`, so a datagram from anywhere else is not
-/// taken for the reply: the port it was given may have been another socket's, whose peers still send to it (a QUIC
-/// endpoint of a server just killed). An interrupted receive is waited again: a compio runtime the test ran on this
-/// thread before (an `io_uring` one on Linux) may still deliver its completions' work to the thread, which breaks a
-/// receive with a timeout off with `EINTR`.
+/// The reply over UDP to `query`.
 pub(crate) fn ask_udp(server: SocketAddr, query: &[u8]) -> Message<'static> {
+    let socket = udp_to(server, Duration::from_secs(10));
+    socket.send(query).expect("sent");
+    decode(&receive(&socket).expect("a reply"))
+}
+
+/// A UDP socket connected to `server`, its receives given up after `timeout`. Connected, so the kernel drops a
+/// datagram from anywhere else instead of the test taking it for the reply: the port it was given may have been
+/// another socket's, whose peers still send to it (a QUIC endpoint of a server just killed probes its clients gone).
+pub(crate) fn udp_to(server: SocketAddr, timeout: Duration) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
     socket.connect(server).expect("connected");
+    socket.set_read_timeout(Some(timeout)).expect("a timeout");
     socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("a timeout");
-    socket.send(query).expect("sent");
+}
+
+/// The next datagram on `socket`. An interrupted receive is waited again: a compio runtime the test ran on this
+/// thread before (an `io_uring` one on Linux) may still deliver its completions' work to the thread, which breaks a
+/// receive with a timeout off with `EINTR`.
+pub(crate) fn receive(socket: &UdpSocket) -> io::Result<Vec<u8>> {
     let mut buf = vec![0; 65535];
-    let len = loop {
+    loop {
         match socket.recv(&mut buf) {
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            received => break received.expect("a reply"),
+            received => {
+                buf.truncate(received?);
+                return Ok(buf);
+            }
         }
-    };
-    decode(&buf[..len])
+    }
 }
 
 /// The reply over a new TCP connection to `query`.

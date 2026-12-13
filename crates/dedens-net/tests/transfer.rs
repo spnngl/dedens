@@ -19,6 +19,8 @@ use dedens_testkit::dns;
 use dedens_tsig::{Key, Keyring, Refusal, ResponseError, ResponseVerifier, verify_request};
 use dedens_zone::{ChangesetError, ErrorKind, Loaded, Source, WarningKind, Zone};
 
+use crate::util::read_message;
+
 /// What a primary does on a connection once it read the query: writes `bytes`, then closes its side when `close`,
 /// or holds the connection open, until the client goes either way.
 struct Reply {
@@ -44,9 +46,8 @@ fn primary(udp: Option<Datagram>, scripts: Vec<Script>) -> SocketAddr {
     let addr = socket.local_addr().expect("bound");
     if let Some(udp) = udp {
         thread::spawn(move || {
-            let mut buf = vec![0; 65535];
-            while let Ok((len, client)) = socket.recv_from(&mut buf) {
-                for datagram in udp(&buf[..len]) {
+            while let Some((query, client)) = read_message(&socket) {
+                for datagram in udp(&query) {
                     socket.send_to(&datagram, client).expect("sent");
                 }
             }

@@ -168,7 +168,8 @@ fn serial(server: &Server) -> u32 {
         .serial
 }
 
-/// A NOTIFY of the cluster domain on `socket`, within [`PATIENCE`].
+/// A NOTIFY of the cluster domain on `socket`, within [`PATIENCE`]. The sender's port is not known, so the socket is
+/// not connected: a datagram that is no DNS message is a stray of the kind [`crate::util::udp_to`] names, skipped.
 fn notified(socket: &UdpSocket) -> bool {
     let mut buf = [0; 512];
     let start = Instant::now();
@@ -176,7 +177,10 @@ fn notified(socket: &UdpSocket) -> bool {
         let Ok(len) = socket.recv(&mut buf) else {
             continue;
         };
-        let notify = Message::decode(&buf[..len]).expect("a message").message;
+        let Ok(notify) = Message::decode(&buf[..len]) else {
+            continue;
+        };
+        let notify = notify.message;
         if notify.header.opcode == Opcode::NOTIFY
             && notify
                 .questions
