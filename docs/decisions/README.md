@@ -67,7 +67,7 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D57 [server](server.md) (amended by D64, D104, D115, D118, D120): `dedensd` downloads blocklists and allowlists with `ureq`
 - D58 [server](server.md) (amended by D110, D120): a blocklist holds a keyed 64-bit SipHash of each name
 - D59 [wire format](wire-format.md): fixed wire layouts are `zerocopy` big-endian structs
-- D60 [transports](transports.md): encrypted transports before DNSSEC; DoT is TLS over D27's TCP
+- D60 [transports](transports.md) (amended by D238): encrypted transports before DNSSEC; DoT is TLS over D27's TCP
 - D61 [transports](transports.md) (amended by D109, D119, D175): DoQ through compio's QUIC, no QUIC of our own
 - D62 [transports](transports.md) (amended by D82, D83): DoH waits for compio's tokio I/O traits; no adapter of our own
 - D63 [server](server.md) (amended by D123): one 65535-byte reply buffer per thread, replies copied out
@@ -238,3 +238,4 @@ assigned). A replaced decision is marked superseded, and an amendment is named i
 - D235 [server](server.md): the NSEC3 salt has no bound of its own, only 150 iterations: 255 octets multiply a denial's blocks by at most 5, 60 µs at both bounds, no server or validator refuses it; the random-subdomain flood is RRL's (D113)
 - D236 [server](server.md): the UDP replies queued while no send is in flight go out by one `sendmmsg` on Linux, a lone reply by `sendto`: the kernel's cycles a query 9 % fewer at the common rate
 - D237 [server](server.md): the bisections keep `memcmp` on musl and the second bisection: a word-wise key compare with a parent walk saves about 0.2 µs a query, under the 0.3 gate, and slows a splice 15 to 25 %
+- D238 [transports](transports.md): X25519MLKEM768 in every TLS session: rustls' ring provider rebuilt from its public parts with the hybrid group (`ml-kem`, ring's X25519), offered first with an X25519 share; a rustls server takes it whenever offered

@@ -14,7 +14,7 @@ use compio::rustls::pki_types::CertificateDer;
 use compio::rustls::server::WebPkiClientVerifier;
 use compio::rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use data_encoding::BASE64;
-use dedens_net::tls::ring_provider;
+use dedens_net::tls::provider;
 use dedens_testkit::certificates::Certificates;
 use dedens_testkit::kubernetes::{MINORS, Request};
 use dedensd::kubernetes::Resource;
@@ -257,7 +257,7 @@ pub(crate) fn tls(
     certificates: &Certificates,
     clients: Option<&CertificateDer<'static>>,
 ) -> ServerConfig {
-    let provider = ring_provider();
+    let provider = provider();
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("TLS versions");

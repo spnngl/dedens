@@ -99,6 +99,12 @@ metrics = "0.25.1"
 # huge pages off (`.cargo/config.toml`).
 mimalloc = { version = "0.1.52", features = ["secure"] }
 metrics-util = { version = "0.21.0", default-features = false }
+# D238: ML-KEM-768 of TLS's X25519MLKEM768, the version x-wing builds; "hazmat" for the encapsulation of randomness
+# drawn by the provider (x-wing turns it on already), keys wiped when dropped.
+ml-kem = { version = "0.3.8", default-features = false, features = [
+  "hazmat",
+  "zeroize",
+] }
 # D122: dedensd's privilege drop (`setuid`, `setgid`, `initgroups`, user and group lookup, `PR_SET_NO_NEW_PRIVS`), the
 # libc calls without `unsafe` of our own. Its `setuid` is libc's, which changes every thread. D174: `uname`, the
 # kernel release that picks the driver. D195: `RLIMIT_NOFILE`, raised for the recurse stage's sockets.
@@ -136,6 +142,10 @@ salsa20 = { version = "0.11.0", default-features = false, features = [
 ] }
 # D60: the OS trust store for DNS over TLS, as ureq's for the list downloads.
 rustls-platform-verifier = "0.7.1"
+# D238: the signature algorithms of our ring provider, ring's as rustls takes them; the version rustls builds.
+rustls-webpki = { version = "0.103.17", default-features = false, features = [
+  "ring",
+] }
 # D50: the upstream UDP pool's receive without waiting, into the buffer its sockets share; compio already builds it.
 rustix = { version = "1.1.6", default-features = false, features = [
   "net",
@@ -174,7 +184,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 turmoil = "0.7.2"
 unicode-script = "0.5.8"
 # D57: dedensd's list downloads, blocking on a thread of their own; the OS trust store ("platform-verifier"). No
-# "gzip", see D104. "rustls-no-provider": the crypto is `dedens_net::tls::ring_provider`, D60; ureq's "rustls" is aws-lc-rs.
+# "gzip", see D104. "rustls-no-provider": the crypto is `dedens_net::tls::provider`, D60; ureq's "rustls" is aws-lc-rs.
 ureq = { version = "3.6.0", default-features = false, features = [
   "platform-verifier",
   "rustls-no-provider",

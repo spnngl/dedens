@@ -2,7 +2,8 @@
 //! frames.
 //!
 //! - Listening over TLS (RFC 7858) and QUIC (RFC 9250), on addresses behind `tls://` and `quic://` with the certificate
-//!   of `tls` (D66), replaced by a reload.
+//!   of `tls` (D66), replaced by a reload, X25519MLKEM768 taken whenever a client offers it
+//!   (draft-ietf-tls-ecdhe-mlkem-05, D238).
 //! - `dedensd` over real sockets on loopback: forwarding over UDP and TCP to a responder that answers captured bytes,
 //!   several queries on one TCP connection (RFC 7766 §6.2.1), SERVFAIL when upstream stays silent, a start that fails
 //!   on a taken address with its text events coloured as `NO_COLOR` and `CLICOLOR_FORCE` say (D169), SIGTERM and
@@ -24,16 +25,19 @@ use compio::quic::{
     ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, TransportConfig, VarInt,
 };
 use compio::runtime::Runtime;
+use compio::rustls::crypto::ring::kx_group;
+use compio::rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use compio::rustls::pki_types::ServerName;
 use compio::rustls::version::TLS13;
-use compio::rustls::{ClientConfig as TlsConfig, RootCertStore};
+use compio::rustls::{ClientConfig as TlsConfig, ClientConnection, NamedGroup, RootCertStore};
 use dedens_net::client::{Client, ClientError};
 use dedens_net::exchange::Options;
 use dedens_net::quic::read_message;
-use dedens_net::tls::{Trust, ring_provider};
+use dedens_net::tls::{Trust, X25519MLKEM768, provider};
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Rcode, Transport};
 use dedens_testkit::captured;
-use dedens_testkit::certificates::{Certificates, NAME, certificates, named};
+use dedens_testkit::certificates::{Certificates, NAME, certificates, named, offering};
 use dedens_testkit::responder::Responder;
 
 use crate::util::{
@@ -253,17 +257,83 @@ fn an_unvalidated_quic_client_is_sent_a_retry() {
     assert_eq!(first & 0xB0, 0xB0, "the first byte {first:#04x}");
 }
 
-/// A `DoQ` connection to `addr` of a client that pings every second, so that only the server's own timers end it, with
-/// `window` bytes of flow control credit for what the server sends.
-async fn pinging(addr: SocketAddr, ca: &Certificates, window: u32) -> Connection {
+/// A TLS 1.3 client configuration of `provider` trusting the authority of `ca`, for protocol `alpn`.
+fn client_tls(ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) -> TlsConfig {
     let mut roots = RootCertStore::empty();
     roots.add(ca.ca.clone()).expect("a root");
-    let mut tls = TlsConfig::builder_with_provider(ring_provider())
+    let mut tls = TlsConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .expect("TLS 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![b"doq".to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls
+}
+
+/// The key exchange group `dedensd` at `addr` takes in a TLS handshake with a client of `groups`.
+fn negotiated(
+    addr: SocketAddr,
+    ca: &Certificates,
+    groups: &[&'static dyn SupportedKxGroup],
+) -> NamedGroup {
+    let config = Arc::new(client_tls(ca, offering(groups), b"dot"));
+    let name = ServerName::try_from(NAME).expect("a server name");
+    let mut connection = ClientConnection::new(config, name).expect("a TLS connection");
+    let mut socket = TcpStream::connect(addr).expect("connected");
+    while connection.is_handshaking() {
+        connection.complete_io(&mut socket).expect("a handshake");
+    }
+    connection
+        .negotiated_key_exchange_group()
+        .expect("a group")
+        .name()
+}
+
+/// D238: `dedensd` takes X25519MLKEM768 from a client offering it, first or not, as a rustls server does, and
+/// X25519 from one without it; over QUIC, a client of the hybrid alone, its `ClientHello` past one Initial packet,
+/// is answered.
+#[test]
+fn the_hybrid_is_taken_whenever_offered() {
+    let upstream = Responder::start(&["a"]);
+    let ca = certificates();
+    let (server, ..) = listening(&ca, upstream.addr);
+    let cases: [(&[&'static dyn SupportedKxGroup], _); 4] = [
+        (&[X25519MLKEM768], NamedGroup::X25519MLKEM768),
+        (
+            &[X25519MLKEM768, kx_group::X25519],
+            NamedGroup::X25519MLKEM768,
+        ),
+        (
+            &[kx_group::X25519, X25519MLKEM768],
+            NamedGroup::X25519MLKEM768,
+        ),
+        (&[kx_group::X25519], NamedGroup::X25519),
+    ];
+    for (groups, group) in cases {
+        assert_eq!(negotiated(server.addr, &ca, groups), group, "{groups:?}");
+    }
+    Runtime::new().expect("a runtime").block_on(async {
+        let hybrid = offering(&[X25519MLKEM768]);
+        let connection = pinging_with(server.addr, &ca, 1 << 20, hybrid).await;
+        let reply = on_new_stream(&connection, framed(&query_for("a", 0))).await;
+        assert_eq!(reply.rcode(), Rcode::NOERROR);
+    });
+}
+
+/// A `DoQ` connection to `addr` of a client that pings every second, so that only the server's own timers end it, with
+/// `window` bytes of flow control credit for what the server sends.
+async fn pinging(addr: SocketAddr, ca: &Certificates, window: u32) -> Connection {
+    pinging_with(addr, ca, window, provider()).await
+}
+
+/// [`pinging`] with the crypto of `provider`.
+async fn pinging_with(
+    addr: SocketAddr,
+    ca: &Certificates,
+    window: u32,
+    provider: Arc<CryptoProvider>,
+) -> Connection {
+    let tls = client_tls(ca, provider, b"doq");
     let tls = QuicClientConfig::try_from(tls).expect("QUIC's initial suite");
     let mut transport = TransportConfig::default();
     transport

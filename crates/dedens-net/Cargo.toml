@@ -23,9 +23,15 @@ getrandom.workspace = true
 http.workspace = true
 pin-project-lite.workspace = true
 idna = { workspace = true, optional = true }
+# D238: X25519MLKEM768.
+ml-kem.workspace = true
 rand_core.workspace = true
+# D238: the randomness of the TLS provider, as rustls' ring provider draws it.
+ring.workspace = true
 rustix.workspace = true
 rustls-platform-verifier.workspace = true
+# D238: the signature algorithms of the TLS provider.
+rustls-webpki.workspace = true
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
 zeroize.workspace = true

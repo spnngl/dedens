@@ -8,3 +8,7 @@ compio. Measure a transport change with `just bench-dnsperf <base> forward` or `
   (silence, a closed connection, a response that does not authenticate) must mark the resolver `stale`, or a
   rotated key is asked with until the hour is out. The test resolver of `tests/dnscrypt.rs` is D97's resolver half:
   keep it so, not a second implementation of the draft.
+- `tls::provider` (D238) is rustls' ring provider rebuilt by hand: at a rustls bump, the test comparing it with
+  the deprecated `ring::default_provider` says whether rustls changed its suites or signature list; follow it, then
+  check `cargo tree -i aws-lc-rs` stays empty. The order of `kx_groups` is the client's alone: a rustls server ranks
+  post-quantum groups first whatever it says.

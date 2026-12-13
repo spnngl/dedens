@@ -164,6 +164,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
 ## DNSSEC and experimental transports
 
 - ODoQ (Oblivious DNS over QUIC): no RFC exists. Default: dropped; revisit when the IETF publishes one.
+- A `dedensd` that prefers X25519 to X25519MLKEM768 (D238): rustls ranks post-quantum groups first whatever the
+  provider's order, so the hybrid's cost falls on every client offering it. Over TCP, compio's `LazyConfigAcceptor`
+  could pick a configuration without the hybrid when a ClientHello offers X25519 too; quinn has no such hook for
+  QUIC. Default: the rustls rank; revisit if the handshake's cost shows in a `dedensd` bench.
 - Ed448 (algorithm 16, RFC 8080): `ring` has no Ed448. Default: unsupported, so a zone signed with it is
   insecure (RFC 6840 §5.2); a pure-Rust crate only if a signed zone in use needs it.
 - SHA-1 switch: RFC 9905 §2 tells operators of validating resolvers to treat RSASHA1, RSASHA1-NSEC3-SHA1 and their
@@ -387,7 +391,7 @@ Open questions, each with its proposed default. Once answered, record the outcom
   kdig's `+tsig` (the TSIG record in the output): default: `-y`/`-k` in kdig's one-line format only. XoT (RFC 9103,
   a transfer over TLS) and `+onesoa`: default: refused as usage errors.
 - XoT over TLS 1.2 (D214): RFC 9103 §7.2 says XoT MUST use TLS 1.3 only, and the DoT listener takes TLS 1.2 too
-  (D66, `crates/dedens-net/src/tls.rs` `acceptor`); compio-tls's `TlsStream` tells the ALPN agreed, not the
+  (D66, `crates/dedens-net/src/tls/mod.rs` `acceptor`); compio-tls's `TlsStream` tells the ALPN agreed, not the
   version, so a transfer over TLS 1.2 is served. Knot's and NSD's TLS are 1.3 only (`knot_tls_priority`,
   `src/libknot/quic/tls_common.c`; `server_tls_ctx_create`, NSD's `server.c`). Default: DoT TLS 1.3 only, for every
   client, as Knot and NSD; alternative: accept with `rustls` directly and refuse a transfer over 1.2 with EDE 21.

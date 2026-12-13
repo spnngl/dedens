@@ -27,7 +27,7 @@ it, their code does not do it; "partial": what is missing follows.
 | Feature | dedens | TelltaleDNS |
 |---|---|---|
 | UDP, TCP | `crates/dedens-net/src/udp.rs`, `crates/dedens-net/src/tcp.rs` (D27, D65) | `crates/telltale-upstream/src/upstream.rs`, `crates/telltale-upstream/src/conn.rs` (UPS-001 P0) |
-| DoT | `crates/dedens-net/src/tls.rs` (D65) | `crates/telltale-upstream/src/conn.rs`, SPKI pins (UPS-001 P0) |
+| DoT | `crates/dedens-net/src/tls/mod.rs` (D65) | `crates/telltale-upstream/src/conn.rs`, SPKI pins (UPS-001 P0) |
 | DoH, HTTP/2 | no (HTTP/3 only) | `crates/telltale-upstream/src/doh.rs` (UPS-001 P0) |
 | DoH, HTTP/3 | `crates/dedens-net/src/http3.rs` (D83, D84) | `crates/telltale-upstream/src/doh3.rs` (UPS-002 P1); partial: `http_version = "auto"` never upgrades |
 | DoQ | `crates/dedens-net/src/quic.rs` (D65) | `crates/telltale-upstream/src/doq.rs` (UPS-002 P1) |
@@ -239,11 +239,11 @@ status there and one file. TelltaleDNS's "via hickory" means the code is hickory
 | 7766 | partial (`apps/dedensd/src/serve/tcp.rs`) | `crates/telltale-net/src/tcp.rs` |
 | 7828 | partial: client (`crates/dedens-net/src/tcp.rs`) | no |
 | 7830, 8467 | done (`crates/dedens-server/src/reply.rs`) | no |
-| 7858 | partial (`crates/dedens-net/src/tls.rs`) | `crates/telltale-net/src/tls.rs` |
+| 7858 | partial (`crates/dedens-net/src/tls/mod.rs`) | `crates/telltale-net/src/tls.rs` |
 | 7871 | partial: format, scoped answers not cached (`crates/dedens-proto/src/edns/subnet.rs`) | partial: no pass-through, scope ignored (`crates/telltale-upstream/src/upstream.rs`) |
 | 7873, 9018 | partial (`crates/dedens-server/src/cookie.rs`) | no |
 | 8080 | partial: no Ed448 (`crates/dedens-dnssec/src/crypto/verify.rs`) | partial: no Ed448, via hickory |
-| 8310 | partial (`crates/dedens-net/src/tls.rs`) | partial: strict, SPKI pins (`crates/telltale-upstream/src/tls.rs`) |
+| 8310 | partial (`crates/dedens-net/src/tls/mod.rs`) | partial: strict, SPKI pins (`crates/telltale-upstream/src/tls.rs`) |
 | 8482 | partial (`crates/dedens-server/src/reply.rs`) | `crates/telltale/src/pipeline.rs` (DNS-019 P0) |
 | 8484 | partial: HTTP/3 (`crates/dedens-net/src/doh.rs`) | `crates/telltale-net/src/doh.rs` (DNS-003 P0) |
 | 8659 | done (`crates/dedens-proto/src/rdata/caa.rs`) | partial: type number only |

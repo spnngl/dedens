@@ -45,16 +45,15 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   `Forged`, not `TimedOut`: "no response after N queries, responses with a wrong cookie dropped (RFC 7873
   §5.3)", so a packet cache answering with an earlier client's cookie is told from silence (UncensoredDNS,
   D67). Exit code 9, as a timeout (D33).
-- D60 (amends D2) Encrypted transports come before DNSSEC: DoT, then DoQ and DoH, each in the client and CLI
+- D60 (amends D2; amended by D238) Encrypted transports come before DNSSEC: DoT, then DoQ and DoH, each in the client and CLI
   first, then in `dedensd`. DoT (RFC 7858) is D27's TCP connection with a TLS session on it: one pipelined
   connection per server, the same idle, keepalive and retry rules. The TLS stream splits into halves locked only
   while polled (futures-util); compio's split holds its lock across a read and would stall the writer. rustls
   with ring, which D71 has in the lock; TLS 1.2 and 1.3 (RFC 8310 §9); ALPN `dot` (RFC 9461 §4.1).
-  - One crypto provider for every session, `dedens_net::tls::ring_provider`, `ureq`'s downloads included (they
-    are given it, with `ureq`'s `rustls-no-provider`: its `rustls` feature chooses aws-lc-rs since 3.6.0). rustls
-    0.23.48 deprecates its ring provider for lack of post-quantum key exchange; that one call allows the lint.
-    Rejected: aws-lc-rs for the post-quantum groups (a C build, cmake on every target, a second backend beside
-    `ring`, D71). Revisit when a peer we query demands a post-quantum group, or `ring` drops the provider.
+  - One crypto provider for every session, `dedens_net::tls::provider`, `ureq`'s downloads included (they
+    are given it, with `ureq`'s `rustls-no-provider`: its `rustls` feature chooses aws-lc-rs since 3.6.0). Its
+    groups and how it is built: D238. Rejected: aws-lc-rs for the post-quantum groups (a C build, cmake on every
+    target, a second backend beside `ring`, D71).
   - Strict privacy profile by default (RFC 8310 §6.6): the OS trust store (`rustls-platform-verifier`, as D57),
     and the certificate must hold the name after `#`, else the host name given, else the address (§8.1).
     `--tls-ca=FILE` trusts the authorities of a PEM file instead; `--tls-insecure` any certificate, for tests.
@@ -1037,3 +1036,19 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   kernel time is the socket's own work, which a syscall does not cut, and the bar to keep the change was 10%
   fewer kernel instructions with the CPU past the noise. Left: fewer sockets, which D190 rejects (a kept port
   is known to whoever saw a query through it).
+- D238 (amends D60) Every TLS session, client and server, has the post-quantum hybrid X25519MLKEM768
+  (draft-ietf-tls-ecdhe-mlkem-05, group `0x11EC`). `dedens_net::tls::provider` is rustls' ring provider, which
+  rustls 0.23.48 deprecates for want of it, rebuilt from its public parts: ring's cipher suites, randomness and key
+  loading, and rustls-webpki's ring signature algorithms, the list rustls keeps private (a test compares it with
+  the deprecated provider's, the one call left). `tls::X25519MLKEM768` follows the draft's §4: ML-KEM-768 of the
+  `ml-kem` crate (D101's version, its randomness drawn from the provider), X25519 rustls' ring group, a share of
+  a wrong length, an encapsulation key failing FIPS 203's check or an all-zero X25519 secret refused; a tampered
+  ciphertext gives another secret (implicit rejection).
+  - A client offers the hybrid, X25519, P-256, P-384, and sends shares of the first two with one X25519 key, as
+    rustls does for aws-lc-rs: a classical server costs no retry. D60's order put P-384 first. Live on
+    2026-12-13 (`just tls-live`): Cloudflare and Google over DoT and DoH and AdGuard over DoT took the hybrid,
+    Quad9 over DoT X25519, each without a retry.
+  - A rustls server ignores its provider's order: of the groups both offer it takes a post-quantum one, then
+    P-384, then the client's order (`NamedGroup::rank`). `dedensd` takes the hybrid from any client offering it.
+    Rejected: a server preferring X25519 (no hook in rustls; a config chosen per ClientHello by rustls'
+    `Acceptor` has no QUIC counterpart in quinn); `rustls-post-quantum` and aws-lc-rs (D60); ML-KEM of our own.

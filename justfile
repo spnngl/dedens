@@ -711,6 +711,10 @@ providers:
 odoh-live:
     cargo test -p dedens-net --features odoh --test tests -- --ignored odoh:: --nocapture
 
+# The key exchange group public DoT and DoH servers take from our client: X25519MLKEM768 (D238).
+tls-live:
+    cargo test -p dedens-net --test tests -- --ignored tls::live --nocapture
+
 # `dedensd` as an Oblivious DoH target for Cloudflare's odoh-rs over HTTP/3 (aioquic): needs uv and the network.
 odoh-interop:
     uv run tests/interop/odoh.py
