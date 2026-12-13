@@ -168,27 +168,28 @@ impl Outbox {
 
 /// Sends what `outbox` queues, [`UDP_SENDS`] at once at most, never ends. The tasks answering queue replies without
 /// waiting for them to go out, so one turn of the runtime sends all they made in one submission, not one for each
-/// task (`io_uring_enter` 0.255 → 0.005 a query, D123). A lone reply, nothing in flight nor behind it, goes out at
-/// once by one `sendto`: on the ring it would cost another turn of the runtime and another `io_uring_enter`.
+/// task (`io_uring_enter` 0.255 → 0.005 a query, D123). With nothing in flight, the replies queued go out at once
+/// ([`send_at_once`]): on the ring they would cost another turn of the runtime and another `io_uring_enter`.
 pub(super) async fn send_replies(socket: &impl Udp, outbox: &Outbox) {
     let mut sending = FuturesUnordered::new();
+    let mut queued = Vec::with_capacity(UDP_SENDS);
     poll_fn(|cx| {
         loop {
+            if sending.is_empty() {
+                while queued.len() < UDP_SENDS
+                    && let Poll::Ready(outgoing) = outbox.poll_next(cx)
+                {
+                    queued.push(outgoing);
+                }
+                send_at_once(socket, outbox, &mut queued);
+            }
+            // What a full socket refused, then what comes while sends are in flight, go on the ring.
+            for Outgoing { reply, peer } in queued.drain(..) {
+                sending.push(send(socket, reply, peer));
+            }
             while sending.len() < UDP_SENDS
                 && let Poll::Ready(Outgoing { reply, peer }) = outbox.poll_next(cx)
             {
-                if sending.is_empty() {
-                    match socket.try_send_to(&reply, peer) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        sent => {
-                            if let Err(error) = sent {
-                                tracing::debug!(%error, %peer, "UDP send");
-                            }
-                            outbox.give_back(reply.into_inner());
-                            continue;
-                        }
-                    }
-                }
                 sending.push(send(socket, reply, peer));
             }
             // A send that ended makes room for a reply the queue already holds, which wakes no one.
@@ -203,6 +204,36 @@ pub(super) async fn send_replies(socket: &impl Udp, outbox: &Outbox) {
         }
     })
     .await;
+}
+
+/// Sends `queued` without waiting, in order: a lone reply by one `sendto` (D123), more by one `sendmmsg`, not one
+/// `sendto` each (D236). Keeps the replies from the first the full socket refuses on; drops one it refuses for
+/// another reason, as the network would lose it.
+fn send_at_once(socket: &impl Udp, outbox: &Outbox, queued: &mut Vec<Outgoing>) {
+    let mut sent = 0;
+    while let rest @ [first, more @ ..] = &queued[sent..] {
+        let result = if more.is_empty() {
+            socket.try_send_to(&first.reply, first.peer).map(|_| 1)
+        } else {
+            socket.try_send_many(
+                rest.iter()
+                    .map(|outgoing| (&*outgoing.reply, outgoing.peer)),
+            )
+        };
+        match result {
+            // `Udp::try_send_many` says 1 to all of them; a count out of that is clamped, not trusted.
+            Ok(count @ 1..) => sent = (sent + count).min(queued.len()),
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                tracing::debug!(%error, peer = %first.peer, "UDP send");
+                sent += 1;
+            }
+            // The socket is full, or sent none, which a loop would never leave.
+            Ok(0) | Err(_) => break,
+        }
+    }
+    for Outgoing { reply, .. } in queued.drain(..sent) {
+        outbox.give_back(reply.into_inner());
+    }
 }
 
 /// Receives that failed in a row on one task of a UDP socket, which decide how long it waits before the next (D107).
@@ -678,15 +709,18 @@ mod tests {
         const REPLIES: usize = 10;
         let runtime = Runtime::new().expect("a runtime");
         runtime.block_on(async {
-            let server = Counted::new(false).await;
+            let server = Counted::new(usize::MAX).await;
             let client = client();
             let peer = client.local_addr().expect("its address");
             let outbox = Outbox::new();
-            // An IPv6 peer, from an IPv4 socket: the kernel refuses it.
+            // An IPv6 peer, from an IPv4 socket: the kernel refuses it, first and among others.
             let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9));
             outbox.push(outbox.buffer(), 2, refused).await;
             for number in 0..REPLIES {
                 queue_number(&outbox, number, peer).await;
+                if number == REPLIES / 2 {
+                    outbox.push(outbox.buffer(), 2, refused).await;
+                }
             }
             let sending = send_replies(&server, &outbox);
             let receiving =
@@ -700,20 +734,28 @@ mod tests {
         });
     }
 
-    /// A loopback socket that counts the sends it takes on the ring, and whose send buffer is full to
-    /// [`Udp::try_send_to`] when `full`.
+    /// A loopback socket that counts its sends on the ring and at once, and whose send buffer takes `room`
+    /// datagrams more from sends at once: it is full at 0.
     #[derive(Debug)]
     struct Counted {
         socket: UdpSocket,
-        full: bool,
+        room: Cell<usize>,
         ring: Cell<usize>,
+        /// [`Udp::try_send_to`]'s.
+        lone: Cell<usize>,
+        /// [`Udp::try_send_many`]'s.
+        many: Cell<usize>,
     }
 
     impl Counted {
-        async fn new(full: bool) -> Self {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bound");
-            let ring = Cell::new(0);
-            Self { socket, full, ring }
+        async fn new(room: usize) -> Self {
+            Self {
+                socket: UdpSocket::bind("127.0.0.1:0").await.expect("bound"),
+                room: Cell::new(room),
+                ring: Cell::new(0),
+                lone: Cell::new(0),
+                many: Cell::new(0),
+            }
         }
     }
 
@@ -754,38 +796,72 @@ mod tests {
         }
 
         fn try_send_to(&self, buffer: &[u8], peer: SocketAddr) -> io::Result<usize> {
-            if self.full {
+            self.lone.set(self.lone.get() + 1);
+            if self.room.get() == 0 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
+            self.room.set(self.room.get() - 1);
             Udp::try_send_to(&self.socket, buffer, peer)
+        }
+
+        fn try_send_many<'a>(
+            &self,
+            datagrams: impl Iterator<Item = (&'a [u8], SocketAddr)>,
+        ) -> io::Result<usize> {
+            self.many.set(self.many.get() + 1);
+            let room = self.room.get();
+            if room == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let sent = Udp::try_send_many(&self.socket, datagrams.take(room))?;
+            self.room.set(room.saturating_sub(sent));
+            Ok(sent)
         }
     }
 
-    /// Queues [`UDP_SENDS`] replies for `client`, then sends them from `server`, and says how many went on the ring.
-    async fn ring_sends(server: &Counted) -> usize {
+    /// Queues `replies` replies for `client`, then sends them from `server`.
+    async fn send_all(server: &Counted, replies: usize) {
         let client = client();
         let peer = client.local_addr().expect("its address");
         let outbox = Outbox::new();
-        for number in 0..UDP_SENDS {
+        for number in 0..replies {
             queue_number(&outbox, number, peer).await;
         }
-        let receiving = compio::time::timeout(Duration::from_secs(5), numbers(&client, UDP_SENDS));
+        let receiving = compio::time::timeout(Duration::from_secs(5), numbers(&client, replies));
         let sending = send_replies(server, &outbox);
         let Either::Left((seen, _)) = select(pin!(receiving), pin!(sending)).await else {
             panic!("the sender never ends");
         };
         let seen = seen.expect("every reply within 5 s");
         assert!(seen.iter().all(|seen| *seen), "a reply never came");
-        server.ring.get()
     }
 
     /// D123: a reply with no send in flight goes out at once, by a system call of its own, not on the ring: at a low
     /// rate a send on the ring costs a turn of the runtime more.
     #[test]
-    fn replies_with_no_send_in_flight_go_out_at_once() {
+    fn a_lone_reply_goes_out_at_once() {
         let runtime = Runtime::new().expect("a runtime");
         runtime.block_on(async {
-            assert_eq!(ring_sends(&Counted::new(false).await).await, 0);
+            let server = Counted::new(usize::MAX).await;
+            send_all(&server, 1).await;
+            assert_eq!(
+                (server.ring.get(), server.lone.get(), server.many.get()),
+                (0, 1, 0)
+            );
+        });
+    }
+
+    /// D236: the replies queued with no send in flight go out at once, by one system call for them all.
+    #[test]
+    fn replies_with_no_send_in_flight_go_out_at_once_together() {
+        let runtime = Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let server = Counted::new(usize::MAX).await;
+            send_all(&server, UDP_SENDS).await;
+            assert_eq!(
+                (server.ring.get(), server.lone.get(), server.many.get()),
+                (0, 0, 1)
+            );
         });
     }
 
@@ -794,7 +870,25 @@ mod tests {
     fn replies_a_full_socket_refuses_go_out_on_the_ring() {
         let runtime = Runtime::new().expect("a runtime");
         runtime.block_on(async {
-            assert_eq!(ring_sends(&Counted::new(true).await).await, UDP_SENDS);
+            let server = Counted::new(0).await;
+            send_all(&server, UDP_SENDS).await;
+            assert_eq!(server.ring.get(), UDP_SENDS);
+        });
+    }
+
+    /// D236: a socket that fills while a batch goes out keeps the replies it took, and the ring sends the rest, each
+    /// reply once: one `sendmmsg` takes some, the next is refused.
+    #[test]
+    fn replies_a_socket_filling_up_refuses_go_out_on_the_ring() {
+        const ROOM: usize = 5;
+        let runtime = Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let server = Counted::new(ROOM).await;
+            send_all(&server, UDP_SENDS).await;
+            assert_eq!(
+                (server.ring.get(), server.lone.get(), server.many.get()),
+                (UDP_SENDS - ROOM, 0, 2)
+            );
         });
     }
 

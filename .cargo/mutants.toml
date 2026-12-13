@@ -179,7 +179,9 @@ exclude_re = [
   'resolver\.rs:\d+:\d+: replace match guard error\.is_local\(\) with false in Shared::answer$',
   # dedens-sim: a connection whose reply could not be written is read on until the read fails too: the same end.
   'resolver\.rs:\d+:\d+: replace \|= with &= in connection$',
-  # One UDP send more in flight than `UDP_SENDS`: no peer can tell how many replies go out in one submission.
+  # One UDP send more in flight than `UDP_SENDS`: no peer can tell how many replies go out in one submission. Nor
+  # one reply more queued for `send_at_once` (D236): the outbox holds `UDP_SENDS` at most, so `queued` never reaches
+  # one more.
   'serve/udp\.rs:\d+:\d+: replace < with <= in send_replies$',
   # A connection closed 10 s after `GOAWAY` or a nanosecond later: equal `Instant`s never happen.
   'serve/h3_budget\.rs:\d+:\d+: replace > with >= in Budget::check$',

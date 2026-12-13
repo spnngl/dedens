@@ -187,6 +187,29 @@ pub trait Udp: Debug + 'static {
     ///
     /// `WouldBlock` when the socket's send buffer is full, or the error of the send.
     fn try_send_to(&self, buffer: &[u8], peer: SocketAddr) -> io::Result<usize>;
+
+    /// Sends each buffer as one datagram to its peer without waiting, in order, and stops at the first that fails:
+    /// how many went, from 1 to the number of datagrams (none only when there are none). As many
+    /// [`Udp::try_send_to`] by default; one system call on Linux (D236). A wrapper forwards this too, or its sends
+    /// cost a system call each.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first, as [`Udp::try_send_to`]'s; that of a later one is left for the next call.
+    fn try_send_many<'a>(
+        &self,
+        datagrams: impl Iterator<Item = (&'a [u8], SocketAddr)>,
+    ) -> io::Result<usize> {
+        let mut sent = 0;
+        for (buffer, peer) in datagrams {
+            match self.try_send_to(buffer, peer) {
+                Ok(_) => sent += 1,
+                Err(error) if sent == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(sent)
+    }
 }
 
 /// A datagram received by [`Udp::recv_multi`]: its buffer goes back to the pool when it drops.
@@ -356,6 +379,37 @@ impl Udp for UdpSocket {
             &peer,
         )?)
     }
+
+    /// One `sendmmsg` with `MSG_DONTWAIT`, as [`Udp::try_send_to`].
+    #[cfg(target_os = "linux")]
+    fn try_send_many<'a>(
+        &self,
+        datagrams: impl Iterator<Item = (&'a [u8], SocketAddr)>,
+    ) -> io::Result<usize> {
+        use rustix::net::addr::SocketAddrArg;
+        use rustix::net::{MMsgHdr, SendAncillaryBuffer};
+
+        let (buffers, peers): (Vec<_>, Vec<_>) = datagrams
+            .map(|(buffer, peer)| (io::IoSlice::new(buffer), peer.as_any()))
+            .unzip();
+        let mut controls: Vec<_> = buffers
+            .iter()
+            .map(|_| SendAncillaryBuffer::default())
+            .collect();
+        let mut messages: Vec<_> = peers
+            .iter()
+            .zip(&buffers)
+            .zip(&mut controls)
+            .map(|((peer, buffer), control)| {
+                MMsgHdr::new_with_addr(peer, std::slice::from_ref(buffer), control)
+            })
+            .collect();
+        Ok(rustix::net::sendmmsg(
+            self,
+            &mut messages,
+            rustix::net::SendFlags::DONTWAIT,
+        )?)
+    }
 }
 
 impl Datagram for RecvFromMultiResult {
@@ -395,12 +449,14 @@ impl Stream for TcpStream {
 mod tests {
     use std::cell::Cell;
     use std::future::{pending, ready};
+    use std::io;
     use std::net::Ipv4Addr;
     use std::rc::Rc;
     use std::time::Duration;
 
+    use compio::buf::{IoBuf, IoBufMut};
     use compio::runtime::Runtime;
-    use futures_util::StreamExt;
+    use futures_util::{Stream, StreamExt};
 
     use super::{BufResult, Compio, Datagram, Instant, Io, SocketAddr, TimedOut, Udp, UdpSocket};
 
@@ -435,6 +491,95 @@ mod tests {
             // The trait's, not compio's own of the same name.
             assert_eq!(Datagram::data(&datagram), b"query");
             assert_eq!(datagram.peer(), sender.local_addr().ok());
+        });
+    }
+
+    /// Four datagrams to `to`, but the third, to an IPv6 peer, which an IPv4 socket refuses.
+    fn datagrams(to: SocketAddr) -> Vec<(&'static [u8], SocketAddr)> {
+        let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1));
+        vec![(b"a", to), (b"b", to), (b"no", refused), (b"c", to)]
+    }
+
+    /// A loopback socket that forwards everything to a real one but [`Udp::try_send_many`]: the default's.
+    #[derive(Debug)]
+    struct OneByOne(UdpSocket);
+
+    impl Udp for OneByOne {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+
+        async fn connect(&self, addr: SocketAddr) -> io::Result<()> {
+            self.0.connect(addr).await
+        }
+
+        async fn recv<B: IoBufMut>(&self, buffer: B) -> BufResult<usize, B> {
+            self.0.recv(buffer).await
+        }
+
+        async fn readable(&self) -> io::Result<()> {
+            Udp::readable(&self.0).await
+        }
+
+        fn try_recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            Udp::try_recv(&self.0, buffer)
+        }
+
+        async fn send<B: IoBuf>(&self, buffer: B) -> BufResult<usize, B> {
+            self.0.send(buffer).await
+        }
+
+        type Datagram = <UdpSocket as Udp>::Datagram;
+
+        fn recv_multi(&self) -> impl Stream<Item = io::Result<Self::Datagram>> {
+            Udp::recv_multi(&self.0)
+        }
+
+        async fn send_to<B: IoBuf>(&self, buffer: B, peer: SocketAddr) -> BufResult<usize, B> {
+            Udp::send_to(&self.0, buffer, peer).await
+        }
+
+        fn try_send_to(&self, buffer: &[u8], peer: SocketAddr) -> io::Result<usize> {
+            Udp::try_send_to(&self.0, buffer, peer)
+        }
+    }
+
+    /// Sends [`datagrams`] by `sender` in the calls D236 says: each stops at the first failure, whose error the next
+    /// call gives. Says what a receiver got.
+    async fn send_many_by(sender: &impl Udp, receiver: &UdpSocket) -> Vec<u8> {
+        let datagrams = datagrams(receiver.local_addr().expect("an address"));
+        let from = |first: usize| sender.try_send_many(datagrams[first..].iter().copied());
+        assert_eq!(from(0).expect("sent"), 2);
+        assert!(from(2).is_err());
+        assert_eq!(from(3).expect("sent"), 1);
+        assert_eq!(from(4).expect("none to send"), 0);
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            let BufResult(len, buffer) = receiver.recv(vec![0; 8]).await;
+            bytes.extend_from_slice(&buffer[..len.expect("received")]);
+        }
+        bytes
+    }
+
+    /// D236: datagrams go out from the first until one fails, by `sendmmsg` on Linux.
+    #[test]
+    fn sending_many_stops_at_the_first_failure() {
+        Runtime::new().expect("a runtime").block_on(async {
+            let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let receiver = UdpSocket::bind(loopback).await.expect("a socket");
+            let sender = UdpSocket::bind(loopback).await.expect("a socket");
+            assert_eq!(send_many_by(&sender, &receiver).await, b"abc");
+        });
+    }
+
+    /// D236: the default of [`Udp::try_send_many`] stops as `sendmmsg` does.
+    #[test]
+    fn the_default_sending_many_stops_at_the_first_failure() {
+        Runtime::new().expect("a runtime").block_on(async {
+            let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let receiver = UdpSocket::bind(loopback).await.expect("a socket");
+            let sender = OneByOne(UdpSocket::bind(loopback).await.expect("a socket"));
+            assert_eq!(send_many_by(&sender, &receiver).await, b"abc");
         });
     }
 

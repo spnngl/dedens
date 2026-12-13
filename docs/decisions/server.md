@@ -1173,13 +1173,13 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     copies); refusing root without `user` (breaks containers); a privileged helper that passes the sockets (a second
     process; socket activation does it with no code: `docs/TODECIDE.md`); `user` off Linux (nothing there is tested).
   - Open (`docs/TODECIDE.md`): the systemd unit, and Kubernetes `securityContext`.
-- D123 (amends D48, D51, D63; builds on D107, D121) Replies to UDP queries go through a queue and one sender a
-  socket, the tasks answering on it drop from four to one, and the `io_uring` flags of D51 stay (audit P2, P12). Each
-  of D48's tasks waited for its reply to go out before receiving again, so each reply cost its own `io_uring_enter`.
-  Now `Outbox` (`serve/udp.rs`), made with the socket beside its supervised loop so a restart (D121) keeps it, takes the
-  replies, made at once or after upstream, in a bounded queue (64) that `send_replies`, one more future of
-  the socket's task, sends from, up to 64 at once: the replies of one turn of the runtime go out in one submission,
-  when they go on the ring (below).
+- D123 (amends D48, D51, D63; builds on D107, D121; amended by D236) Replies to UDP queries go through a queue and
+  one sender a socket, the tasks answering on it drop from four to one, and the `io_uring` flags of D51 stay (audit
+  P2, P12). Each of D48's tasks waited for its reply to go out before receiving again, so each reply cost its own
+  `io_uring_enter`. Now `Outbox` (`serve/udp.rs`), made with the socket beside its supervised loop so a restart
+  (D121) keeps it, takes the replies, made at once or after upstream, in a bounded queue (64) that `send_replies`,
+  one more future of the socket's task, sends from, up to 64 at once: the replies of one turn of the runtime go out
+  in one submission, when they go on the ring (below).
   A task whose reply finds the queue full waits, so nothing grows. The reply buffers move with the replies (D63: a
   task's buffer is no longer owned by its send) and come back as spare ones, at most 64 of 1232 bytes: a socket
   holds at most 1 + 64 queued + 64 sending buffers, 129 × 1232 B ≈ 159 KB a thread, of which 79 KB stay after a
@@ -1205,9 +1205,9 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   - Rejected: `SQPOLL` (D51 again): on the server's core the rates halve; on a core of its own it gains over one core
     but spins it, and two serving threads on the same two cores (D42) gain more in every mode: it loses at equal cores.
   - A reply goes out at once, by one non-blocking `sendto` (`Udp::try_send_to`), while no send is in flight on the
-    ring; on `WouldBlock` it goes on the ring, with the replies queued behind it until those sends end. On the ring,
-    a lone reply's completion ended the runtime's next wait at once: two `io_uring_enter` and two turns a wake-up at
-    a low rate, where Unbound makes one `sendto`. With it the queue is a `VecDeque` and two wakers, not `flume`: a
+    ring (the replies queued together, by one `sendmmsg`: D236); on `WouldBlock` it goes on the ring, with the
+    replies queued behind it until those sends end. On the ring, a lone reply's completion ended the runtime's next
+    wait at once: two `io_uring_enter` and two turns a wake-up at a low rate, where Unbound makes one `sendto`. With it the queue is a `VecDeque` and two wakers, not `flume`: a
     reply queued by the sender's own task wakes no one, and one task answers a socket, not two (D48). Measured (VPS,
     five rounds, `docs/benchmarks.md`, "Where the time goes at the common rate"): cache hits at the common rate,
     1 core, 21.3 → 18.1 µs a query in `forward`'s second pass (Unbound 18.3), 22.3 → 18.2 in `udp` (17.5); at
@@ -1216,7 +1216,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     average, no query lost.
   - Tests: `serve/udp.rs` (`a_full_outbox_makes_the_next_reply_wait`, `queued_replies_are_all_sent_and_their_buffers_reused`,
     `a_failed_send_costs_only_its_reply`, `a_new_sender_sends_what_the_last_one_left_queued`,
-    `replies_with_no_send_in_flight_go_out_at_once`, `replies_a_full_socket_refuses_go_out_on_the_ring`).
+    `a_lone_reply_goes_out_at_once`, `replies_a_full_socket_refuses_go_out_on_the_ring`).
 - D135 (builds on D86, D107) Loom tries every interleaving of the threads of the reload wake-up (`Current`) and of the
   query flights (`Flights`), the two places where `dedensd`'s threads share state by a protocol of their own. D86's
   and D107's tests run real threads, which pass whenever the scheduler misses the bad order; loom runs each order.
@@ -4282,6 +4282,30 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     warned); a bench of denials over chains of 10² to 10⁶ records (`docs/TODECIDE.md`): the lookup is a binary
     search, some 20 comparisons of 20-byte hashes at 10⁶, against a hash of 1 to 755 blocks; a simulator scenario
     of random names against RRL: the limit does not read the name, and `access.rs` tests it.
+- D236 (amends D123) The UDP replies queued while no send is in flight go out together, by one non-blocking
+  `sendmmsg` on Linux (`Udp::try_send_many`, `serve/udp.rs`'s `send_at_once`); a lone reply keeps D123's `sendto`,
+  and what the socket refuses still goes on the ring. Off Linux `try_send_many` is the trait's default, a
+  `try_send_to` a reply. A wrapper that forwards `try_send_to` but not `try_send_many` (the simulator's socket and
+  some tests' do) falls back to it on Linux too: one system call a reply, as before.
+  - Measured (`docs/benchmarks.md`, "Batched UDP sends"), the bench machine, `authoritative`, a temporary count
+    of the replies a wake-up of `send_replies` finds: at the common rate (42 000 q/s) a median of 3, at saturation
+    64, the queue's bound. With them, `dedensd` alone on core 0, A/B/A' of three rounds: `sendto` 1.0 a query →
+    `sendmmsg` 0.23 and `sendto` 0.06, the kernel's cycles 38 349 → 34 864 a query (A' 37 755), the cgroup's CPU
+    11.84 → 11.48 µs (A' 11.74, lower in each round). Its saturation row, 71.6k → 72.8k q/s (A' 69.4k), is within
+    the A/A gap. `just bench-compare authoritative 1`, three runs each in turn, does not resolve the change: Knot
+    rose 3.8 % between the same runs as `dedensd`, and the ratios, 0.83-0.86 → 0.82-0.89 of Knot's, overlap, within
+    the harness's A/A noise (1.10).
+  - Why: three quarters of a query's cycles are the kernel's (D237), and a reply paid a system call's entry, exit
+    and file lookup of its own; a batch pays them once.
+  - Rejected: io_uring's batched submission (the serving loop's ring sends cost a turn of the runtime and an
+    `io_uring_enter` at a low rate, D123's reason for `sendto`); a `sendmmsg` of one reply (the same system call
+    and a header more); keeping the message vectors between batches (the user instructions it adds, 2.9 %, are
+    within the user cycles' noise).
+  - A count out of `Udp::try_send_many`'s contract, 1 to the replies given, cannot hang nor panic the sender:
+    `send_at_once` clamps a count too high, and reads a 0 as a full socket: the replies go on the ring.
+  - Tests: `io.rs` (`sending_many_stops_at_the_first_failure`, `the_default_sending_many_stops_at_the_first_failure`),
+    `serve/udp.rs` (`a_lone_reply_goes_out_at_once`, `replies_with_no_send_in_flight_go_out_at_once_together`,
+    `replies_a_socket_filling_up_refuses_go_out_on_the_ring`, `a_failed_send_costs_only_its_reply`).
 - D237 (amends D206) The bisections keep comparing lookup keys with the slices' `Ord`, `memcmp`, on the musl binary
   too, and the closest encloser of an absent name keeps its second bisection (D206's Algorithm): a word-wise key
   compare with step 04's parent walk saves about 0.2 µs a query, under the speed-up's 0.3 µs gate.
@@ -4294,6 +4318,7 @@ Decisions; the rules and the index are in [`README.md`](README.md).
     `memcmp` was 2.7 % of the samples, 0.33 µs a query, and three quarters of a query's cycles are the kernel's.
     The pair also costs a splice and `build_next` (D231) 15 to 25 %: the parents are found again over the zone.
   - Revisit when a profile puts the bisections' compare past 0.3 µs a query (longer names in the zones served,
-    or the kernel's share cut, D123's batched sends). The pair is local, not merged (`df6499d7`, `4ab37302`).
+    or the kernel's share cut further than D236's batched sends). The pair is local, not merged (`df6499d7`,
+    `4ab37302`).
   - Rejected: each half alone (the walk 162 → 121 ns a lookup, the compare 76, the pair 75, so each under the
     pair's 0.2 µs); a compare of keys padded to whole words (slower on short keys, `h4000.example.` 210 → 370 ns).

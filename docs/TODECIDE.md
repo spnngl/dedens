@@ -622,10 +622,10 @@ Open questions, each with its proposed default. Once answered, record the outcom
   of the rate of Knot and NSD (`docs/benchmarks.md`, "Authoritative service against Knot and NSD"), and its peak
   memory while loading the 268 000-record signed zone is almost three times its steady state. The speed-up phase is
   done (PRs #213-#220: D204, D206, D213): on the bench machine one core of `dedensd` is at about 0.81 to 0.89 of Knot's
-  rate, from 0.70 to 0.82 at its step 00, and the gap left is user time. What is left is batched sends (D123); the
-  word-wise key compare on musl stayed under its gate (D237). The rankings that did not pass their gate are
-  dropped (`docs/benchmarks.md`, "What the speed-up left"). Default: as is. The load's peak memory is not profiled
-  yet.
+  rate, from 0.70 to 0.82 at its step 00, and the gap left is user time. The queued UDP replies go out by one
+  `sendmmsg` (D236); the word-wise key compare on musl stayed under its gate (D237). The rankings that did not pass
+  their gate are dropped (`docs/benchmarks.md`, "What the speed-up left"). Default: as is. The load's peak memory is
+  not profiled yet.
 - A DNAME has no text form in `dedens-proto` (`crates/dedens-proto/src/text/mod.rs`): a zone file with one fails
   ("write its RDATA as \# length hex"), so the bench's generated zone writes the generic form, and Knot's or NSD's
   signed zone files, which use the mnemonic, cannot be loaded as they are. Default: as is. Alternative: a text form
