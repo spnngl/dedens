@@ -392,7 +392,7 @@ image:
 
 # The directories, from fuzz/, every fuzz target starts from: all of testdata/, whatever format the target reads,
 # with the seeds `fuzz-seeds` writes out.
-fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdata/odoh ../testdata/dnscrypt ../testdata/doh ../testdata/plugins ../testdata/rdap ../testdata/health target/seeds/coap target/seeds/command_lines target/seeds/stamps target/seeds/configs target/seeds/roots target/seeds/recursion target/seeds/journal target/seeds/transfer target/seeds/update target/seeds/kubernetes"
+fuzz_seeds := "../testdata/proto ../testdata/zones ../testdata/dnssec ../testdata/odoh ../testdata/dnscrypt ../testdata/doh ../testdata/plugins ../testdata/rdap ../testdata/health ../testdata/tls target/seeds/coap target/seeds/command_lines target/seeds/stamps target/seeds/configs target/seeds/roots target/seeds/recursion target/seeds/journal target/seeds/transfer target/seeds/update target/seeds/kubernetes"
 
 # The CoAP datagrams of testdata/coap, kept there as hex lines, one to a file in fuzz/target/seeds/coap; the command
 # lines of fuzz/seeds/command_lines.txt, NUL between two arguments, in fuzz/target/seeds/command_lines; the stamps
@@ -713,7 +713,73 @@ odoh-live:
 
 # The key exchange group public DoT and DoH servers take from our client: X25519MLKEM768 (D238).
 tls-live:
-    cargo test -p dedens-net --test tests -- --ignored tls::live --nocapture
+    cargo test -p dedens-net --test tests -- --ignored tls::live --nocapture --test-threads 1
+
+# X25519MLKEM768 between OpenSSL and our client and `dedensd`'s acceptor, both ways (D238): needs OpenSSL 3.5 or later.
+tls-interop:
+    cargo test -p dedens-net --test tests -- --ignored tls::openssl --nocapture
+
+# The TLS handshakes of testdata/tls/ anew (D238): OpenSSL's ClientHello of its default groups (shares of
+# X25519MLKEM768 and X25519), of classical groups and of the hybrid alone, each to Cloudflare's and Google's DNS over
+# TLS; the ServerHellos they answer; the key shares of both. Needs OpenSSL 3.5 or later and the network.
+tls-capture:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    for server in 'cloudflare 1.1.1.1:853 cloudflare-dns.com' 'google 8.8.8.8:853 dns.google'; do
+        read -r name addr host <<< "$server"
+        for groups in default X25519:P-256:P-384 X25519MLKEM768; do
+            case "$groups" in default) kind=default; flag=() ;; X25519MLKEM768) kind=hybrid; flag=(-groups "$groups") ;;
+                *) kind=classical; flag=(-groups "$groups") ;; esac
+            echo | openssl s_client -connect "$addr" -servername "$host" -alpn dot -tls1_3 "${flag[@]}" -msg \
+                2>/dev/null | perl -e "$(cat <<'PERL'
+    # The first ClientHello and ServerHello of `openssl s_client -msg` as bytes, and the key shares in them.
+    my ($prefix) = @ARGV;
+    my (%seen, $type, $hex);
+    sub shares {
+        my ($type, $m) = @_;
+        my $client = $type eq 'client_hello';
+        my $p = 4 + 2 + 32;
+        $p += 1 + ord substr $m, $p, 1;
+        if ($client) { $p += 2 + unpack 'n', substr $m, $p, 2; $p += 1 + ord substr $m, $p, 1 } else { $p += 3 }
+        my $end = $p + 2 + unpack 'n', substr $m, $p, 2;
+        for ($p += 2; $p < $end;) {
+            my ($ext, $len) = unpack 'nn', substr $m, $p, 4;
+            my $data = substr $m, $p + 4, $len;
+            $p += 4 + $len;
+            next unless $ext == 51;
+            for (my $q = $client ? 2 : 0; $q < length $data;) {
+                my ($group, $klen) = unpack 'nn', substr $data, $q, 4;
+                my $side = $client ? 'client' : 'server';
+                open my $out, '>', sprintf('%s.%s_share.%04x', $prefix, $side, $group) or die;
+                print $out substr $data, $q + 4, $klen;
+                $q += 4 + $klen;
+            }
+        }
+    }
+    sub done {
+        return unless $type;
+        my $m = pack 'H*', $hex;
+        open my $out, '>', "$prefix.$type" or die;
+        print $out $m;
+        shares($type, $m);
+        $seen{$type} = 1;
+        undef $type;
+    }
+    while (<STDIN>) {
+        if ($type && /^ {4}((?:[0-9a-f]{2} ?)+)$/) { (my $h = $1) =~ s/ //g; $hex .= $h; next }
+        done();
+        if (/Handshake \[length \w+\], (Client|Server)Hello$/ && !$seen{lc "$1_hello"}) { $type = lc "$1_hello"; $hex = '' }
+    }
+    done();
+    die "$prefix: no ServerHello\n" unless $seen{server_hello};
+    PERL
+    )" "$tmp/openssl-$kind-$name"
+        done
+    done
+    rm -f testdata/tls/openssl-*
+    cp "$tmp"/* testdata/tls/
 
 # `dedensd` as an Oblivious DoH target for Cloudflare's odoh-rs over HTTP/3 (aioquic): needs uv and the network.
 odoh-interop:
