@@ -47,15 +47,18 @@ pub(crate) fn validate(text: &str) -> (Option<i32>, String) {
     )
 }
 
-/// The reply over UDP to `query`. An interrupted receive is waited again: a compio runtime the test ran on this
+/// The reply over UDP to `query`. The socket is connected to `server`, so a datagram from anywhere else is not
+/// taken for the reply: the port it was given may have been another socket's, whose peers still send to it (a QUIC
+/// endpoint of a server just killed). An interrupted receive is waited again: a compio runtime the test ran on this
 /// thread before (an `io_uring` one on Linux) may still deliver its completions' work to the thread, which breaks a
 /// receive with a timeout off with `EINTR`.
 pub(crate) fn ask_udp(server: SocketAddr, query: &[u8]) -> Message<'static> {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
+    socket.connect(server).expect("connected");
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("a timeout");
-    socket.send_to(query, server).expect("sent");
+    socket.send(query).expect("sent");
     let mut buf = vec![0; 65535];
     let len = loop {
         match socket.recv(&mut buf) {
