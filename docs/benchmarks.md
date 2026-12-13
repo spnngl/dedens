@@ -3395,13 +3395,69 @@ changes of the ranking above stayed under the 0.3 µs a query gate and are dropp
   1.2 % of the samples, about 0.15 µs a query; after step 05 `reply::records` with its copies 1.28 % (plain). Under
   the gate, and it touches compression (D10, D11). Dropped.
 - Step 04, the parent walk: about 1.15 % of the samples, 0.15 µs a query (cycles 0.08), measured and not merged (a
-  local commit, `cee0960e`). Dropped. Its saving
-  overlaps a word-wise key compare's (both shave the same bisections): reconsider it with the musl comparison
-  (leftover step 07), kept only if the two together pass the gate.
+  local commit, `cee0960e`). Dropped, and with a word-wise key compare too: the two together save about 0.2 µs a
+  query (D237, the next section).
 - `forward` at 3 cores, the cold first pass: never measured again after D123 (28.4 against 26.0 µs, 1.09 of
   Unbound's, on the VPS before it; 0.91 at 1 core after it, "The first pass on the bench machine"). The bench machine's
   4 vCPUs cannot hold three server cores, dnsperf and Knot. Parked until a host with 8 vCPU or more (`docs/TODECIDE.md`,
   "CPU of 3-core `forward`").
+
+### A word-wise key compare on musl (D237)
+
+musl's `memcmp` reads a byte at a time, and the bisections compare lookup keys with it: 2.7 % of the samples at
+step 02's profile, about 0.33 µs a query, the most a faster compare saves. The pair measured (local commits
+`df6499d7` and `4ab37302`, on `main` `35b61ee9`): step 04's parent walk (each node's parent found when the keys are
+built, an absent name's closest encloser a walk up from the node before it, not a second bisection) and a compare
+of the common length 8 bytes at a time as big-endian `u64`, the rest a byte at a time, then the lengths. Gate: kept
+only past 0.3 µs a query.
+
+Micro-benches on the bench machine (x86_64), the harness's `rust` image (rustc 1.100.1, musl), pinned to core 2,
+`main` twice and the pair, four interleaved rounds, medians of the rounds' medians, ns:
+
+| Bench | `main` | `main` again | Pair |
+|---|---|---|---|
+| `lookup_sorted_vec` | 114 | 115 | 75 |
+| `answer_zone` `h4000.example.` / `nothing.example.` / `anything.wild.example.` | 180 / 295 / 340 | 170 / 260 / 340 | 130 / 150 / 170 |
+| `answer_zone` `long` / `deep_cut` / `below_deep` | 1654 / 1344 / 1639 | 1854 / 1794 / 1634 | 990 / 912 / 970 |
+| `reply_zone` `h4000.example.` / `nothing.example.` / `www.h4002.example.` / `long` | 357 / 559 / 789 / 1949 | 349 / 552 / 779 / 1772 | 319 / 454 / 724 / 1294 |
+| `reply_signed` `nsec3_nxdomain`, without / with DO | 574 / 1308 | 569 / 1298 | 452 / 1170 |
+| `reply_root` `www.example.com.` / `reply_mx` `mx-cut.example.` | 3289 / 55 360 | 3299 / 55 545 | 3296 / 56 575 |
+| `kubernetes` `splice`, 10 000 / 50 000 Services (ms) | 8.45 / 47.3 | 8.30 / 48.8 | 9.70 / 58.4 |
+| `kubernetes` `build_next`, 10 000 / 50 000 Services (ms) | 9.13 / 48.4 | 9.07 / 48.4 | 11.40 / 58.3 |
+
+The lookup takes a third less, a name with a long or deep closest encloser 30 to 40 %, a referral of the root
+zone nothing; a splice and `build_next` (D231) 15 to 25 % more, the parents found again over the whole zone. Each half alone, five
+rounds on the earlier `main` `766c17ef`: `lookup_sorted_vec` 162 → 121 ns with the walk, 76 with the compare, 75
+with both; `answer_zone` `long` 1909 → 1209, 1109 and 1009. A first compare that padded the keys to whole words
+lost on short keys (`h4000.example.` 210 → 370 ns).
+
+End to end, `just bench-compare authoritative 1`, `main` and the pair alternating
+(`2026-12-13T023337Z-authoritative.json` to `031523Z`), thousands of answers a second:
+
+| Run (load at start) | Knot | `dedensd` | `dedensd` / Knot | `dedensd`'s CPU µs at the common rate (user) |
+|---|---|---|---|---|
+| `main` (3.6) | 97.8 | 92.8 (88.8-93.4) | 0.95 | 10.68 (2.75) |
+| pair (3.3) | 99.1 | 85.7 (81.5-88.2) | 0.86 | 11.51 (2.74) |
+| `main` (2.4) | 98.6 | 89.7 (84.9-91.9) | 0.91 | 11.84 (3.06) |
+| pair (2.6) | 93.6 | 88.9 (88.0-90.2) | 0.95 | 11.53 (2.74) |
+| `main` (2.5) | 99.5 | 88.6 (83.1-89.8) | 0.89 | 11.14 (2.65) |
+| pair (2.2) | 100.4 | 85.8 (83.0-87.8) | 0.85 | 11.17 (2.50) |
+
+The runs do not resolve the pair: `main`'s own saturation medians, five runs on `766c17ef`, spread 0.69 µs a query,
+twice the gate. Counted instead: `dedensd` alone on core 0, dnsperf on cores 1 to 3 at 30 000 q/s of the harness's
+corpus for 20 s, `perf stat` over 17 s of them and the cgroup's `cpu.stat` over all, four rounds alternating `main`
+and the pair, then an A/A of the pair (three rounds twice), a query's medians (ranges):
+
+| Count a query | `main` | Pair | A/A of the pair |
+|---|---|---|---|
+| Instructions, user | 17 534 (17 507-17 548) | 16 173 (16 155-16 190) | 16 160 / 16 136 |
+| Cycles, user | 14 849 (14 562-15 537) | 14 001 (13 232-14 860) | 13 982 / 14 266 |
+| Cycles, kernel | 40 204 (39 377-41 991) | 40 910 (38 272-41 677) | 40 068 / 40 848 |
+| CPU µs, the cgroup's | 14.63 (14.39-14.75) | 14.47 (14.28-14.60) | 14.37 / 14.46 |
+
+The pair runs 1 361 fewer user instructions a query (7.8 %, against 0.2 % between the A/A's halves) and 848 fewer
+user cycles of about 55 000: 1.5 %, 0.22 µs of the 14.6. The cgroup's 0.16 µs is within its A/A (0.09 apart,
+ranges 0.33 wide). Three quarters of the cycles are the kernel's. Under the gate, as the ceiling said: dropped.
 
 ## Kubernetes zone build (D225)
 
