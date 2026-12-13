@@ -25,6 +25,7 @@ use compio::quic::{
     ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, TransportConfig, VarInt,
 };
 use compio::runtime::Runtime;
+use compio::rustls::client::{KeyShareSelection, KeyShareSelector, PostQuantumAndClassical};
 use compio::rustls::crypto::ring::kx_group;
 use compio::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use compio::rustls::pki_types::ServerName;
@@ -37,7 +38,7 @@ use dedens_net::tls::{Trust, X25519MLKEM768, provider};
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Rcode, Transport};
 use dedens_testkit::captured;
-use dedens_testkit::certificates::{Certificates, NAME, certificates, named, recording};
+use dedens_testkit::certificates::{Certificates, Exchanges, NAME, certificates, named, recording};
 use dedens_testkit::responder::Responder;
 
 use crate::util::{
@@ -257,8 +258,29 @@ fn an_unvalidated_quic_client_is_sent_a_retry() {
     assert_eq!(first & 0xB0, 0xB0, "the first byte {first:#04x}");
 }
 
-/// A TLS 1.3 client configuration of `provider` trusting the authority of `ca`, for protocol `alpn`.
-fn client_tls(ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) -> TlsConfig {
+/// A [`KeyShareSelector`] sending the share of the provider's first group alone, where rustls' default adds one of
+/// the first group not post-quantum: a client listing X25519 and sending no share of it.
+#[derive(Debug)]
+struct FirstShareAlone;
+
+impl KeyShareSelector for FirstShareAlone {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        KeyShareSelection::new().with(0)
+    }
+}
+
+/// A TLS 1.3 client configuration of `provider` trusting the authority of `ca`, for protocol `alpn`, sending the
+/// shares `shares` chooses.
+fn client_tls(
+    ca: &Certificates,
+    provider: Arc<CryptoProvider>,
+    shares: &'static dyn KeyShareSelector,
+    alpn: &[u8],
+) -> TlsConfig {
     let mut roots = RootCertStore::empty();
     roots.add(ca.ca.clone()).expect("a root");
     let mut tls = TlsConfig::builder_with_provider(provider)
@@ -267,12 +289,19 @@ fn client_tls(ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) -> 
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.kx_selector = shares;
     tls
 }
 
-/// A TLS handshake over TCP with the server at `addr`, of a client of `provider` for protocol `alpn`.
-fn handshake(addr: SocketAddr, ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) {
-    let config = Arc::new(client_tls(ca, provider, alpn));
+/// A TLS handshake over TCP with the server at `addr`, of a client of `provider` sending the shares `shares` chooses,
+/// for protocol `alpn`.
+fn handshake(
+    addr: SocketAddr,
+    ca: &Certificates,
+    (provider, shares): (Arc<CryptoProvider>, &'static dyn KeyShareSelector),
+    alpn: &[u8],
+) {
+    let config = Arc::new(client_tls(ca, provider, shares, alpn));
     let name = ServerName::try_from(NAME).expect("a server name");
     let mut connection = ClientConnection::new(config, name).expect("a TLS connection");
     let mut socket = TcpStream::connect(addr).expect("connected");
@@ -283,7 +312,9 @@ fn handshake(addr: SocketAddr, ca: &Certificates, provider: Arc<CryptoProvider>,
 
 /// D238: `dedensd` takes X25519 from a client offering it, whatever its rank, and X25519MLKEM768 from one
 /// offering the hybrid without it, without asking for another share (RFC 8446 §4.1.4), over TLS, QUIC and
-/// HTTP/3; over QUIC, a hybrid `ClientHello` spans two Initial packets. It has no P-384.
+/// HTTP/3; over QUIC, a hybrid `ClientHello` spans two Initial packets. It has no P-384. A client listing X25519
+/// but sending the hybrid share alone is asked for the X25519 one, a round trip more: rustls shows the server the
+/// groups, not the shares.
 #[test]
 fn x25519_is_taken_whenever_offered_the_hybrid_otherwise() {
     let upstream = Responder::start(&["a"]);
@@ -323,36 +354,59 @@ fn x25519_is_taken_whenever_offered_the_hybrid_otherwise() {
         (server.addr, b"doq"),
         (h3.addr, b"h3"),
     ];
+    let handshaking = |(addr, alpn): (SocketAddr, &[u8]),
+                       groups: &[&'static dyn SupportedKxGroup],
+                       shares: &'static dyn KeyShareSelector| {
+        let (provider, exchanges): (_, Arc<Exchanges>) = recording(groups);
+        if alpn == b"dot" {
+            handshake(addr, &ca, (provider, shares), alpn);
+        } else {
+            runtime.block_on(pinging_with(addr, &ca, 1 << 20, (provider, shares), alpn));
+        }
+        (exchanges.taken(), exchanges.retried())
+    };
     for (groups, expected) in cases {
-        for (addr, alpn) in alpns {
-            let (provider, exchanges) = recording(groups);
-            if alpn == b"dot" {
-                handshake(addr, &ca, provider, alpn);
-            } else {
-                runtime.block_on(pinging_with(addr, &ca, 1 << 20, provider, alpn));
-            }
-            let seen = (exchanges.taken(), exchanges.retried());
-            let alpn = String::from_utf8_lossy(alpn);
+        for alpn in alpns {
+            let seen = handshaking(alpn, groups, &PostQuantumAndClassical);
+            let alpn = String::from_utf8_lossy(alpn.1);
             assert_eq!(seen, expected, "{alpn} {groups:?}");
         }
+    }
+    // X25519 listed, the hybrid share alone sent: asked for the X25519 one.
+    let listed: [&'static dyn SupportedKxGroup; 2] = [X25519MLKEM768, kx_group::X25519];
+    for alpn in alpns {
+        let seen = handshaking(alpn, &listed, &FirstShareAlone);
+        let alpn = String::from_utf8_lossy(alpn.1);
+        assert_eq!(
+            seen,
+            (NamedGroup::X25519, true),
+            "{alpn} the hybrid share alone"
+        );
     }
 }
 
 /// A `DoQ` connection to `addr` of a client that pings every second, so that only the server's own timers end it, with
 /// `window` bytes of flow control credit for what the server sends.
 async fn pinging(addr: SocketAddr, ca: &Certificates, window: u32) -> Connection {
-    pinging_with(addr, ca, window, provider(), b"doq").await
+    pinging_with(
+        addr,
+        ca,
+        window,
+        (provider(), &PostQuantumAndClassical),
+        b"doq",
+    )
+    .await
 }
 
-/// [`pinging`] with the crypto of `provider`, for protocol `alpn`.
+/// [`pinging`] with the crypto of `provider`, sending the shares `shares` chooses, for protocol `alpn`.
 async fn pinging_with(
     addr: SocketAddr,
     ca: &Certificates,
     window: u32,
-    provider: Arc<CryptoProvider>,
+    (provider, shares): (Arc<CryptoProvider>, &'static dyn KeyShareSelector),
     alpn: &[u8],
 ) -> Connection {
-    let tls = client_tls(ca, provider, alpn);
+    let tls = client_tls(ca, provider, shares, alpn);
     let tls = QuicClientConfig::try_from(tls).expect("QUIC's initial suite");
     let mut transport = TransportConfig::default();
     transport

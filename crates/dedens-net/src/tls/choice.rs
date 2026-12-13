@@ -94,6 +94,11 @@ const MAX_FRAGMENT: usize = 1 << 14;
 /// The content type of a handshake record and the legacy version of a record (RFC 8446 §5.1).
 const RECORD: [u8; 3] = [22, 3, 3];
 
+/// The most CRYPTO bytes held for a `ClientHello`: a handshake header (4 bytes) and a body of the largest length it
+/// can declare (0xffff), past which rustls refuses anyway (`MAX_HANDSHAKE_SIZE`). Naming it keeps the bound ours,
+/// not rustls'.
+const MAX_HELLO: usize = 0x1_0003;
+
 /// The `ClientHello` of a QUIC connection, read from its CRYPTO frames for its [`Exchange`].
 ///
 /// rustls' acceptor reads it, fed the frames' bytes in TLS records as they come. One it refuses, or longer than
@@ -112,19 +117,21 @@ impl HelloReader {
     /// before.
     ///
     /// Once it has answered, it reads no more: every later call answers [`Exchange::Classical`].
+    ///
+    /// # Panics
+    ///
+    /// Never: a fragment is at most 2^14 bytes, which a `u16` holds.
     pub fn read(&mut self, crypto: &[u8]) -> Option<Exchange> {
         for fragment in crypto.chunks(MAX_FRAGMENT) {
-            let Ok(length) = u16::try_from(fragment.len()) else {
-                return Some(Exchange::Classical);
-            };
-            let mut record = Vec::with_capacity(RECORD.len() + 2 + fragment.len());
-            record.extend_from_slice(&RECORD);
-            record.extend_from_slice(&length.to_be_bytes());
-            record.extend_from_slice(fragment);
-            let mut rest = record.as_slice();
-            while !rest.is_empty() {
-                if !matches!(self.0.read_tls(&mut rest), Ok(1..)) {
-                    return Some(Exchange::Classical);
+            let length = u16::try_from(fragment.len()).expect("a fragment of at most 2^14 bytes");
+            let [high, low] = length.to_be_bytes();
+            let header = [RECORD[0], RECORD[1], RECORD[2], high, low];
+            let mut record = io::Read::chain(&header[..], fragment);
+            loop {
+                match self.0.read_tls(&mut record) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => return Some(Exchange::Classical),
                 }
                 match self.0.accept() {
                     Ok(None) => {}
@@ -195,6 +202,18 @@ struct Pending {
     hybrid: Arc<QuicServerConfig>,
 }
 
+impl Pending {
+    /// Holds `buf`, the next CRYPTO bytes, and answers [`HelloReader::read`], or [`Exchange::Classical`] once more
+    /// than [`MAX_HELLO`] bytes are held: the classical session refuses what is not a `ClientHello`.
+    fn read(&mut self, buf: &[u8]) -> Option<Exchange> {
+        self.received.extend_from_slice(buf);
+        if self.received.len() > MAX_HELLO {
+            return Some(Exchange::Classical);
+        }
+        self.reader.read(buf)
+    }
+}
+
 impl Session for Choosing {
     fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
         self.session.initial_keys(dst_cid, side)
@@ -224,8 +243,7 @@ impl Session for Choosing {
         let Some(mut pending) = self.pending.take() else {
             return self.session.read_handshake(buf);
         };
-        pending.received.extend_from_slice(buf);
-        match pending.reader.read(buf) {
+        match pending.read(buf) {
             None => {
                 self.pending = Some(pending);
                 Ok(false)
@@ -324,6 +342,61 @@ mod tests {
         let params = TransportParameters::read(Side::Server, &mut &[][..]).expect("the defaults");
         let session = Arc::clone(&config.crypto).start_session(1, &params);
         assert!(session.is_handshaking());
+    }
+
+    /// What a session of the hybrid configuration is started with, holding nothing yet.
+    fn pending() -> Pending {
+        let certificates = dedens_testkit::certificates::certificates();
+        let presented = tls::Presented::new(vec![certificates.server], certificates.key);
+        let configs = tls::server_configs(
+            Arc::new(presented.expect("a key")),
+            &[&rustls::version::TLS13],
+            b"doq",
+        )
+        .expect("built");
+        let hybrid = QuicServerConfig::try_from(configs.hybrid).expect("a QUIC configuration");
+        Pending {
+            reader: HelloReader::default(),
+            received: Vec::new(),
+            version: 1,
+            params: TransportParameters::read(Side::Server, &mut &[][..]).expect("the defaults"),
+            hybrid: Arc::new(hybrid),
+        }
+    }
+
+    /// A `ClientHello` declaring the longest body, then zeros as a client sends them, never whole in time: the bytes
+    /// held stop at [`MAX_HELLO`], whatever rustls does with them.
+    #[test]
+    fn a_client_hello_that_never_ends_is_held_to_a_bound() {
+        let mut pending = pending();
+        let mut hello = vec![0; MAX_HELLO + 1200];
+        hello[..4].copy_from_slice(&[1, 0, 0xff, 0xff]);
+        let mut answer = None;
+        for chunk in hello.chunks(1200) {
+            answer = pending.read(chunk);
+            if answer.is_some() {
+                break;
+            }
+            assert!(pending.received.len() <= MAX_HELLO);
+        }
+        assert_eq!(answer, Some(Exchange::Classical));
+        assert!(pending.received.len() <= MAX_HELLO + 1200);
+    }
+
+    /// The bound is exact: [`MAX_HELLO`] bytes are held, one more is refused. A reader of a hello declaring the
+    /// longest body answers neither (rustls needs the rest), so the answer at one byte more is the bound's.
+    #[test]
+    fn the_bound_is_met_but_not_passed() {
+        let mut at = pending();
+        at.received = vec![0; MAX_HELLO - 1];
+        assert_eq!(at.read(&[0]), None, "{MAX_HELLO} bytes");
+        let mut past = pending();
+        past.received = vec![0; MAX_HELLO];
+        assert_eq!(
+            past.read(&[0]),
+            Some(Exchange::Classical),
+            "{MAX_HELLO} + 1 bytes"
+        );
     }
 
     #[test]

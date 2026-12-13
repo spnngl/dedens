@@ -430,7 +430,7 @@ mod tests {
         provider.kx_groups.iter().map(|g| g.name()).collect()
     }
 
-    /// S1 of D238: no P-384, which a rustls server ranks above X25519 and P-256.
+    /// D238: no P-384, which a rustls server ranks above X25519 and P-256.
     #[test]
     fn the_providers_are_rustls_ring_one_but_for_the_groups() {
         let theirs = rustls_ring();
