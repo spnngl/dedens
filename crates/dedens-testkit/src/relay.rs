@@ -181,16 +181,24 @@ mod tests {
         let relay = Relay::start();
         let client = UdpSocket::bind("127.0.0.1:0").expect("a socket");
         client.set_read_timeout(Some(WAIT)).expect("a timeout");
+        // Connected: a datagram from elsewhere on the loopback address is no reply.
+        client.connect(relay.addr).expect("connected");
         client
-            .send_to(&[&prefix[..], &[0x5a; 32]].concat(), relay.addr)
+            .send(&[&prefix[..], &[0x5a; 32]].concat())
             .expect("sent");
         resolver.set_read_timeout(Some(WAIT)).expect("a timeout");
         let mut buf = [0; 64];
-        let (_, from) = resolver.recv_from(&mut buf).expect("the packet passed");
+        // The relay sends from a port of its own, so the resolver tells its packet by the bytes.
+        let from = loop {
+            let (len, from) = resolver.recv_from(&mut buf).expect("the packet passed");
+            if buf[..len] == [0x5a; 32] {
+                break from;
+            }
+        };
         let other = UdpSocket::bind("127.0.0.1:0").expect("a socket");
         other.send_to(&[1; 16], from).expect("sent");
         resolver.send_to(&[2; 16], from).expect("sent");
-        let (len, _) = client.recv_from(&mut buf).expect("a reply");
+        let len = client.recv(&mut buf).expect("a reply");
         assert_eq!(&buf[..len], &[2; 16]);
     }
 }

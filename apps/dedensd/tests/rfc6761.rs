@@ -50,7 +50,8 @@ pub(crate) fn ask(
     ask_udp(server.addr, &query.to_vec().expect("a query fits"))
 }
 
-/// The names, in lower case, of the queries `upstream` received so far.
+/// The names, in lower case, of the queries `upstream` received so far. A datagram that is no DNS message is a stray
+/// of the kind [`crate::util::udp_to`] names, skipped.
 pub(crate) fn asked(upstream: &UdpSocket) -> Vec<String> {
     upstream
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -58,8 +59,15 @@ pub(crate) fn asked(upstream: &UdpSocket) -> Vec<String> {
     let mut names = Vec::new();
     let mut buf = [0; 4096];
     while let Ok(len) = upstream.recv(&mut buf) {
-        let query = Message::decode(&buf[..len]).expect("a query").message;
-        names.push(query.questions[0].name.to_string().to_ascii_lowercase());
+        let Ok(query) = Message::decode(&buf[..len]) else {
+            continue;
+        };
+        names.push(
+            query.message.questions[0]
+                .name
+                .to_string()
+                .to_ascii_lowercase(),
+        );
     }
     names
 }

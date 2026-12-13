@@ -17,7 +17,7 @@ use dedens_testkit::authoritative::TSIG_KEY;
 use dedens_tsig::{Key, ResponseError, Verified, sign_request};
 
 use crate::reload::logged;
-use crate::util::{Server, ask_udp, decode, framed, read_framed, write_key};
+use crate::util::{Server, ask_udp, decode, framed, read_framed, receive, udp_to, write_key};
 
 /// The zones of RFC 4035 Appendix A and of RFC 1035 §5.3, the latter's `$INCLUDE` named as in `dir`, copied to
 /// `dir`: the files of `example.` and `ISI.EDU.`.
@@ -274,15 +274,9 @@ fn rfc8945_5_3_a_signed_query_is_answered_signed() {
         let mut wire = query();
         let mut verifier = sign_request(&known, &mut wire, now()).expect("signed");
         let reply = if udp {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .expect("a timeout");
-            socket.send_to(&wire, server.addr).expect("sent");
-            let mut buf = vec![0; 65535];
-            let len = socket.recv(&mut buf).expect("a reply");
-            buf.truncate(len);
-            buf
+            let socket = udp_to(server.addr, Duration::from_secs(10));
+            socket.send(&wire).expect("sent");
+            receive(&socket).expect("a reply")
         } else {
             exchange_tcp(server.addr, &wire)
         };
@@ -440,9 +434,6 @@ fn dnscrypt(access: &str) -> crate::dnscrypt::Resolver {
 #[cfg(feature = "dnscrypt")]
 #[test]
 fn a_denied_client_has_the_certificates_over_tcp_only() {
-    use std::net::UdpSocket;
-    use std::time::Duration;
-
     use dedens_proto::rdata::RData;
 
     let certificates = Message::query(
@@ -454,10 +445,6 @@ fn a_denied_client_has_the_certificates_over_tcp_only() {
     )
     .to_vec()
     .expect("a query");
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
-    socket
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("a timeout");
     for (allow, action, permitted) in [
         ("10.0.0.0/8", "refuse", false),
         ("10.0.0.0/8", "drop", false),
@@ -465,14 +452,12 @@ fn a_denied_client_has_the_certificates_over_tcp_only() {
     ] {
         let access = format!("access:\n  allow: ['{allow}']\n  action: {action}\n");
         let resolver = dnscrypt(&access);
-        socket
-            .send_to(&certificates, resolver.server.addr)
-            .expect("sent");
-        let mut buf = [0; 512];
-        match socket.recv(&mut buf) {
-            Ok(len) => {
+        let socket = udp_to(resolver.server.addr, Duration::from_millis(300));
+        socket.send(&certificates).expect("sent");
+        match receive(&socket) {
+            Ok(reply) => {
                 assert!(permitted, "{allow} {action}: UDP answered");
-                let reply = crate::util::decode(&buf[..len]);
+                let reply = decode(&reply);
                 assert!(matches!(reply.answer[0].data(), RData::Txt(_)));
             }
             Err(_) => assert!(!permitted, "{allow} {action}: UDP not answered"),

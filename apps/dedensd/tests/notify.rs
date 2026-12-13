@@ -3,7 +3,7 @@
 //! whose `notify` list permits the primary, which refreshes the zone on the NOTIFY (§3.11) rather than at its SOA
 //! refresh, two hours on. The NOTIFY Knot sends (D203) is taken by the secondary as the primary's.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use dedens_proto::{Flags, Message, Opcode, Rcode};
 use dedens_testkit::authoritative::{Peer, Recording};
 
 use crate::authoritative::zones;
-use crate::util::Server;
+use crate::util::{Server, receive, udp_to};
 
 /// The serial of the zone of RFC 1035 §6.1, and of its next version.
 const SERIAL: u32 = 20;
@@ -127,16 +127,10 @@ fn rfc1996_s3_11_knots_notify_starts_a_refresh() {
     let nsd = packets
         .find(|packet| packet.from != Peer::Client)
         .expect("NSD's reply");
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bound");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("a timeout");
-    socket
-        .send_to(&request.message, secondary.addr)
-        .expect("sent");
-    let mut buf = [0; 512];
-    let len = socket.recv(&mut buf).expect("a reply");
-    let reply = Message::decode(&buf[..len]).expect("a message").message;
+    let socket = udp_to(secondary.addr, Duration::from_secs(5));
+    socket.send(&request.message).expect("sent");
+    let reply = receive(&socket).expect("a reply");
+    let reply = Message::decode(&reply).expect("a message").message;
     let nsd = Message::decode(&nsd.message).expect("a message").message;
     assert_eq!(reply.header.opcode, Opcode::NOTIFY);
     assert_eq!(reply.rcode(), Rcode::NOERROR);

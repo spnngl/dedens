@@ -303,7 +303,14 @@ fn a_signed_query_gets_its_response_verified() {
     let addr = socket.local_addr().expect("bound");
     thread::spawn(move || {
         let mut buf = vec![0; 4096];
-        let (len, client) = socket.recv_from(&mut buf).expect("a query");
+        // A datagram that is no DNS message comes from elsewhere on the loopback address: a QUIC endpoint of an
+        // earlier test probing a client gone from this port.
+        let (len, client) = loop {
+            let (len, client) = socket.recv_from(&mut buf).expect("a query");
+            if Message::decode(&buf[..len]).is_ok() {
+                break (len, client);
+            }
+        };
         let keys = Keyring::new([key()]).expect("one key");
         let request = verify_request(&keys, &buf[..len], unix_now())
             .expect("a request signed with the key")
