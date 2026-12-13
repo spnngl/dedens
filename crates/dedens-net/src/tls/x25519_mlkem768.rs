@@ -173,6 +173,39 @@ mod tests {
         assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
     }
 
+    /// The shares of `just tls-capture` of `side`, by OpenSSL to Cloudflare and Google and theirs back.
+    fn captured(side: &str) -> Vec<Vec<u8>> {
+        let files = ["default", "hybrid"].into_iter().flat_map(|kind| {
+            ["cloudflare", "google"]
+                .map(|server| format!("tls/openssl-{kind}-{server}.{side}_share.11ec"))
+        });
+        files
+            .map(|file| std::fs::read(dedens_testkit::path(&file)).expect("a capture"))
+            .collect()
+    }
+
+    /// OpenSSL's shares pass the check of the encapsulation key, which bytes in another order would fail at
+    /// about 768 coefficients (FIPS 203 §7.2): the layout of §4.1 is OpenSSL's.
+    #[test]
+    fn captured_client_shares_are_taken() {
+        for share in captured("client") {
+            let server = X25519MLKEM768
+                .start_and_complete(&share)
+                .expect("a server half");
+            assert_eq!(server.pub_key.len(), CIPHERTEXT_LEN + X25519_LEN);
+        }
+    }
+
+    /// Cloudflare's and Google's shares complete (the secret is unknown: the shares answered OpenSSL's keys).
+    #[test]
+    fn captured_server_shares_complete() {
+        for share in captured("server") {
+            let client = X25519MLKEM768.start().expect("a client half");
+            let secret = client.complete(&share).expect("a secret");
+            assert_eq!(secret.secret_bytes().len(), 64);
+        }
+    }
+
     /// The lengths of §4.1 and §4.2 are the crate's.
     #[test]
     fn the_lengths_are_ml_kem_768s() {

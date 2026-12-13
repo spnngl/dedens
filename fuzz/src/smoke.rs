@@ -37,7 +37,7 @@ fn root() -> &'static Path {
 fn seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds = Vec::new();
     for dir in [
-        "proto", "zones", "dnssec", "odoh", "dnscrypt", "doh", "plugins", "rdap", "health",
+        "proto", "zones", "dnssec", "odoh", "dnscrypt", "doh", "plugins", "rdap", "health", "tls",
     ] {
         let dir = root().join("../testdata").join(dir);
         for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
