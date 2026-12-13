@@ -286,16 +286,18 @@ fn root_drops_to_the_user_and_serves_on_port_53() {
     );
 }
 
-/// D122: a configuration the user cannot read ends the start, naming `user`, not the first reload.
+/// D122: a configuration the user cannot read ends the start, naming `user`, not the first reload. Its server binds
+/// a port of its own: on :53, beside the test above, `SO_REUSEPORT` handed it connections to the other server, which
+/// it closed as it ended.
 #[test]
-#[ignore = "needs Linux, root and a free 127.0.0.1:53"]
+#[ignore = "needs Linux and root"]
 fn a_configuration_the_user_cannot_read_ends_the_start() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let Some((name, _)) = as_root() else {
         return;
     };
-    let path = write_config(&config("127.0.0.1:53", &format!("user: {name}\n")));
+    let path = write_config(&config("127.0.0.1:0", &format!("user: {name}\n")));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     let output = Command::new(env!("CARGO_BIN_EXE_dedensd"))
         .arg("--config")
