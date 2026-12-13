@@ -39,7 +39,8 @@ const CHECKED: [Checked; 4] = [
 
 /// A response off the wire, its sections grouped into `RRsets`, the same whatever the order of the records, and
 /// each stored at a rank, a verdict and a time drawn from the message ID and its place (D193): what the cache holds
-/// after is found again, the same `Arc`; its TTL is within `(0, max_ttl]`; storing the same data again with the
+/// after is found again, the same `Arc`, but for an NSEC or NSEC3 another zone signs, kept apart from the one at the
+/// apex of its signer at the same name, which a lookup prefers (D199); its TTL is within `(0, max_ttl]`; storing the same data again with the
 /// same trust keeps the entry; the cache stays within its capacity.
 ///
 /// # Panics
@@ -81,7 +82,8 @@ pub fn rrset_cache_insert(data: &[u8]) {
                 .get(&owner, rtype, class, now)
                 .expect("an RRset the cache holds is found");
             assert!(
-                Arc::ptr_eq(&found.rrset, &held.rrset),
+                Arc::ptr_eq(&found.rrset, &held.rrset)
+                    || (!at_apex(&held.rrset) && at_apex(&found.rrset)),
                 "the RRset held is found"
             );
             if *held.rrset == rrset && (held.rank, held.checked) == (rank, checked) {
@@ -94,6 +96,14 @@ pub fn rrset_cache_insert(data: &[u8]) {
             assert!(cache.used() <= CAPACITY, "the cache within its capacity");
         }
     }
+}
+
+/// Whether `rrset` is an NSEC or NSEC3 at the apex of a zone that signed it, which the cache keeps apart (D199): a
+/// signature of it has the owner for signer.
+fn at_apex(rrset: &Rrset) -> bool {
+    matches!(rrset.rtype(), RecordType::NSEC | RecordType::NSEC3)
+        && (rrset.rrsigs().iter())
+            .any(|rdata| matches!(rdata.data(), RData::Rrsig(sig) if sig.signer == *rrset.owner()))
 }
 
 /// `records` reversed group into `rrsets`, in whatever order, with the same TTLs. Quadratic in the `RRsets`, cheap
@@ -467,5 +477,30 @@ fn malformed(record: &Record<'_>) -> bool {
         }
         RData::Opaque(_) => RData::has_typed_form(record.rtype()),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dedens_proto::{Message, RecordType};
+
+    /// The nightly run's crash of 2026-12-13, rebuilt from a captured response: the root's NSEC, signed by the root,
+    /// then again in the additional section without its signature. The second is kept apart from the first, which
+    /// a lookup still finds (D199).
+    #[test]
+    fn an_nsec_beside_the_apex_one_is_no_crash() {
+        let captured = include_bytes!("../../testdata/dnssec/nodata_root_nsec.bin");
+        let mut message = Message::decode(captured)
+            .expect("a captured response")
+            .message;
+        let nsec: Vec<_> = (message.authority.iter())
+            .filter(|record| record.rtype() == RecordType::NSEC)
+            .cloned()
+            .collect();
+        assert!(!nsec.is_empty(), "the root's NSEC");
+        // ID 0 draws every set at time 0, unchecked.
+        message.header.id = 0;
+        message.additional.extend(nsec);
+        super::rrset_cache_insert(&message.to_vec().expect("a message"));
     }
 }
