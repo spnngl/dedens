@@ -1,12 +1,11 @@
 //! Certificates made for the TLS, QUIC and HTTPS tests, none checked in (D60).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
-use compio::rustls::crypto::ring;
 use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use compio::rustls::{ServerConfig, SupportedProtocolVersion};
 use dedens_net::client::Server;
+use dedens_net::tls::ring_provider;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 
 /// The name the server's certificate holds, with 127.0.0.1.
@@ -40,7 +39,7 @@ impl Certificates {
         versions: &[&'static SupportedProtocolVersion],
         alpn: &[u8],
     ) -> ServerConfig {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let mut config = ServerConfig::builder_with_provider(ring_provider())
             .with_protocol_versions(versions)
             .expect("TLS versions")
             .with_no_client_auth()

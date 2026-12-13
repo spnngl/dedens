@@ -24,13 +24,12 @@ use compio::quic::{
     ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, TransportConfig, VarInt,
 };
 use compio::runtime::Runtime;
-use compio::rustls::crypto::ring;
 use compio::rustls::version::TLS13;
 use compio::rustls::{ClientConfig as TlsConfig, RootCertStore};
 use dedens_net::client::{Client, ClientError};
 use dedens_net::exchange::Options;
 use dedens_net::quic::read_message;
-use dedens_net::tls::Trust;
+use dedens_net::tls::{Trust, ring_provider};
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Rcode, Transport};
 use dedens_testkit::captured;
@@ -259,7 +258,7 @@ fn an_unvalidated_quic_client_is_sent_a_retry() {
 async fn pinging(addr: SocketAddr, ca: &Certificates, window: u32) -> Connection {
     let mut roots = RootCertStore::empty();
     roots.add(ca.ca.clone()).expect("a root");
-    let mut tls = TlsConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut tls = TlsConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&TLS13])
         .expect("TLS 1.3")
         .with_root_certificates(roots)
