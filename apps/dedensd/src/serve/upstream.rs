@@ -557,7 +557,7 @@ mod tests {
         let (query, response) = example_com_a();
         let runtime = Runtime::new().expect("a runtime");
         runtime.block_on(async {
-            let (next, asked) = respond(response, true).await;
+            let (next, asked) = respond(response, Case::Kept).await;
             for (first, rcode, asked_next) in [
                 ("quic://0.0.0.0", Rcode::SERVFAIL, 0),
                 ("192.0.2.1", Rcode::NOERROR, 1),
@@ -570,9 +570,10 @@ mod tests {
         });
     }
 
-    /// D184: a server that sends the question back in a case of its own, here the captured one, is taken for a
-    /// forger and its responses dropped, the query failing once the server's time is up and counted, unless the
-    /// stage turns `0x20` off; the client gets its question back in its own case either way.
+    /// D184: a server that sends the question back in a case of its own, here the query's with each letter's case
+    /// changed, is taken for a forger and its responses dropped, the query failing once the server's time is up and
+    /// counted, unless the stage turns `0x20` off; the client gets its question back in its own case either way. The
+    /// captured case would not do: the `0x20` bits draw it once in 2^10 queries for `example.com`.
     #[test]
     fn a_server_that_changes_the_case_is_dropped_unless_random_case_is_off() {
         let recorder = DebuggingRecorder::new();
@@ -601,7 +602,7 @@ mod tests {
         query[12..12 + name].make_ascii_uppercase();
         let runtime = Runtime::new().expect("a runtime");
         runtime.block_on(async {
-            let (server, asked) = respond(response, false).await;
+            let (server, asked) = respond(response, Case::Changed).await;
             for (random_case, rcode) in [(true, Rcode::SERVFAIL), (false, Rcode::NOERROR)] {
                 asked.set(0);
                 let stage = format!("servers: ['{server}']\n    random_case: {random_case}");
@@ -619,9 +620,18 @@ mod tests {
         });
     }
 
-    /// A UDP server answering each query with `response`, its ID that of the query and, when `echo`, its question's
-    /// name in the query's case: its address and the count of queries it got.
-    async fn respond(response: Vec<u8>, echo: bool) -> (std::net::SocketAddr, Rc<Cell<usize>>) {
+    /// The case [`respond`] gives the name of its response's question.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Case {
+        /// The query's.
+        Kept,
+        /// The query's with each letter's case changed: another case, whatever the query's.
+        Changed,
+    }
+
+    /// A UDP server answering each query with `response`, its ID that of the query and its question's name that of
+    /// the query in `case`: its address and the count of queries it got.
+    async fn respond(response: Vec<u8>, case: Case) -> (std::net::SocketAddr, Rc<Cell<usize>>) {
         let responder = UdpSocket::bind("127.0.0.1:0").await.expect("bound");
         let addr = responder.local_addr().expect("its address");
         let name = Message::decode(&response)
@@ -640,8 +650,14 @@ mod tests {
                 counted.set(counted.get() + 1);
                 let mut reply = response.clone();
                 reply[..2].copy_from_slice(&request[..2]);
-                if echo {
-                    reply[12..12 + name].copy_from_slice(&request[12..12 + name]);
+                let named = &mut reply[12..12 + name];
+                named.copy_from_slice(&request[12..12 + name]);
+                if case == Case::Changed {
+                    // A label's length, at most 63, is no letter.
+                    named
+                        .iter_mut()
+                        .filter(|byte| byte.is_ascii_alphabetic())
+                        .for_each(|byte| *byte ^= 0x20);
                 }
                 if responder.send_to(reply, peer).await.0.is_err() {
                     return;
