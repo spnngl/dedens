@@ -37,6 +37,9 @@ pub fn differential_hickory(data: &[u8]) {
         // dedens refuses a pointer into the header and one to labels running into the bytes that point to them
         // (RFC 1035 §4.1.4: a pointer goes to a prior name); hickory-proto checks neither.
         (Err(error), Ok(_)) if error.kind == DecodeErrorKind::BadPointer => return,
+        // A message is at most 65535 bytes, the most a TCP length prefix counts (RFC 1035 §4.2.2): dedens refuses a
+        // longer one (D28), hickory-proto has no bound.
+        (Err(_), Ok(_)) if data.len() > usize::from(u16::MAX) => return,
         (ours, theirs) => panic!("dedens {ours:?}\nhickory {theirs:?}"),
     };
     // hickory-proto keeps names of those types compressed, pointing into the message it read: dedens expands
@@ -466,4 +469,16 @@ fn truncate(message: &Message<'_>, size: usize) {
     }
     let total = message.answer.len() + message.authority.len() + message.additional.len();
     assert_eq!(kept + encoded.dropped, total);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The nightly run's crash of 2026-12-13, rebuilt from a captured response: one past the longest message
+    /// (D28), which hickory-proto reads.
+    #[test]
+    fn a_message_longer_than_65535_bytes_is_no_crash() {
+        let mut data = include_bytes!("../../testdata/proto/a.bin").to_vec();
+        data.resize(usize::from(u16::MAX) + 1, 0);
+        super::differential_hickory(&data);
+    }
 }
