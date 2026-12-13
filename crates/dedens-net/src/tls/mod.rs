@@ -5,12 +5,16 @@
 //! or the address when there is none, is not queried, short of [`Trust::Anyone`]. rustls with ring, TLS 1.2 and
 //! 1.3 (RFC 8310 §9: no older version) over TCP, TLS 1.3 alone over QUIC (RFC 9001 §4.2), session resumption on
 //! (RFC 7858 §3.4), ALPN `dot`, `doq` or `h3` (RFC 9461 §4.1, RFC 9250 §4.1.1, RFC 9114 §3.1), the post-quantum
-//! hybrid key exchange X25519MLKEM768 first (draft-ietf-tls-ecdhe-mlkem-05, D238).
+//! hybrid key exchange X25519MLKEM768 first for a client, for a server when the client lists no X25519
+//! (draft-ietf-tls-ecdhe-mlkem-05, D238).
 
+mod choice;
 mod x25519_mlkem768;
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
+pub use choice::{Acceptor, Exchange, HelloReader};
+use choice::{Pair, QuicServer};
 use compio::quic::ServerConfig;
 use compio::quic::crypto::rustls::QuicServerConfig;
 use compio::rustls;
@@ -19,8 +23,8 @@ use compio::rustls::client::danger::{
 };
 use compio::rustls::crypto::ring::{self, kx_group};
 use compio::rustls::crypto::{
-    CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms,
-    verify_tls12_signature, verify_tls13_signature,
+    CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SupportedKxGroup,
+    WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
 use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use compio::rustls::server::{ClientHello, ResolvesServerCert};
@@ -30,7 +34,7 @@ use compio::rustls::{
     ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
     SupportedProtocolVersion,
 };
-use compio::tls::{TlsAcceptor, TlsConnector};
+use compio::tls::TlsConnector;
 use webpki::ring as webpki_ring;
 pub use x25519_mlkem768::X25519MLKEM768;
 use zeroize::Zeroizing;
@@ -48,23 +52,30 @@ pub enum Trust {
     Anyone,
 }
 
-/// The crypto provider of every TLS session of the tree, client and server, the downloads of `ureq` included (D60,
-/// D238): rustls' ring provider, which rustls deprecates for lack of post-quantum key exchange, rebuilt from its
-/// public parts, with [`X25519MLKEM768`] first among the key exchange groups, then X25519, P-256, P-384.
+/// The crypto provider of every TLS client of the tree, the downloads of `ureq` included, and of a server's hybrid
+/// configuration (D60, D238): rustls' ring provider, which rustls deprecates for lack of post-quantum key exchange,
+/// rebuilt from its public parts, with the key exchange groups [`X25519MLKEM768`], X25519, P-256.
 ///
-/// The order is a client's: it sends a share of the hybrid and one of X25519, the same X25519 key in both. A rustls
-/// server ignores it and takes, of the groups both sides have, a post-quantum one first, then P-384, then the
-/// others in the client's order.
+/// A client sends a share of the hybrid and one of X25519, the same X25519 key in both. A server takes the groups'
+/// order from the client alone (see [`Exchange`]).
 #[must_use]
 pub fn provider() -> Arc<CryptoProvider> {
+    Arc::clone(&PROVIDER)
+}
+
+/// [`provider`], built once.
+static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| ring_with(vec![X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1]));
+
+/// The provider of a server's classical configuration: [`provider`] without the hybrid.
+static CLASSICAL: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| ring_with(vec![kx_group::X25519, kx_group::SECP256R1]));
+
+/// rustls' ring provider with the key exchange `groups`.
+fn ring_with(groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: ring::DEFAULT_CIPHER_SUITES.to_vec(),
-        kx_groups: vec![
-            X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ],
+        kx_groups: groups,
         signature_verification_algorithms: SIGNATURE_ALGORITHMS,
         secure_random: &Random,
         key_provider: &Keys,
@@ -202,9 +213,12 @@ impl ResolvesServerCert for Presented {
 /// # Errors
 ///
 /// rustls' [`Error`], never with ring's defaults.
-pub fn acceptor(presented: Arc<Presented>) -> Result<TlsAcceptor, Error> {
-    let config = server_config(presented, DEFAULT_VERSIONS, ALPN_DOT)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+pub fn acceptor(presented: Arc<Presented>) -> Result<Acceptor, Error> {
+    let Pair { classical, hybrid } = server_configs(presented, DEFAULT_VERSIONS, ALPN_DOT)?;
+    Ok(Acceptor(Pair {
+        classical: Arc::new(classical),
+        hybrid: Arc::new(hybrid),
+    }))
 }
 
 /// The configuration of QUIC connections presenting `presented`, for DNS over QUIC: without 0-RTT, which a
@@ -229,25 +243,41 @@ pub fn h3_server_config(presented: Arc<Presented>) -> Result<ServerConfig, Error
 
 /// [`quic_server_config`] offering `alpn` alone.
 fn quic_server(presented: Arc<Presented>, alpn: &[u8]) -> Result<ServerConfig, Error> {
-    let config = server_config(presented, &[&TLS13], alpn)?;
-    let crypto =
-        QuicServerConfig::try_from(config).map_err(|error| Error::General(error.to_string()))?;
+    let Pair { classical, hybrid } = server_configs(presented, &[&TLS13], alpn)?;
+    let quic = |config: rustls::ServerConfig| {
+        QuicServerConfig::try_from(config)
+            .map(Arc::new)
+            .map_err(|error| Error::General(error.to_string()))
+    };
+    let crypto = QuicServer(Pair {
+        classical: quic(classical)?,
+        hybrid: quic(hybrid)?,
+    });
     Ok(ServerConfig::with_crypto(Arc::new(crypto)))
 }
 
-/// The configuration of servers presenting `presented`, over `versions`, offering `alpn` alone: a client asking
-/// for another protocol is refused.
-fn server_config(
+/// The two configurations of servers presenting `presented`, over `versions`, offering `alpn` alone (a client
+/// asking for another protocol is refused): alike but for the key exchange groups, sharing the certificate, the
+/// sessions stored and the ticket keys, so that a session resumes whichever a connection takes.
+fn server_configs(
     presented: Arc<Presented>,
     versions: &[&'static SupportedProtocolVersion],
     alpn: &[u8],
-) -> Result<rustls::ServerConfig, Error> {
-    let mut config = rustls::ServerConfig::builder_with_provider(provider())
-        .with_protocol_versions(versions)?
-        .with_no_client_auth()
-        .with_cert_resolver(presented);
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Ok(config)
+) -> Result<Pair<rustls::ServerConfig>, Error> {
+    let presented: Arc<dyn ResolvesServerCert> = presented;
+    let build = |provider: &Arc<CryptoProvider>| -> Result<rustls::ServerConfig, Error> {
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
+            .with_protocol_versions(versions)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&presented));
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Ok(config)
+    };
+    let hybrid = build(&PROVIDER)?;
+    let mut classical = build(&CLASSICAL)?;
+    classical.session_storage = Arc::clone(&hybrid.session_storage);
+    classical.ticketer = Arc::clone(&hybrid.ticketer);
+    Ok(Pair { classical, hybrid })
 }
 
 /// The connector of TLS sessions trusting `trust`.
@@ -396,26 +426,77 @@ mod tests {
             .collect()
     }
 
+    fn groups(provider: &CryptoProvider) -> Vec<NamedGroup> {
+        provider.kx_groups.iter().map(|g| g.name()).collect()
+    }
+
+    /// S1 of D238: no P-384, which a rustls server ranks above X25519 and P-256.
     #[test]
-    fn the_provider_is_rustls_ring_one_but_for_the_hybrid_first() {
-        let (ours, theirs) = (provider(), rustls_ring());
-        assert_eq!(suites(&ours), suites(&theirs));
+    fn the_providers_are_rustls_ring_one_but_for_the_groups() {
+        let theirs = rustls_ring();
+        for (ours, expected) in [
+            (
+                &*PROVIDER,
+                vec![
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                ],
+            ),
+            (&*CLASSICAL, vec![NamedGroup::X25519, NamedGroup::secp256r1]),
+        ] {
+            assert_eq!(suites(ours), suites(&theirs));
+            assert_eq!(
+                signatures(&ours.signature_verification_algorithms),
+                signatures(&theirs.signature_verification_algorithms)
+            );
+            assert_eq!(ours.fips(), theirs.fips());
+            assert_eq!(groups(ours), expected);
+        }
+        assert!(Arc::ptr_eq(&provider(), &provider()));
+    }
+
+    /// A server's two configurations differ in their key exchange groups alone: the knobs rustls has, the
+    /// certificate, the sessions and the ticket keys are the same.
+    #[test]
+    fn a_servers_configurations_differ_in_their_groups_alone() {
+        let certificates = dedens_testkit::certificates::certificates();
+        let presented = Presented::new(vec![certificates.server], certificates.key).expect("a key");
+        let Pair { classical, hybrid } =
+            server_configs(Arc::new(presented), DEFAULT_VERSIONS, ALPN_DOT).expect("built");
+        assert_eq!(groups(classical.crypto_provider()), groups(&CLASSICAL));
+        assert_eq!(groups(hybrid.crypto_provider()), groups(&PROVIDER));
         assert_eq!(
-            signatures(&ours.signature_verification_algorithms),
-            signatures(&theirs.signature_verification_algorithms)
+            suites(classical.crypto_provider()),
+            suites(hybrid.crypto_provider())
         );
-        assert_eq!(ours.fips(), theirs.fips());
-        let groups: Vec<_> = ours.kx_groups.iter().map(|g| g.name()).collect();
-        assert_eq!(
-            groups,
-            [
-                NamedGroup::X25519MLKEM768,
-                NamedGroup::X25519,
-                NamedGroup::secp256r1,
-                NamedGroup::secp384r1
-            ]
-        );
-        assert!(theirs.kx_groups.iter().all(|g| groups.contains(&g.name())));
+        let knobs = |c: &rustls::ServerConfig| {
+            (
+                (
+                    c.alpn_protocols.clone(),
+                    c.max_fragment_size,
+                    c.ignore_client_order,
+                    c.max_early_data_size,
+                ),
+                (
+                    c.send_half_rtt_data,
+                    c.send_tls13_tickets,
+                    c.max_tls13_tickets,
+                    c.require_ems,
+                    c.enable_secret_extraction,
+                    c.cert_compressors.len(),
+                    c.cert_decompressors.len(),
+                ),
+            )
+        };
+        assert_eq!(knobs(&classical), knobs(&hybrid));
+        assert_eq!(classical.alpn_protocols, [ALPN_DOT]);
+        assert!(Arc::ptr_eq(&classical.cert_resolver, &hybrid.cert_resolver));
+        assert!(Arc::ptr_eq(
+            &classical.session_storage,
+            &hybrid.session_storage
+        ));
+        assert!(Arc::ptr_eq(&classical.ticketer, &hybrid.ticketer));
     }
 
     /// The provider's randomness is drawn: two 32-byte draws, of the size of a TLS random, differ.

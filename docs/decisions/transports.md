@@ -1041,17 +1041,32 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   rustls 0.23.48 deprecates for want of it, rebuilt from its public parts: ring's cipher suites, randomness and key
   loading, and rustls-webpki's ring signature algorithms, the list rustls keeps private (a test compares it with
   the deprecated provider's, the one call left). `tls::X25519MLKEM768` follows the draft's §4: ML-KEM-768 of the
-  `ml-kem` crate (D101's version, its randomness drawn from the provider), X25519 rustls' ring group, a share of
-  a wrong length, an encapsulation key failing FIPS 203's check or an all-zero X25519 secret refused; a tampered
-  ciphertext gives another secret (implicit rejection).
-  - A client offers the hybrid, X25519, P-256, P-384, and sends shares of the first two with one X25519 key, as
-    rustls does for aws-lc-rs: a classical server costs no retry. D60's order put P-384 first. Live on
-    2026-12-13 (`just tls-live`): Cloudflare and Google over DoT and DoH and AdGuard over DoT took the hybrid,
-    Quad9 over DoT X25519, each without a retry.
-  - A rustls server ignores its provider's order: of the groups both offer it takes a post-quantum one, then
-    P-384, then the client's order (`NamedGroup::rank`). `dedensd` takes the hybrid from any client offering it.
-    Rejected: a server preferring X25519 (no hook in rustls; a config chosen per ClientHello by rustls'
-    `Acceptor` has no QUIC counterpart in quinn); `rustls-post-quantum` and aws-lc-rs (D60); ML-KEM of our own.
-  - Cost (`docs/benchmarks.md`): 24 µs more than X25519 per exchange, nothing measurable in a handshake, 0.7 ms
-    less than D60's P-384; 1.2 KB more in the ClientHello, 1.1 KB in the ServerHello. The fuzz target
-    `tls_key_share` reads the shares of both sides.
+  `ml-kem` crate (D101's version, with `alloc` so the key is built in its box, its randomness drawn from the
+  provider), X25519 rustls' ring group, a share of a wrong length, an encapsulation key failing FIPS 203's check
+  or an all-zero X25519 secret refused; a tampered ciphertext gives another secret (implicit rejection). Our
+  copies of the seed and key are wiped; those `ml-kem` makes on the stack are not (Rust has no way to).
+  - A client offers the hybrid, X25519, P-256, and sends shares of the first two with one X25519 key, as rustls
+    does for aws-lc-rs. A server of X25519 costs no retry; one of P-256 alone asks for its share (RFC 8446
+    §4.1.4). P-384 is gone: a rustls server ranks it above X25519, so offering it made a server of rustls' former
+    ring groups ask for it. D60's order put P-384 first.
+  - A rustls server takes, of the groups both sides have, the lowest `NamedGroup::rank` (post-quantum 0, P-384 1,
+    X25519 and P-256 2), ties in the client's order (rustls 0.23.48 `server/hs.rs` `choose_suite_and_kx_group`,
+    `msgs/enums.rs`); its provider's order is never read. So each `dedensd` listener, DoT, DoQ and DoH/3, has two
+    configurations built by one function (the certificate, sessions stored and ticket keys shared, so a session
+    resumes in either), one of X25519 and P-256, one with the hybrid too, and per ClientHello (`tls::choice`)
+    takes the first for a client listing X25519, the second otherwise: the hybrid only from a client that cannot do without it. Over TCP rustls' `Acceptor` reads
+    the ClientHello first; over QUIC a session of the classical configuration holds the CRYPTO frames back until
+    the same acceptor has the whole ClientHello, then starts the chosen session (quinn has no hook).
+  - Rejected: one configuration with the hybrid (the hybrid from every client listing it, whose cost falls on
+    `dedensd`); a parser of our own for QUIC's ClientHello (rustls reads it); `rustls-post-quantum` and aws-lc-rs
+    (D60); ML-KEM of our own.
+  - Live on 2026-12-13 (`just tls-live`): Cloudflare and Google over DoT, DoH and DoH/3 and AdGuard over DoT and
+    DoQ took the hybrid, Quad9 over DoT X25519, none asking for a retry, our ClientHello spanning two QUIC
+    Initials. OpenSSL 4.1 both ways (`just tls-interop`); its shares and ClientHellos are `testdata/tls/`
+    (`just tls-capture`), the seeds of the fuzz targets `tls_key_share` and `tls_client_hello`.
+  - Cost (`docs/benchmarks.md`, bench machine): the server's half of an exchange 82 µs against X25519's 60, a
+    handshake in memory 0.12 ms more (6 %); the choice nothing measurable over TCP, a second reading of the
+    ClientHello over QUIC (16 to 61 µs). The client pays the ML-KEM key whatever the server takes. Bytes: 1.2 KB
+    more in the ClientHello, which spans two TCP segments and two QUIC Initials (a middlebox expecting one may
+    break it, which browsers have braved since 2024; `dedensd`'s list downloads and `dedens`' RDAP send it to any
+    host), 1.1 KB more in a hybrid ServerHello.

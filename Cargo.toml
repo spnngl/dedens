@@ -130,6 +130,9 @@ prefix-trie = "0.10.1"
 # D113: SipHash-2-4, the MAC of RFC 9018 server cookies.
 siphasher = "1.0.4"
 proptest = "1.12"
+# D238: the crypto traits of QUIC, which dedensd's servers implement to choose a configuration per ClientHello, and
+# the transport parameters and errors compio-quic does not re-export; the version compio-quic builds.
+quinn-proto = { version = "0.11.19", default-features = false }
 # D78: the randomness ODoH's encryption takes, the traits of the version hpke implements them for.
 rand_core = "0.10.1"
 # D71: DNSSEC signature checks and digests; compio's TLS already builds it (the "ring" feature above).

@@ -344,6 +344,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls_client_hello"
+path = "fuzz_targets/tls_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_coap"
 path = "fuzz_targets/parse_coap.rs"
 test = false

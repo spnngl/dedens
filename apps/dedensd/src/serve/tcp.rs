@@ -15,9 +15,9 @@ use compio::io::BufReader;
 use compio::io::util::Splittable as _;
 use compio::net::TcpListener;
 use compio::runtime::JoinHandle;
-use compio::tls::TlsAcceptor;
 use dedens_net::io::{Io, Listener as _, Stream as _};
 use dedens_net::tcp::{Inbound, Outbound, Polled, frame};
+use dedens_net::tls::Acceptor;
 use dedens_proto::edns::InfoCode;
 use dedens_proto::{MAX_MESSAGE_LEN, Rcode, Transport};
 use dedens_server::{Next, Pipeline, Transfer};
@@ -128,7 +128,7 @@ pub(super) fn tcp_task(
     thread: &Rc<Thread>,
     tcp_listener: Socket,
     scheme: &str,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<Acceptor>,
 ) -> io::Result<JoinHandle<()>> {
     tcp_task_with(thread, tcp_listener, scheme, acceptor, Rc::new(Plain))
 }
@@ -138,7 +138,7 @@ pub(super) fn tcp_task_with<C: Codec>(
     thread: &Rc<Thread>,
     tcp_listener: Socket,
     scheme: &str,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<Acceptor>,
     codec: Rc<C>,
 ) -> io::Result<JoinHandle<()>> {
     let name = Listener::new(scheme, local(&tcp_listener));
@@ -164,7 +164,7 @@ pub(super) fn tcp_task_with<C: Codec>(
 /// (RFC 7858): the handshake must end within [`TCP_IDLE`].
 pub(super) async fn tcp<N: Io>(
     tcp_listener: Rc<N::Listener>,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<Acceptor>,
     listener: Listener,
     thread: Rc<Thread<N>>,
 ) {
@@ -174,7 +174,7 @@ pub(super) async fn tcp<N: Io>(
 /// [`tcp`] for messages `codec` reads and seals.
 pub(super) async fn accept<N: Io, C: Codec>(
     tcp_listener: Rc<N::Listener>,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<Acceptor>,
     listener: Listener,
     thread: Rc<Thread<N>>,
     codec: Rc<C>,

@@ -2,7 +2,7 @@
 //! frames.
 //!
 //! - Listening over TLS (RFC 7858) and QUIC (RFC 9250), on addresses behind `tls://` and `quic://` with the certificate
-//!   of `tls` (D66), replaced by a reload, X25519MLKEM768 taken whenever a client offers it
+//!   of `tls` (D66), replaced by a reload, X25519 taken whenever a client offers it, X25519MLKEM768 otherwise
 //!   (draft-ietf-tls-ecdhe-mlkem-05, D238).
 //! - `dedensd` over real sockets on loopback: forwarding over UDP and TCP to a responder that answers captured bytes,
 //!   several queries on one TCP connection (RFC 7766 §6.2.1), SERVFAIL when upstream stays silent, a start that fails
@@ -37,7 +37,7 @@ use dedens_net::tls::{Trust, X25519MLKEM768, provider};
 use dedens_proto::edns::{EdnsOption, InfoCode};
 use dedens_proto::{Message, Opcode, Rcode, Transport};
 use dedens_testkit::captured;
-use dedens_testkit::certificates::{Certificates, NAME, certificates, named, offering};
+use dedens_testkit::certificates::{Certificates, NAME, certificates, named, recording};
 use dedens_testkit::responder::Responder;
 
 use crate::util::{
@@ -270,70 +270,89 @@ fn client_tls(ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) -> 
     tls
 }
 
-/// The key exchange group `dedensd` at `addr` takes in a TLS handshake with a client of `groups`.
-fn negotiated(
-    addr: SocketAddr,
-    ca: &Certificates,
-    groups: &[&'static dyn SupportedKxGroup],
-) -> NamedGroup {
-    let config = Arc::new(client_tls(ca, offering(groups), b"dot"));
+/// A TLS handshake over TCP with the server at `addr`, of a client of `provider` for protocol `alpn`.
+fn handshake(addr: SocketAddr, ca: &Certificates, provider: Arc<CryptoProvider>, alpn: &[u8]) {
+    let config = Arc::new(client_tls(ca, provider, alpn));
     let name = ServerName::try_from(NAME).expect("a server name");
     let mut connection = ClientConnection::new(config, name).expect("a TLS connection");
     let mut socket = TcpStream::connect(addr).expect("connected");
     while connection.is_handshaking() {
         connection.complete_io(&mut socket).expect("a handshake");
     }
-    connection
-        .negotiated_key_exchange_group()
-        .expect("a group")
-        .name()
 }
 
-/// D238: `dedensd` takes X25519MLKEM768 from a client offering it, first or not, as a rustls server does, and
-/// X25519 from one without it; over QUIC, a client of the hybrid alone, its `ClientHello` past one Initial packet,
-/// is answered.
+/// D238: `dedensd` takes X25519 from a client offering it, whatever its rank, and X25519MLKEM768 from one
+/// offering the hybrid without it, without asking for another share (RFC 8446 §4.1.4), over TLS, QUIC and
+/// HTTP/3; over QUIC, a hybrid `ClientHello` spans two Initial packets. It has no P-384.
 #[test]
-fn the_hybrid_is_taken_whenever_offered() {
+fn x25519_is_taken_whenever_offered_the_hybrid_otherwise() {
     let upstream = Responder::start(&["a"]);
     let ca = certificates();
-    let (server, ..) = listening(&ca, upstream.addr);
-    let cases: [(&[&'static dyn SupportedKxGroup], _); 4] = [
-        (&[X25519MLKEM768], NamedGroup::X25519MLKEM768),
+    let (server, certificate, key) = listening(&ca, upstream.addr);
+    let h3 = Server::configured(|listen| {
+        format!(
+            "listen: ['https://{listen}']\ntls:\n  certificate: '{}'\n  key: '{}'\npipeline: [up]\nstages:\n  up:\n    type: forward\n    servers: ['{}']\n",
+            certificate.display(),
+            key.display(),
+            upstream.addr
+        )
+    });
+    let cases: [(&[&'static dyn SupportedKxGroup], _); 5] = [
         (
             &[X25519MLKEM768, kx_group::X25519],
-            NamedGroup::X25519MLKEM768,
+            (NamedGroup::X25519, false),
         ),
         (
             &[kx_group::X25519, X25519MLKEM768],
-            NamedGroup::X25519MLKEM768,
+            (NamedGroup::X25519, false),
         ),
-        (&[kx_group::X25519], NamedGroup::X25519),
+        (&[X25519MLKEM768], (NamedGroup::X25519MLKEM768, false)),
+        (
+            &[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            (NamedGroup::X25519, false),
+        ),
+        // No P-384: a client of it is asked for P-256.
+        (
+            &[kx_group::SECP384R1, kx_group::SECP256R1],
+            (NamedGroup::secp256r1, true),
+        ),
     ];
-    for (groups, group) in cases {
-        assert_eq!(negotiated(server.addr, &ca, groups), group, "{groups:?}");
+    let runtime = Runtime::new().expect("a runtime");
+    let alpns: [(SocketAddr, &[u8]); 3] = [
+        (server.addr, b"dot"),
+        (server.addr, b"doq"),
+        (h3.addr, b"h3"),
+    ];
+    for (groups, expected) in cases {
+        for (addr, alpn) in alpns {
+            let (provider, exchanges) = recording(groups);
+            if alpn == b"dot" {
+                handshake(addr, &ca, provider, alpn);
+            } else {
+                runtime.block_on(pinging_with(addr, &ca, 1 << 20, provider, alpn));
+            }
+            let seen = (exchanges.taken(), exchanges.retried());
+            let alpn = String::from_utf8_lossy(alpn);
+            assert_eq!(seen, expected, "{alpn} {groups:?}");
+        }
     }
-    Runtime::new().expect("a runtime").block_on(async {
-        let hybrid = offering(&[X25519MLKEM768]);
-        let connection = pinging_with(server.addr, &ca, 1 << 20, hybrid).await;
-        let reply = on_new_stream(&connection, framed(&query_for("a", 0))).await;
-        assert_eq!(reply.rcode(), Rcode::NOERROR);
-    });
 }
 
 /// A `DoQ` connection to `addr` of a client that pings every second, so that only the server's own timers end it, with
 /// `window` bytes of flow control credit for what the server sends.
 async fn pinging(addr: SocketAddr, ca: &Certificates, window: u32) -> Connection {
-    pinging_with(addr, ca, window, provider()).await
+    pinging_with(addr, ca, window, provider(), b"doq").await
 }
 
-/// [`pinging`] with the crypto of `provider`.
+/// [`pinging`] with the crypto of `provider`, for protocol `alpn`.
 async fn pinging_with(
     addr: SocketAddr,
     ca: &Certificates,
     window: u32,
     provider: Arc<CryptoProvider>,
+    alpn: &[u8],
 ) -> Connection {
-    let tls = client_tls(ca, provider, b"doq");
+    let tls = client_tls(ca, provider, alpn);
     let tls = QuicClientConfig::try_from(tls).expect("QUIC's initial suite");
     let mut transport = TransportConfig::default();
     transport

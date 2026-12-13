@@ -9,9 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use compio::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use compio::tls::TlsAcceptor;
 use dedens_net::tcp::Polled;
-use dedens_net::tls::{self, Presented};
+use dedens_net::tls::{self, Acceptor, Presented};
 use dedens_proto::Transport;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::task::JoinSet;
@@ -106,7 +105,7 @@ pub async fn serve(
 /// Serves the queries of a connection after its handshake (see [`upstream::queries`]), then counts it ended.
 async fn connection(
     answers: Rc<Answers>,
-    acceptor: TlsAcceptor,
+    acceptor: Acceptor,
     stream: TcpStream,
     host: IpAddr,
     rng: Rc<RefCell<Rng>>,
