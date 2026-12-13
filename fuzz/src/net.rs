@@ -1,6 +1,6 @@
 //! Targets of dedens-net: `resolv.conf`, the DNS stamps of `DNSCrypt`, the sans-IO core of `DoH` (RFC 8484): URI
 //! Templates, a server's reading of requests and a client's reading of responses, the stream of a zone transfer
-//! (D210), and the response to a NOTIFY (D217).
+//! (D210), the response to a NOTIFY (D217), and the key shares of TLS's X25519MLKEM768 (D238).
 
 use std::cmp::Ordering;
 
@@ -8,6 +8,7 @@ use dedens_net::doh::{self, Method, Template};
 use dedens_net::notify;
 use dedens_net::resolv_conf::ResolvConf;
 use dedens_net::stamp::{Relay, Stamp};
+use dedens_net::tls::X25519MLKEM768;
 use dedens_net::transfer::stream::{Asked, Reader, Step};
 use dedens_net::transfer::{Limits, Transfer};
 use dedens_proto::rdata::RData;
@@ -379,6 +380,44 @@ fn transfer(data: &[u8], key: Option<&Key>) {
             Ok(Step::Done(Transfer::UpToDate)) | Err(_) => return,
         }
     }
+}
+
+/// Arbitrary bytes as key shares of X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem-05 §4, D238), a client's to the
+/// server side and a server's to the client side, as they are and laid by XOR over real shares, so that the checks past
+/// the length are reached: no panic, and a real share left whole gives both sides the same secret.
+///
+/// # Panics
+///
+/// On a bug in the group.
+pub fn tls_key_share(data: &[u8]) {
+    let _ = X25519MLKEM768.start_and_complete(data);
+    let client = X25519MLKEM768.start().expect("a key pair");
+    let (share, changed) = xor(client.pub_key(), data);
+    let server = match X25519MLKEM768.start_and_complete(&share) {
+        Ok(server) => server,
+        Err(error) => {
+            assert!(changed, "a real client share refused: {error}");
+            X25519MLKEM768
+                .start_and_complete(client.pub_key())
+                .expect("a real client share")
+        }
+    };
+    let (share, changed) = xor(&server.pub_key, data);
+    let secret = client.complete(&share);
+    if !changed {
+        let secret = secret.expect("a real server share");
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+    }
+}
+
+/// `share` with `data` laid by XOR over its start, and whether that changed a byte.
+fn xor(share: &[u8], data: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = share.to_vec();
+    for (byte, with) in out.iter_mut().zip(data) {
+        *byte ^= with;
+    }
+    let changed = data.iter().take(share.len()).any(|&byte| byte != 0);
+    (out, changed)
 }
 
 /// The serial of the first answer of `message` when it is an SOA.
