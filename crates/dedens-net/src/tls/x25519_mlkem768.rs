@@ -31,7 +31,9 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 struct X25519MlKem768;
 
 impl SupportedKxGroup for X25519MlKem768 {
-    /// The client's half: an X25519 key and an ML-KEM-768 key, fresh, the seed of the latter wiped.
+    /// The client's half: an X25519 key and an ML-KEM-768 key, fresh. Our copy of the seed is wiped once used and
+    /// the key when dropped; the copies `ml-kem` makes on the stack while it derives the key (it takes the seed by
+    /// value) are not, which Rust gives no way to do.
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let classical = X25519.start()?;
         let mut seed = Zeroizing::new(Seed::default());
@@ -86,7 +88,8 @@ impl SupportedKxGroup for X25519MlKem768 {
     }
 }
 
-/// The client's half under way: its keys, the decapsulation key wiped when dropped (the crate's `Drop`).
+/// The client's half under way: its keys, the decapsulation key wiped when dropped (the crate's `Drop`), but for
+/// the stack copies of [`X25519MlKem768::start`].
 struct Active {
     classical: Box<dyn ActiveKeyExchange>,
     decapsulation: Box<DecapsulationKey>,
@@ -103,6 +106,7 @@ impl ActiveKeyExchange for Active {
     /// secret (FIPS 203 §6.3), and the handshake fails at the server's Finished.
     fn complete(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, Error> {
         let (ciphertext, classical_share) = split(server_share, CIPHERTEXT_LEN)?;
+        // Cannot fail once `split` checked the length; kept as a check rather than a panic.
         let ciphertext = Ciphertext::try_from(ciphertext).map_err(|_| INVALID_KEY_SHARE)?;
         let classical = self.classical.complete(classical_share)?;
         let secret = Zeroizing::new(self.decapsulation.decapsulate(&ciphertext));
@@ -242,13 +246,16 @@ mod tests {
         let client = X25519MLKEM768.start().expect("a client half");
         let mut share = client.pub_key().to_vec();
         share[ENCAPSULATION_KEY_LEN..].fill(0);
-        assert!(X25519MLKEM768.start_and_complete(&share).is_err());
+        assert_eq!(
+            X25519MLKEM768.start_and_complete(&share).err(),
+            Some(INVALID_KEY_SHARE)
+        );
         let server = X25519MLKEM768
             .start_and_complete(client.pub_key())
             .expect("a server half");
         let mut reply = server.pub_key;
         reply[CIPHERTEXT_LEN..].fill(0);
-        assert!(client.complete(&reply).is_err());
+        assert_eq!(client.complete(&reply).err(), Some(INVALID_KEY_SHARE));
     }
 
     /// A ciphertext altered in transit decapsulates to an unrelated secret, without an error (FIPS 203 §6.3).
