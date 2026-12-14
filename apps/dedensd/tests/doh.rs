@@ -418,11 +418,12 @@ mod h3_frames {
 
     /// Waits `patience` for the server to close `connection` with `code`.
     ///
-    /// The code may be lost: a client that stalls past the server's closing period (three PTOs, some 100 ms on
+    /// The code may be lost: a client that stalls past the server's closing period (three PTOs, some 80 ms on
     /// loopback) sends a packet the server, done with the connection, answers with a stateless reset (RFC 9000
     /// §10.3), and quinn-proto 0.11 reports that reset in place of the close it read in the same batch
-    /// (`Connection::handle_packet` sets its error over the close's). Then only the `CONNECTION_CLOSE` that came is
-    /// checked.
+    /// (`Connection::handle_packet` sets its error over the close's), and quinn does not expose the code it
+    /// overrode. Then only that a `CONNECTION_CLOSE` came is checked, not its code: a test that expects
+    /// `H3_EXCESSIVE_LOAD` through this helper is then weaker (`assert_refused` has no such fallback).
     #[expect(clippy::panic, reason = "a test's helper fails the test")]
     async fn assert_closed(connection: &Connection, patience: Duration, code: u64) {
         match compio::time::timeout(patience, connection.closed()).await {
