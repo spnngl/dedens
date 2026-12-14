@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-use dedens_proto::Flags;
 use dedens_proto::edns::{EdnsFlags, EdnsOption, OptionCode};
+use dedens_proto::{Flags, Message};
 use dedens_testkit::responder::{Responder, Transport};
 use predicates::str::contains;
 
@@ -129,7 +129,14 @@ fn a_bracketed_ipv6_address_with_its_port_is_asked() {
         .args(["+tries=1", "+time=100ms"])
         .assert()
         .code(9);
-    server.recv_from(&mut [0; 512]).expect("the query");
+    // Unconnected: a stray datagram to the port is not the query.
+    let mut buf = [0; 512];
+    loop {
+        let (len, _) = server.recv_from(&mut buf).expect("the query");
+        if Message::decode(&buf[..len]).is_ok() {
+            break;
+        }
+    }
 }
 
 #[test]

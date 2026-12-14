@@ -65,12 +65,18 @@ async fn a_datagram_sent_without_waiting_arrives_whole() {
     let datagram = query_with_id(9);
     let sent = Udp::try_send_to(&server, &datagram, peer).expect("sent");
     assert_eq!(sent, datagram.len());
-    let receiving = client.recv_from(Vec::with_capacity(SIZE));
-    let BufResult(received, buffer) = compio::time::timeout(Duration::from_secs(5), receiving)
+    // A datagram queued between `bind` and `connect` is still there: read on until the one sent.
+    let receiving = async {
+        loop {
+            let BufResult(received, buffer) = client.recv_from(Vec::with_capacity(SIZE)).await;
+            if received.expect("received").0 == datagram.len() && buffer == datagram {
+                break;
+            }
+        }
+    };
+    compio::time::timeout(Duration::from_secs(5), receiving)
         .await
         .expect("received within 5 s");
-    assert_eq!(received.expect("received").0, datagram.len());
-    assert_eq!(buffer, datagram);
 }
 
 #[compio::test]

@@ -4,6 +4,7 @@ pub(crate) mod coap_capture;
 pub(crate) mod loopback;
 pub(crate) mod relay;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -21,14 +22,20 @@ pub(crate) fn server() -> SocketAddr {
     SERVER.parse().expect("a socket address")
 }
 
-/// The next DNS message `socket` receives, and its sender; `None` once the socket fails. A port is reused as soon as
+/// The next DNS query `socket` receives, and its sender; `None` once the socket fails. A port is reused as soon as
 /// it closes: what comes may be meant for the socket before, such as the packets a QUIC server of another test keeps
-/// sending to the port of a client that is gone, and is skipped.
+/// sending to the port of a client that is gone, and is skipped, as is a response (as `loopback::read_query` does).
+/// An interrupted receive is tried again.
 pub(crate) fn read_message(socket: &std::net::UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
     let mut buf = vec![0; 65535];
     loop {
-        let (len, from) = socket.recv_from(&mut buf).ok()?;
-        if Message::decode(&buf[..len]).is_ok() {
+        let (len, from) = match socket.recv_from(&mut buf) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            received => received.ok()?,
+        };
+        let is_query = Message::decode(&buf[..len])
+            .is_ok_and(|decoded| !decoded.message.header.flags.contains(Flags::QR));
+        if is_query {
             return Some((buf[..len].to_vec(), from));
         }
     }

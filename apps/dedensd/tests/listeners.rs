@@ -223,8 +223,16 @@ fn relay(server: SocketAddr) -> (SocketAddr, mpsc::Receiver<u8>) {
         move || {
             let mut buf = vec![0; 65535];
             while let Ok((len, from)) = front.recv_from(&mut buf) {
-                *client.lock().expect("not poisoned") = Some(from);
-                let _ = back.send(&buf[..len]);
+                let mut client = client.lock().expect("not poisoned");
+                // The client is the first sender of a long header (RFC 9000 §17.2), its Initial: a stray datagram
+                // to this port, a 1-RTT probe say, is not, and must not draw the server's stateless reset.
+                let long = buf[..len].first().is_some_and(|byte| byte & 0x80 != 0);
+                if client.is_none() && long {
+                    *client = Some(from);
+                }
+                if *client == Some(from) {
+                    let _ = back.send(&buf[..len]);
+                }
             }
         }
     });
