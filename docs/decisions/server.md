@@ -1078,13 +1078,23 @@ Decisions; the rules and the index are in [`README.md`](README.md).
   is refused by h3 inside `accept`, which then ends: the refusal is queued, not taken as a request, so the task saw
   a quiet past and closed the connection over it when its thread had been busy for longer than `DRAIN_QUIET`; the
   client read a reset or a close in place of `H3_REQUEST_REJECTED`. The bytes received (`stats().udp_rx.bytes`,
-  `H3Budget::received`) grow with any packet, a refused request's included, and are read when the task runs, so a
-  busy thread finds the request with the bytes that brought it. A client that keeps sending holds the connection up
-  to `DRAIN`, as before. Rejected: a longer `DRAIN_QUIET` (narrows the race, keeps it). Test:
+  `H3Budget::received`) grow with any packet, a refused request's included. The count is read just before each
+  `accept`, which is polled in the same run and sees the request those bytes brought (quinn-proto counts a datagram
+  and makes its stream acceptable together): bytes first seen there restart the quiet from that moment, not from
+  when the task looks, and bytes that came during the `accept` wait for one of their own. The guarantee is the
+  `accept` that follows the count, not reading the count late: `compio::time::timeout` picks at random among ready
+  branches, so a stalled thread may see the tick before the request. Junk in the name of the connection counts too
+  (as for the budget, `h3_budget.rs`): it holds the connection up to `DRAIN` at most, then `H3_EXCESSIVE_LOAD` closes
+  it in place of `H3_NO_ERROR`; a client that keeps sending does the same, as before. The rule is `Drain::ended`
+  (`http3.rs`), a pure function. Rejected: a longer `DRAIN_QUIET` (narrows the race, keeps it); timing the quiet
+  from the count when it is read (a thread stalled between two reads closes over a request not yet refused). Tests:
+  `a_drain_ends_once_drain_quiet_has_passed`, `new_bytes_restart_the_drain_from_the_accept_that_saw_them`,
+  `bytes_that_came_during_the_accept_block_the_drain` and `a_reply_or_a_request_in_flight_holds_the_drain`
+  (`http3.rs`, synthetic instants: the decision cannot be observed by a test over sockets, a race);
   `s5_2_a_request_that_crosses_goaway_is_refused` (`tests/doh.rs`) holds the last request taken before `GOAWAY`
-  open, its body unsent, so the requests after it cross `GOAWAY` on a connection that cannot end; then the held one
-  is answered and the connection closes with `H3_NO_ERROR`. Left: compio-quic 0.8.2 drops a connection's
-  `CONNECTION_CLOSE` when its thread stalls past the closing period (`docs/TODECIDE.md`).
+  open, its body unsent, so the requests after it cross `GOAWAY` on a connection that cannot end, then answers it
+  and checks the `H3_NO_ERROR` close. Left: compio-quic 0.8.2 drops a connection's `CONNECTION_CLOSE` when its
+  thread stalls past the closing period (`docs/TODECIDE.md`).
 - D120 (amends D54, D56, D57, D58, D104, D110, D115, D118) Lists read once, kept across reloads (audit step 19, E3):
   - Decision. A list is parsed once per load, into `dedens_plugins::Names`: its name hashes sorted and
     deduplicated (8 bytes a name) with their label counts, one-label lines apart (D118). `dedensd` keeps a `Store`

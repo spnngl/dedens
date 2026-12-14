@@ -57,15 +57,20 @@ pub(super) async fn requests(
     };
     // When the last request was taken, or the connection set up.
     let mut taken = Instant::now();
-    // Set at `GOAWAY`: the bytes the connection received, and when they were last seen to grow.
-    let mut going_away = None::<(u64, Instant)>;
+    // Set at `GOAWAY`.
+    let mut going_away = None::<Drain>;
     loop {
         if budget.passed() && going_away.is_none() {
             if let Err(error) = requests.shutdown().await {
                 return tracing::debug!(%peer, %error, "HTTP/3 GOAWAY failed");
             }
-            going_away = Some((budget.received(), Instant::now()));
+            going_away = Some(Drain::new(budget.received(), Instant::now()));
         }
+        // The bytes received just before the `accept` that follows: it is polled in the same run, so it sees the
+        // request that brought them.
+        let before = going_away
+            .as_ref()
+            .map(|_| (budget.received(), Instant::now()));
         let wait = if going_away.is_some() {
             DRAIN_TICK
         } else {
@@ -91,18 +96,20 @@ pub(super) async fn requests(
             }
             // After `GOAWAY`, h3 ends `accept` once it refused a request with none in flight, or once the client
             // sent `GOAWAY` too. A request the client sent before it heard of `GOAWAY` may still come, to be refused,
-            // and dropping `requests` closes the connection with the refusal still queued: the client is heard
-            // until it is quiet, however late this task looks (a busy thread finds the request and the time past
-            // together).
+            // and dropping `requests` closes the connection with the refusal still queued: the connection ends
+            // only after an `accept` that began once the last bytes counted were in, however late this task looks
+            // (`Drain`).
             Ok(Ok(None)) | Err(_) => {
                 let activity = budget.activity();
-                if let Some((heard, since)) = &mut going_away {
-                    let received = budget.received();
-                    if received != *heard {
-                        (*heard, *since) = (received, Instant::now());
-                    }
-                    if activity.quiet() && (*since).max(activity.landed()).elapsed() >= DRAIN_QUIET
-                    {
+                if let (Some(drain), Some(before)) = (&mut going_away, before) {
+                    let after = budget.received();
+                    if drain.ended(
+                        before,
+                        after,
+                        activity.landed(),
+                        activity.quiet(),
+                        Instant::now(),
+                    ) {
                         return tracing::debug!(%peer, "HTTP/3 connection drained");
                     }
                 }
@@ -119,6 +126,41 @@ const DRAIN_QUIET: Duration = Duration::from_millis(100);
 
 /// How often a connection sent `GOAWAY` looks for a request still to come, and for the end of its own.
 const DRAIN_TICK: Duration = Duration::from_millis(10);
+
+/// When a connection sent `GOAWAY` has been quiet long enough to close (D239): the bytes it received, and when they
+/// were last seen to grow.
+struct Drain {
+    /// The bytes the connection had received at `since`.
+    heard: u64,
+    /// When the bytes were first seen at `heard`: the start of the quiet.
+    since: Instant,
+}
+
+impl Drain {
+    fn new(heard: u64, since: Instant) -> Self {
+        Self { heard, since }
+    }
+
+    /// Whether the connection ends after an `accept` that ended with nothing to take, given the bytes received and
+    /// the time just `before` it began, the bytes `after` it, when the last reply `landed`, whether nothing is in
+    /// flight (`quiet`), and `now`. Bytes first seen at `before` restart the quiet there, not when this task looks:
+    /// that `accept` was the first to see the request they brought, and h3 refuses it inside, the refusal queued, to
+    /// be sent while the task sleeps. Bytes that came during the `accept` wait for one of their own.
+    fn ended(
+        &mut self,
+        before: (u64, Instant),
+        after: u64,
+        landed: Instant,
+        quiet: bool,
+        now: Instant,
+    ) -> bool {
+        if before.0 != self.heard {
+            *self = Self::new(before.0, before.1);
+        }
+        let settled = after == before.0;
+        settled && quiet && now.saturating_duration_since(self.since.max(landed)) >= DRAIN_QUIET
+    }
+}
 
 /// Answers one request: what [`Pending::read`] makes of it if it is no query, else the pipeline's reply, or 400 when
 /// the pipeline drops it, a query too short to be a DNS message (RFC 8484 §4.2.1).
@@ -416,6 +458,84 @@ mod tests {
             .collect();
         expected.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(counted, expected);
+    }
+
+    /// D239: a connection sent `GOAWAY` ends once `DRAIN_QUIET` has passed from the bytes it received, and not
+    /// before, to the millisecond.
+    #[test]
+    fn a_drain_ends_once_drain_quiet_has_passed() {
+        use std::time::{Duration, Instant};
+
+        use super::{DRAIN_QUIET, Drain};
+
+        let at = Instant::now();
+        let quiet: u64 = DRAIN_QUIET.as_millis().try_into().expect("a few ms");
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        for (ms, ended) in [
+            (0, false),
+            (quiet - 1, false),
+            (quiet, true),
+            (quiet + 1, true),
+        ] {
+            let mut drain = Drain::new(5, at);
+            assert_eq!(
+                drain.ended((5, after(ms)), 5, at, true, after(ms)),
+                ended,
+                "{ms} ms"
+            );
+        }
+    }
+
+    /// D239: bytes first seen just before an `accept` restart the quiet there, not when the task looks, and only
+    /// once: the same count seen again does not.
+    #[test]
+    fn new_bytes_restart_the_drain_from_the_accept_that_saw_them() {
+        use std::time::{Duration, Instant};
+
+        use super::{DRAIN_QUIET, Drain};
+
+        let at = Instant::now();
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        let late: u64 = DRAIN_QUIET.as_millis().try_into().expect("a few ms");
+        let mut drain = Drain::new(5, at);
+        assert!(!drain.ended((6, after(500)), 6, at, true, after(500 + late - 1)));
+        assert!(drain.ended((6, after(500)), 6, at, true, after(500 + late)));
+        // The count did not change: the quiet still runs from 500 ms, not from this accept.
+        assert!(drain.ended((6, after(650)), 6, at, true, after(700)));
+    }
+
+    /// D239: bytes that came while the `accept` ran block the end: they get an `accept` of their own first, the
+    /// quiet running from that one.
+    #[test]
+    fn bytes_that_came_during_the_accept_block_the_drain() {
+        use std::time::{Duration, Instant};
+
+        use super::{DRAIN_QUIET, Drain};
+
+        let at = Instant::now();
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        let late: u64 = DRAIN_QUIET.as_millis().try_into().expect("a few ms");
+        let mut drain = Drain::new(5, at);
+        assert!(!drain.ended((5, after(1_000)), 6, at, true, after(1_000)));
+        assert!(!drain.ended((6, after(1_010)), 6, at, true, after(1_010 + late - 1)));
+        assert!(drain.ended((6, after(1_010)), 6, at, true, after(1_010 + late)));
+    }
+
+    /// D239: the quiet counts from the last reply too when it is later than the bytes, and a request in flight ends
+    /// nothing, however long the quiet.
+    #[test]
+    fn a_reply_or_a_request_in_flight_holds_the_drain() {
+        use std::time::{Duration, Instant};
+
+        use super::{DRAIN_QUIET, Drain};
+
+        let at = Instant::now();
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        let late: u64 = DRAIN_QUIET.as_millis().try_into().expect("a few ms");
+        let mut drain = Drain::new(5, at);
+        assert!(!drain.ended((5, after(50)), 5, after(50), true, after(50 + late - 1)));
+        assert!(drain.ended((5, after(50)), 5, after(50), true, after(50 + late)));
+        assert!(!drain.ended((5, after(9_000)), 5, at, false, after(10_000)));
     }
 
     /// D94: each status the proxy answers with has its label in the count, and another is "other".
