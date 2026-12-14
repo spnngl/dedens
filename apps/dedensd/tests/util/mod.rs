@@ -57,9 +57,14 @@ pub(crate) fn ask_udp(server: SocketAddr, query: &[u8]) -> Message<'static> {
 /// A UDP socket connected to `server`, its receives given up after `timeout`. Connected, so the kernel drops a
 /// datagram from anywhere else instead of the test taking it for the reply: the port it was given may have been
 /// another socket's, whose peers still send to it (a QUIC endpoint of a server just killed probes its clients gone).
+/// What was queued between `bind` and `connect` is read away first: `connect` does not purge it.
 pub(crate) fn udp_to(server: SocketAddr, timeout: Duration) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
     socket.connect(server).expect("connected");
+    socket.set_nonblocking(true).expect("non-blocking");
+    let mut buf = vec![0; 65535];
+    while socket.recv(&mut buf).is_ok() {}
+    socket.set_nonblocking(false).expect("blocking");
     socket.set_read_timeout(Some(timeout)).expect("a timeout");
     socket
 }

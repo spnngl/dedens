@@ -4,7 +4,7 @@
 //! stamp of `dedensd dnscrypt-keygen`. Rotation and expiry on simulated time are `dedens-sim`'s (D182).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, UdpSocket};
 use std::num::NonZero;
 use std::path::PathBuf;
 use std::process::Command;
@@ -25,6 +25,15 @@ use crate::util::{
 };
 
 pub(crate) const PROVIDER: &str = "2.dnscrypt-cert.test.example";
+
+/// Whether nothing comes on `socket` before its timeout. Any other failure of the receive is no silence: on a
+/// connected socket a refused connection (a server gone) breaks it off at once.
+fn silent(socket: &UdpSocket) -> bool {
+    matches!(
+        receive(socket),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    )
+}
 
 /// The resolver stamp `text` is.
 fn resolver_stamp(text: &str) -> DnsCrypt {
@@ -347,7 +356,7 @@ fn a_denied_client_gets_no_answer() {
         .to_vec()
         .expect("a query");
         socket.send(&certificates).expect("sent");
-        assert!(receive(&socket).is_err(), "{action}: UDP");
+        assert!(silent(&socket), "{action}: UDP");
         let outcome = ask(&Client::new(), &resolver.stamp, "a", Transport::Udp);
         assert!(outcome.is_err(), "{action}: no answer to a client denied");
         assert!(upstream.queries().is_empty(), "{action}");
@@ -382,7 +391,7 @@ fn a_packet_that_does_not_open_is_dropped() {
     let socket = udp_to(resolver.server.addr, Duration::from_millis(300));
     for packet in [&forged, &garbage, &vec![0; 3]] {
         socket.send(packet).expect("sent");
-        assert!(receive(&socket).is_err(), "UDP answered");
+        assert!(silent(&socket), "UDP answered");
         let mut stream = TcpStream::connect(resolver.server.addr).expect("connected");
         stream
             .set_read_timeout(Some(Duration::from_millis(300)))

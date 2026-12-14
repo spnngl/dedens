@@ -157,11 +157,19 @@ mod tests {
             .expect("sent");
         resolver.set_read_timeout(Some(WAIT)).expect("a timeout");
         let mut buf = [0; 64];
-        let (len, _) = resolver
-            .recv_from(&mut buf)
-            .expect("the second packet passed");
-        assert_eq!(&buf[..len], &inner);
-        assert_eq!(relay.seen(), (2, 0));
+        // A stray datagram to the resolver's port is not what the relay passed: read until the inner bytes.
+        loop {
+            let (len, _) = resolver
+                .recv_from(&mut buf)
+                .expect("the second packet passed");
+            if buf[..len] == inner {
+                break;
+            }
+        }
+        // At least the two sent: a stray datagram to the relay's port counts too.
+        let (udp, tcp) = relay.seen();
+        assert!(udp >= 2, "{udp} UDP packets");
+        assert_eq!(tcp, 0);
     }
 
     /// A datagram to the relay's socket from another address than the resolver's is no response: the relay waits
