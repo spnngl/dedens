@@ -5,7 +5,7 @@
 #   (last)    the dedensd image, FROM scratch, run as an unprivileged user: just image
 
 # The tag is rust-toolchain.toml's channel (checked by crates/dedens-repo/tests/repo.rs); Renovate keeps the digest.
-FROM docker.io/library/rust:1.100.1-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS build
+FROM docker.io/library/rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
 
 # lld: Alpine's own, see `.cargo/lld-cc`; ca-certificates: the bundle the image carries (D57).
 RUN apk add --no-cache lld ca-certificates
