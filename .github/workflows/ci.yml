@@ -36,7 +36,7 @@ jobs:
       # renovate: datasource=crate depName=taplo-cli
       TAPLO_VERSION: "0.10.0"
       # renovate: datasource=crate depName=typos-cli
-      TYPOS_VERSION: "1.51.1"
+      TYPOS_VERSION: "1.53.0"
       # renovate: datasource=crate depName=cargo-shear
       CARGO_SHEAR_VERSION: "1.14.0"
       # renovate: datasource=crate depName=cargo-nextest
