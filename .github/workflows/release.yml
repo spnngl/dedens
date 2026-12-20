@@ -55,7 +55,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           # renovate: datasource=github-releases depName=casey/just
-          just-version: "1.59.0"
+          just-version: "1.60.0"
       # A tag names the version every artifact carries: the packages take it from Cargo.toml.
       - if: github.ref_type == 'tag'
         run: |
@@ -140,7 +140,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           # renovate: datasource=github-releases depName=casey/just
-          just-version: "1.59.0"
+          just-version: "1.60.0"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-${{ matrix.arch }}
