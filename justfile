@@ -7,7 +7,7 @@ nightly := "nightly-2026-11-17"
 rapx_version := "0.7.75"
 # Kani brings a nightly and CBMC of its own (`just kani-install`).
 # renovate: datasource=crate depName=kani-verifier
-kani_version := "0.68.0"
+kani_version := "0.69.0"
 # renovate: datasource=github-tags depName=NLnetLabs/unbound extractVersion=^release-(?<version>.*)$
 unbound_version := "1.26.3"
 # Verus's release (D180), its own rustc and Z3 in it (`just verus-install`). vstd in Cargo.toml moves with it
