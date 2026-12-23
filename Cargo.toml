@@ -97,7 +97,7 @@ loom = { version = "0.7.2", features = ["futures"] }
 metrics = "0.25.1"
 # D154: the global allocator of the musl binaries, `MI_SECURE=4` (guard pages, randomised and encoded free lists), its
 # huge pages off (`.cargo/config.toml`).
-mimalloc = { version = "0.1.52", features = ["secure"] }
+mimalloc = { version = "3.0.0", features = ["secure"] }
 metrics-util = { version = "0.21.0", default-features = false }
 # D238: ML-KEM-768 of TLS's X25519MLKEM768, the version x-wing builds. "alloc": the key's large parts on the heap, not
 # copied on the stack, and the expanded matrix kept for the re-encryption of decapsulation. "hazmat" only documents
